@@ -68,7 +68,7 @@ flowchart TD
 
         subgraph KanbanEngine ["Kanban Task Management Engine"]
             BreakDown --> CreateCards["Create Task Cards in Kanban Board"]
-            CreateCards -. 
+        end
     end
 
     subgraph BottomSection ["The Hive Mind : on a paid plan this runs via ephemeral compute server side"]
