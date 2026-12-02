@@ -68,8 +68,6 @@ flowchart TD
 
         subgraph KanbanEngine ["Kanban Task Management Engine"]
             BreakDown --> CreateCards["Create Task Cards in Kanban Board"]
-            CreateCards -. "GUI Obfuscated/Disabled" .-> LiveMode["Live Mode: User Privacy Maintained"]
-            CreateCards -. "Full Visibility Enabled" .-> DebugMode["Debug Mode: Developer GUI Active"]
         end
     end
 
