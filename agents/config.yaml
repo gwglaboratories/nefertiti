@@ -1,0 +1,35 @@
+authenticator: "localhost:8183"
+coordinator:
+  address: "localhost:8181"
+  startup_policy: "strict"
+  subagents:
+    infrastructure: "localhost:8184"
+    research: "localhost:8182"
+    security: "localhost:8185"
+    coder_crew: "localhost:8186"
+    hive_monitor: "localhost:8187"
+
+# LLM Configuration
+# -----------------
+# mode options:
+# - "development" (or "internal"): Uses api.ollama.com for internal testing
+# - "production": Uses OpenRouter (https://openrouter.ai/api/v1), falling back to local Ollama if out of credits
+# - "local": Uses local Ollama (http://localhost:11434)
+llm:
+  mode: "production"
+  model: "gemma4:31b"
+  local:
+    url: "http://localhost:11434"
+  cloud:
+    url: "https://api.ollama.com"
+    api_key: "${OLLAMA_API_KEY}"
+  openrouter:
+    url: "https://openrouter.ai/api/v1"
+    api_key: "${OPENROUTER_API_KEY}"
+    model: "openai/gpt-oss-safeguard-20b"
+    fallback_url: "http://localhost:11434"
+    fallback_model: "gemma4:e2b"
+mcp:
+  - name: "everything"
+    command: "npx"
+    args: ["-y", "@modelcontextprotocol/server-everything"]

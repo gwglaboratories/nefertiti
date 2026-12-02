@@ -1,0 +1,15 @@
+[project]
+name = "livekit-test"
+version = "0.1.0"
+description = "Add your description here"
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = [
+    "livekit-agents>=1.8.3",
+    "livekit-plugins-openai>=1.8.3",
+    "livekit-plugins-silero>=1.8.3",
+    "numpy<2",
+    "onnxruntime==1.18.1",
+    "python-dotenv>=1.2.3",
+    "sherpa-onnx>=1.13.8",
+]

@@ -1,0 +1,45 @@
+[package]
+name = "backend"
+version = "0.1.0"
+edition = "2024"
+
+[[bin]]
+name = "server"
+path = "src/main.rs"
+
+[dependencies]
+axum = { version = "0.7", features = ["ws", "multipart"] }
+tokio = { version = "1.0", features = ["full"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+reqwest = { version = "0.12", features = ["json", "stream", "multipart"] }
+futures-util = "0.3"
+tower-http = { version = "0.5", features = ["cors"] }
+uuid = { version = "1.0", features = ["v4", "serde"] }
+chrono = { version = "0.4", features = ["serde"] }
+bytes = "1"
+dotenvy = "0.15"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+rusqlite = { version = "0.31.0", features = ["bundled-sqlcipher"] }
+r2d2 = "0.8"
+r2d2_sqlite = "0.24.0"
+tokio-postgres = { version = "0.7", features = ["with-chrono-0_4", "with-serde_json-1", "with-uuid-1"] }
+deadpool-postgres = "0.14"
+tokio-postgres-rustls = "0.13"
+postgres-native-tls = "0.5"
+native-tls = "0.2"
+rustls = "0.23"
+webpki-roots = "0.26"
+jsonwebtoken = "9"
+bcrypt = "0.15"
+sha2 = "0.10.8"
+hmac = "0.12.1"
+hex = "0.4.3"
+rand = "0.8.5"
+rust-s3 = "0.37.2"
+regex = "1.10"
+ml-kem = "0.3"
+aes-gcm = "0.10"
+
+

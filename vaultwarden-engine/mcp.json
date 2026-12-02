@@ -1,0 +1,14 @@
+{
+  "mcpServers": {
+    "vaultwarden": {
+      "command": "python3",
+      "args": [
+        "./vaultwarden-engine/mcp_server.py"
+      ],
+      "env": {
+        "VAULTWARDEN_URL": "http://localhost:8085"
+      },
+      "disabled": false
+    }
+  }
+}
