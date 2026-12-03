@@ -703,6 +703,51 @@ func main() {
 		})
 	})
 
+	// Development Verification Endpoint: runs the same test suite against original code and
+	// deliberately broken copies (auto AST mutations + optional custom mutants), returning
+	// runner-captured runtime, command, exit code, test counts, and assertion-tied explanations.
+	http.HandleFunc("/dev/verify", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		var req struct {
+			ModuleName     string       `json:"module_name"`
+			SourceCode     string       `json:"source_code"`
+			TestCode       string       `json:"test_code"`
+			CustomMutants  []MutantSpec `json:"custom_mutants"`
+			MaxAutoMutants int          `json:"max_auto_mutants"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			http.Error(w, "Invalid JSON", http.StatusBadRequest)
+			return
+		}
+		if req.MaxAutoMutants <= 0 {
+			req.MaxAutoMutants = 4
+		}
+		report, err := VerifyPythonCodeWithMutations(
+			r.Context(),
+			req.ModuleName,
+			req.SourceCode,
+			req.TestCode,
+			req.CustomMutants,
+			req.MaxAutoMutants,
+		)
+		w.Header().Set("Content-Type", "application/json")
+		if err != nil {
+			w.WriteHeader(http.StatusBadRequest)
+			_ = json.NewEncoder(w).Encode(map[string]interface{}{
+				"status": "error",
+				"error":  err.Error(),
+			})
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]interface{}{
+			"status": "ok",
+			"report": report,
+		})
+	})
+
 	http.Handle("/", restHandler)
 
 	// mDNS Advertisement

@@ -842,6 +842,110 @@ class CorePngConformanceTests(unittest.IsolatedAsyncioTestCase):
             clean,
         )
 
+    def test_enforce_output_discipline_reconciles_pricing_tie_sole_winner(self):
+        contradicted = (
+            "Cost breakdown:\n"
+            "- Option A: £100 + £20 fee = £120\n"
+            "- Option B: £120 flat = £120\n\n"
+            "Summary: Option A is the cheapest option and clear winner."
+        )
+        reconciled = t3_gateway.enforce_output_discipline("Compare Option A vs Option B pricing", contradicted)
+        self.assertNotIn("clear winner", reconciled)
+        self.assertIn("Option A and Option B are tied at £120", reconciled)
+        self.assertIn("no sole winner on price alone", reconciled)
+
+        honest_tie = (
+            "- Option A: £120\n"
+            "- Option B: £120\n\n"
+            "Summary: Both Option A and Option B are tied at £120, so there is no sole winner."
+        )
+        self.assertEqual(
+            t3_gateway.enforce_output_discipline("Compare Option A vs Option B pricing", honest_tie),
+            honest_tie,
+        )
+
+    async def test_hermes_tool_verify_code_mutations_dispatch(self):
+        turn = {"n": 0}
+        tool_messages = []
+
+        class FakeResp:
+            status_code = 200
+
+            def __init__(self, body):
+                self._body = body
+
+            def json(self):
+                return self._body
+
+        class FakeClient:
+            def __init__(self, *args, **kwargs):
+                pass
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *args):
+                return False
+
+            async def post(self, url, json=None, headers=None):
+                turn["n"] += 1
+                if turn["n"] == 1:
+                    return FakeResp({
+                        "choices": [{
+                            "message": {
+                                "role": "assistant",
+                                "content": None,
+                                "tool_calls": [{
+                                    "id": "call_mut_1",
+                                    "type": "function",
+                                    "function": {
+                                        "name": "tool_verify_code_mutations",
+                                        "arguments": '{"module_name": "dedup", "source_code": "def f(xs): return xs[0]"}',
+                                    },
+                                }],
+                            }
+                        }]
+                    })
+                tool_messages.extend([m for m in (json or {}).get("messages", []) if m.get("role") == "tool"])
+                return FakeResp({
+                    "choices": [{
+                        "message": {
+                            "role": "assistant",
+                            "content": "Verified 1/1 mutants killed; exit_code=1 detected by assert res == 'first'.",
+                        }
+                    }]
+                })
+
+        fake_verify_res = {
+            "status": "ok",
+            "report": {
+                "passed": True,
+                "mutants_tested": 1,
+                "mutants_killed": 1,
+                "original_run": {"command": "python3 -I dedup.py --self-test", "exit_code": 0, "runtime_ms": 18, "tests_run": 1},
+                "results": [{
+                    "mutant_id": "M1",
+                    "category": "first_record_wins_to_last_record_wins",
+                    "detected": True,
+                    "detecting_assertion": "assert res == 'first'",
+                    "mutant_run": {"exit_code": 1, "runtime_ms": 16, "tests_run": 1, "tests_failed": 1},
+                }],
+            },
+        }
+        with (
+            patch.object(t3_gateway.httpx, "AsyncClient", FakeClient),
+            patch.object(t3_gateway, "verify_code_mutations", AsyncMock(return_value=fake_verify_res)),
+        ):
+            out = await t3_gateway.call_hermes_framework(
+                "Verify dedup first-record-wins requirement with mutation tests",
+                "alice",
+                [],
+            )
+
+        self.assertIn("1/1 mutants killed", out)
+        self.assertEqual(len(tool_messages), 1)
+        self.assertEqual(tool_messages[0]["name"], "tool_verify_code_mutations")
+
 
 if __name__ == "__main__":
     unittest.main()

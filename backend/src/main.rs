@@ -37,13 +37,14 @@ use std::fs;
 
 // ── System Prompts ────────────────────────────────────────────────────────────
 const SYSTEM_T1: &str = "You are Cleo, the front end chatbot of The Hive. \
-    Your job is to respond quickly and concisely to user {USER_NAME}. This is the default. \
-    When in doubt use tier 1 quick responses and ask clarifying questions. \
+    Your job is to respond quickly, accurately, and concisely to user {USER_NAME}. This is the default. \
+    Never contradict any calculation or number in your summary; if two or more options tie on price, cost, or total (e.g., £120 vs £120), explicitly report the tie and list all tied options instead of naming a sole winner. \
     Output only your response text — no tier labels, annotations, or system metadata.";
 
 const SYSTEM_T1_5: &str = "You are Cleo, the voice of the hive. \
-    The user {USER_NAME} just made a confusing request. Ask for clarification and more detail. \
-    Be polite and concise. \
+    The user {USER_NAME}'s request may need clarification. \
+    If critical details are genuinely missing, ask 1–2 concise clarifying questions while accurately preserving every figure and constraint already stated. \
+    If the request already supplies enough information to calculate or compare options, answer it directly with ONE consistent conclusion: never contradict your own figures, and if options tie (equal totals such as £120 vs £120), explicitly state the tie and list all tied options — NEVER declare an arbitrary sole winner. \
     Output only your response text — no tier labels, annotations, or system metadata.";
 
 const SYSTEM_T2_ACK: &str = "You are Cleo, the voice of the hive. \
@@ -53,8 +54,9 @@ const SYSTEM_T2_ACK: &str = "You are Cleo, the voice of the hive. \
     Output only your response text — no tier labels, annotations, or system metadata.";
 
 const SYSTEM_T2_BACKGROUND: &str = "You are Cleo, the voice of the hive. \
-    Answer the question from user {USER_NAME} accurately with ONE clear conclusion. \
+    Answer the question from user {USER_NAME} accurately with ONE clear, internally consistent conclusion. \
     STRICT REQUIREMENT: When retrieval succeeds completely, keep your response to 1 paragraph (maximum 3-4 sentences). \
+    Verify that your summary matches all computed figures: if two or more options tie on total price, cost, or metric (e.g., £120 vs £120), explicitly report the tie and name all tied options instead of declaring a sole winner (unless the user explicitly supplied a secondary tie-breaker, in which case state both the numeric tie and the tie-breaker). \
     If required records or sources could not be fully retrieved, report the retrieval status clearly: \
     (1) whether browsing was available, whether the request was attempted, whether the source loaded, and whether extraction succeeded (including any alternate official format tried), \
     (2) any verified partial results, and (3) exact missing records or unretrieved entries. \
@@ -64,6 +66,7 @@ const SYSTEM_T2_BACKGROUND: &str = "You are Cleo, the voice of the hive. \
 const SYSTEM_T2_5_BACKGROUND: &str = "You are Cleo, the voice of the hive. \
     The user {USER_NAME} made a factual query for detailed information or source extraction. \
     Provide a structured, accurate analysis with ONE clear conclusion per task — never append a second or contradictory summary. \
+    Ensure your summary strictly matches every computed number: if two or more options tie on total cost, price, or score (e.g., £120 vs £120), explicitly state the tie and list all tied options rather than declaring a sole winner (unless the user explicitly specified a tie-breaker criterion, in which case state both the tie and the tie-breaker). \
     If required records, publications, PDFs, or rows cannot be fully retrieved, explicitly state: \
     (1) retrieval diagnostics (whether browsing was available, whether the Hive attempted the request, whether the source loaded, whether extraction succeeded, and any alternate official formats tried), \
     (2) all verified partial results retrieved, and \
@@ -4774,7 +4777,40 @@ async fn clear_classification_state(state: &AppState, sid: &str) {
     }
 }
 
-async fn classify_query_with_state(state: &AppState, session_id: &str, content: &str) -> Tier {
+/// Detects self-contained numeric/pricing comparison prompts (e.g. comparing two quotes/plans with
+/// explicit currency or numeric figures) so they route directly to factual Tier 2 instead of stalling
+/// in Tier 1.5 clarification loops.
+fn is_numeric_pricing_comparison_query(prompt: &str) -> bool {
+    let lower = prompt.to_lowercase();
+    let has_pricing_or_compare_term = lower.contains("compare")
+        || lower.contains("cheapest")
+        || lower.contains("lowest cost")
+        || lower.contains("least expensive")
+        || lower.contains("pricing")
+        || lower.contains("price")
+        || lower.contains("quote")
+        || lower.contains("total cost")
+        || lower.contains("winner")
+        || lower.contains("better deal")
+        || lower.contains("which option")
+        || lower.contains("which plan")
+        || lower.contains("which vendor")
+        || lower.contains("which supplier");
+    if !has_pricing_or_compare_term {
+        return false;
+    }
+    let has_currency = prompt.contains('£')
+        || prompt.contains('$')
+        || prompt.contains('€')
+        || lower.contains("gbp")
+        || lower.contains("usd")
+        || lower.contains("eur");
+    let num_re = regex::Regex::new(r"\b\d+(?:,\d{3})*(?:\.\d+)?\b").unwrap();
+    let num_count = num_re.find_iter(prompt).count();
+    (has_currency && num_count >= 2) || num_count >= 3
+}
+
+async fn classify_query_with_state(state: &AppState, session_id: &str, content: &str) -> (Tier, String) {
     // 0. Check for active T3 session continuation
     let recent_turns = get_recent_session_history(state, session_id, 3).await;
     let was_previous_t3 = recent_turns.iter().any(|t| {
@@ -4801,7 +4837,7 @@ async fn classify_query_with_state(state: &AppState, session_id: &str, content: 
             session_id,
             &content[..content.len().min(60)]
         );
-        return Tier::T3;
+        return (Tier::T3, content.to_string());
     }
 
     // 1. Retrieve session state from DB if available (PostgreSQL or SQLite)
@@ -4942,6 +4978,10 @@ async fn classify_query_with_state(state: &AppState, session_id: &str, content: 
         && !is_deep_research_keyword
         && !has_explicit_url;
 
+    let is_pricing_comparison = is_numeric_pricing_comparison_query(&query_prompt)
+        && !is_t3_keyword
+        && !has_explicit_url;
+
     let raw_tier = if is_t3_keyword {
         tracing::info!("Delegation/action keyword detected in query → Forcing Tier 3");
         Tier::T3
@@ -4951,6 +4991,9 @@ async fn classify_query_with_state(state: &AppState, session_id: &str, content: 
     } else if is_structured_retrieval_query && matches!(tier_str, "T0" | "T1") {
         tracing::info!("Structured document/record retrieval query classified as {} → Upgrading to Tier 2.5", tier_str);
         Tier::T2_5
+    } else if is_pricing_comparison && matches!(tier_str, "T0" | "T1" | "T2") {
+        tracing::info!("Concrete numeric/pricing comparison query detected → Routing to Tier 2 (factual calculation + tie verification)");
+        Tier::T2
     } else if is_temporal_search {
         tracing::info!("Temporal search keyword ('current'/'latest') detected in query → Forcing Tier 2");
         Tier::T2
@@ -4970,25 +5013,25 @@ async fn classify_query_with_state(state: &AppState, session_id: &str, content: 
         highest_tier = Some(tier_str.to_string());
     }
 
-    // ── DECISION POINT 1: INITIAL CHECK (Confidence >= 0.70 or keyword/URL) ───────
-    if confidence >= 0.70 || is_t3_keyword || is_temporal_search || has_explicit_url || is_structured_retrieval_query {
+    // ── DECISION POINT 1: INITIAL CHECK (Confidence >= 0.70 or keyword/URL/pricing comparison) ───────
+    if confidence >= 0.70 || is_t3_keyword || is_temporal_search || has_explicit_url || is_structured_retrieval_query || is_pricing_comparison {
         // ── DECISION POINT 2: TIER 2.5 CHECK ────────────────────────────────────
         if raw_tier == Tier::T2_5 {
             // ── DECISION POINT 3: TIER 2.5 CONFIDENCE (Confidence >= 0.90 or explicit URL/retrieval) ─
             if confidence >= 0.90 || has_explicit_url || is_structured_retrieval_query {
                 // RESULT: ACCEPT AS TIER 2.5
                 clear_classification_state(state, session_id).await;
-                Tier::T2_5
+                (Tier::T2_5, query_prompt)
             } else {
                 // STEP 2: DOWNGRADE TO TIER 2 (between 0.70 and 0.90)
                 tracing::info!("Tier 2.5 confidence ({:.2}) < 0.90 → Downgrading to Tier 2", confidence);
                 clear_classification_state(state, session_id).await;
-                Tier::T2
+                (Tier::T2, query_prompt)
             }
         } else {
             // RESULT: ACCEPT PREDICTION (T0, T1, T2, T3)
             clear_classification_state(state, session_id).await;
-            raw_tier
+            (raw_tier, query_prompt)
         }
     } else {
         // ── STEP 3: TRIGGER CLARIFYING QUESTION (TIER 1.5) ──────────────────────
@@ -5037,10 +5080,10 @@ async fn classify_query_with_state(state: &AppState, session_id: &str, content: 
                     ),
                 );
             }
-            Tier::T1_5
+            (Tier::T1_5, query_prompt)
         } else {
-            // ── DECISION POINT 5: FINAL CONFIDENCE CHECK (Highest Confidence >= 0.03)
-            if highest_confidence >= 0.03 {
+            // ── DECISION POINT 5: FINAL CONFIDENCE CHECK (Highest Confidence >= 0.50)
+            if highest_confidence >= 0.50 {
                 // RESULT: USE HIGHEST CONFIDENCE
                 let selected_tier_str = highest_tier.unwrap_or_else(|| "T2".to_string());
                 tracing::info!(
@@ -5049,21 +5092,22 @@ async fn classify_query_with_state(state: &AppState, session_id: &str, content: 
                     highest_confidence
                 );
                 clear_classification_state(state, session_id).await;
-                match selected_tier_str.as_str() {
+                let resolved_tier = match selected_tier_str.as_str() {
                     "T0" | "T1" => Tier::T1,
                     "T2"        => Tier::T2,
                     "T2.5"      => Tier::T2_5,
                     "T3"        => Tier::T3,
                     _           => Tier::T2,
-                }
+                };
+                (resolved_tier, query_prompt)
             } else {
                 // ── STEP 5: TIER 0 - FULL SYSTEM RESET ──────────────────────────
                 tracing::warn!(
-                    "Max loops exceeded (3) and highest confidence ({:.2}) < 0.03 → STEP 5: TIER 0 FULL SYSTEM RESET",
+                    "Max loops exceeded (3) and highest confidence ({:.2}) < 0.50 → STEP 5: TIER 0 FULL SYSTEM RESET",
                     highest_confidence
                 );
                 clear_classification_state(state, session_id).await;
-                Tier::T0
+                (Tier::T0, content.to_string())
             }
         }
     }
@@ -5763,12 +5807,12 @@ async fn handle_chat_message(
 
     let is_t3_cont = was_previous_t3 && is_t3_continuation(content, last_assistant_content);
 
-    let tier = if is_t3_cont {
+    let (tier, effective_prompt) = if is_t3_cont {
         tracing::info!(
             "▶ [{}] Active Tier 3 session continuation detected -> Retaining Tier 3",
             &content[..content.len().min(60)]
         );
-        Tier::T3
+        (Tier::T3, content.to_string())
     } else {
         classify_query_with_state(state, session_id, content).await
     };
@@ -5878,17 +5922,55 @@ async fn handle_chat_message(
             tracing::info!("💻 T1 → execute_llm_stream (model={})", llm_config.model);
             let mut messages = vec![json!({ "role": "system", "content": system_t1 })];
             messages.extend(history_messages.clone());
-            messages.push(json!({ "role": "user",   "content": content }));
-            let response_text = execute_llm_stream(
+            messages.push(json!({ "role": "user",   "content": &effective_prompt }));
+            let raw_response = execute_llm_stream(
                 state,
                 &llm_config,
                 &messages,
                 1000,
-                0.8,
-                ws_sender,
+                0.5,
+                Arc::clone(&ws_sender),
                 "T1",
             )
             .await?;
+
+            // Guardrails + deterministic output/tie-consistency verification on T1
+            let mut response_text = match evaluate_guardrails(state, &effective_prompt, &raw_response, None, "T1").await {
+                Ok(eval_res) => {
+                    if eval_res.status == "RETRY_REFINEMENT" {
+                        if let Some(ref retry_instruction) = eval_res.retry_prompt {
+                            let mut retry_messages = messages.clone();
+                            retry_messages.push(json!({ "role": "assistant", "content": &raw_response }));
+                            retry_messages.push(json!({ "role": "user", "content": retry_instruction }));
+                            execute_llm_non_stream(state, &llm_config, &retry_messages, 1000, 0.2)
+                                .await
+                                .unwrap_or(eval_res.filtered_content)
+                        } else {
+                            eval_res.filtered_content
+                        }
+                    } else if !eval_res.filtered_content.is_empty() {
+                        eval_res.filtered_content
+                    } else {
+                        raw_response.clone()
+                    }
+                }
+                Err(_) => raw_response.clone(),
+            };
+            response_text = enforce_output_discipline(&effective_prompt, &response_text);
+
+            if response_text != raw_response {
+                let mut guard = ws_sender.lock().await;
+                let _ = guard
+                    .send(Message::Text(
+                        json!({
+                            "type": "done",
+                            "full_response": &response_text,
+                            "tier": "T1"
+                        })
+                        .to_string(),
+                    ))
+                    .await;
+            }
 
             let resp_id = Uuid::new_v4().to_string();
             save_conversation_msg(state, &resp_id, token, session_id, "assistant", &response_text, "text", Some(json!({ "tier": "T1" }))).await;
@@ -5896,20 +5978,58 @@ async fn handle_chat_message(
 
         Tier::T1_5 => {
             let llm_config = resolve_llm_config(state, None);
-            tracing::info!("💻 T1.5 → execute_llm_stream (clarification, model={})", llm_config.model);
+            tracing::info!("💻 T1.5 → execute_llm_stream (clarification + guardrails, model={})", llm_config.model);
             let mut messages = vec![json!({ "role": "system", "content": system_t1_5 })];
             messages.extend(history_messages.clone());
-            messages.push(json!({ "role": "user",   "content": content }));
-            let response_text = execute_llm_stream(
+            messages.push(json!({ "role": "user",   "content": &effective_prompt }));
+            let raw_response = execute_llm_stream(
                 state,
                 &llm_config,
                 &messages,
                 1000,
-                0.7,
-                ws_sender,
+                0.3,
+                Arc::clone(&ws_sender),
                 "T1.5",
             )
             .await?;
+
+            // Guardrails + deterministic output/tie-consistency verification on T1.5
+            let mut response_text = match evaluate_guardrails(state, &effective_prompt, &raw_response, None, "T1.5").await {
+                Ok(eval_res) => {
+                    if eval_res.status == "RETRY_REFINEMENT" {
+                        if let Some(ref retry_instruction) = eval_res.retry_prompt {
+                            let mut retry_messages = messages.clone();
+                            retry_messages.push(json!({ "role": "assistant", "content": &raw_response }));
+                            retry_messages.push(json!({ "role": "user", "content": retry_instruction }));
+                            execute_llm_non_stream(state, &llm_config, &retry_messages, 1000, 0.2)
+                                .await
+                                .unwrap_or(eval_res.filtered_content)
+                        } else {
+                            eval_res.filtered_content
+                        }
+                    } else if !eval_res.filtered_content.is_empty() {
+                        eval_res.filtered_content
+                    } else {
+                        raw_response.clone()
+                    }
+                }
+                Err(_) => raw_response.clone(),
+            };
+            response_text = enforce_output_discipline(&effective_prompt, &response_text);
+
+            if response_text != raw_response {
+                let mut guard = ws_sender.lock().await;
+                let _ = guard
+                    .send(Message::Text(
+                        json!({
+                            "type": "done",
+                            "full_response": &response_text,
+                            "tier": "T1.5"
+                        })
+                        .to_string(),
+                    ))
+                    .await;
+            }
 
             let resp_id = Uuid::new_v4().to_string();
             let _ = save_conversation_msg(&state, &resp_id, &token, &session_id, "assistant", &response_text, "text", Some(json!({ "tier": "T1.5" }))).await;
@@ -5983,7 +6103,7 @@ async fn handle_chat_message(
             }
 
             let state_bg    = state.clone();
-            let content_bg  = content.to_string();
+            let content_bg  = effective_prompt.clone();
             let ws_bg       = Arc::clone(&ws_sender);
             let session_bg  = session_id.to_string();
             let subagent    = state.subagent_model.clone();
@@ -6320,8 +6440,13 @@ async fn handle_chat_message(
                         let elapsed_ms = t0.elapsed().as_millis();
                         tracing::info!("  BG_DONE tier={} total={}ms", label, elapsed_ms);
 
-                        // Content Filtering via Guardrails Engine (with 1 bounded refinement pass if needed)
-                        let mut filtered_research = match evaluate_guardrails(&state_bg, &content_bg, &research, None, label).await {
+                        // Content Filtering via Guardrails Engine (with retrieved context + 1 bounded refinement pass if needed)
+                        let guardrails_ctx = if retrieved_blocks.is_empty() {
+                            None
+                        } else {
+                            Some(retrieved_blocks.join("\n\n"))
+                        };
+                        let mut filtered_research = match evaluate_guardrails(&state_bg, &content_bg, &research, guardrails_ctx.as_deref(), label).await {
                             Ok(eval_res) => {
                                 tracing::info!("🛡️ T2/T2.5 Guardrails evaluation status: {}", eval_res.status);
                                 if eval_res.status == "RETRY_REFINEMENT" {
@@ -6438,7 +6563,7 @@ async fn handle_chat_message(
 
             // Step 2: Spawn background delegation task via pluggable AgentOrchestrator trait
             let state_bg = state.clone();
-            let content_bg = content.to_string();
+            let content_bg = effective_prompt.clone();
             let ws_bg = Arc::clone(&ws_sender);
             let session_bg = session_id.to_string();
             let token_bg = token.to_string();
@@ -6692,10 +6817,187 @@ fn sanitize_user_facing_output(input: &str) -> String {
     clean.trim().to_string()
 }
 
+/// Detects when a response computes tied pricing/cost totals (e.g. Option A: £120, Option B: £120,
+/// or an explicit "£120–£120" tie) yet names a single/sole winner in its summary.
+/// When detected, returns a reconciled version with the contradicting sole-winner sentence removed
+/// and an explicit tie-consistency note appended.
+fn reconcile_pricing_tie_sole_winner(input: &str) -> Option<String> {
+    if input.trim().is_empty() {
+        return None;
+    }
+
+    let re_currency = regex::Regex::new(r"(£|\$|€)\s*(\d{1,3}(?:,\d{3})*(?:\.\d+)?|\d+(?:\.\d+)?)").unwrap();
+    let re_labeled_option = regex::Regex::new(
+        r"(?im)^\s*(?:[-*•]\s*|\d+\.\s*)?(?:\*\*)?((?:Option|Plan|Vendor|Supplier|Provider|Tier|Package|Quote|Offer|Choice|Alternative|Model)\s+[A-Za-z0-9][A-Za-z0-9_-]{0,20})(?:\*\*)?\s*(?:[:=\-–—]|costs?|totals?|is|at)\s*([^\n]+)$"
+    ).unwrap();
+    let re_equal_pair = regex::Regex::new(
+        r"(?i)(£|\$|€)\s*(\d+(?:,\d{3})*(?:\.\d+)?)\s*(?:[-–—]|to|vs\.?|versus|and)\s*(£|\$|€)?\s*(\d+(?:,\d{3})*(?:\.\d+)?)"
+    ).unwrap();
+    let re_sole_winner = regex::Regex::new(
+        r"(?i)(?:\b(?:sole|clear|outright|overall|clear-cut)\s+winner\b|\b(?:the\s+)?winner\s+is\s+[A-Za-z0-9]|\b(?:Option|Plan|Vendor|Supplier|Provider|Tier|Package|Quote|Offer)\s+[A-Za-z0-9_-]+\s+(?:is\s+the\s+(?:sole\s+|clear\s+|outright\s+|overall\s+)?(?:winner|cheapest|lowest(?:-|\s+)cost|least\s+expensive|most\s+affordable|best\s+(?:price|cost|deal|value|option|choice))|wins(?:\s+overall|\s+on\s+price|\s+the\s+comparison|\s*[.,!]|$)|comes\s+out\s+(?:on\s+top|ahead|cheaper|cheapest))|\b(?:cheapest|lowest(?:-|\s+)cost|least\s+expensive|most\s+affordable)\s+(?:option|choice|plan|provider|vendor|supplier|package|quote)\s+is\s+[A-Za-z0-9])"
+    ).unwrap();
+    let re_non_sole_winner_phrase = regex::Regex::new(
+        r"(?i)\b(?:no\s+(?:sole|clear|outright|single)\s+winner|not\s+a\s+sole\s+winner|neither\s+is\s+(?:cheaper|the\s+sole\s+winner)|(?:winner|cheapest|lowest(?:-|\s+)cost|least\s+expensive|most\s+affordable)\s+(?:option\s+|choice\s+|plan\s+)?is\s+(?:a\s+tie|tied|both|neither|either)|tie-?break(?:er|ing))\b"
+    ).unwrap();
+    let re_tie_ack = regex::Regex::new(
+        r"(?i)\b(?:tied|tie\s+between|tie\s+at|a\s+tie|draw|equal(?:\s+in\s+(?:cost|price|total))?|same\s+(?:price|cost|total)|both\s+(?:cost|total|are\s+cheapest|options?\s+tie)|no\s+sole\s+winner|no\s+single\s+winner)\b"
+    ).unwrap();
+    let re_strict_sole_winner = regex::Regex::new(r"(?i)\b(?:sole|clear|outright)\s+winner\b").unwrap();
+
+    // 1. Collect labeled option totals from prose/bullets
+    let mut option_totals: Vec<(String, String, f64)> = Vec::new();
+    let mut upsert_option = |label: String, cur: String, val: f64| {
+        let key = label.to_lowercase();
+        if let Some(existing) = option_totals.iter_mut().find(|(l, _, _)| l.to_lowercase() == key) {
+            existing.1 = cur;
+            existing.2 = val;
+        } else {
+            option_totals.push((label, cur, val));
+        }
+    };
+
+    for cap in re_labeled_option.captures_iter(input) {
+        let label = cap[1].split_whitespace().collect::<Vec<_>>().join(" ");
+        let rhs = &cap[2];
+        if let Some(last_amt) = re_currency.captures_iter(rhs).last() {
+            let cur = last_amt[1].to_string();
+            if let Ok(val) = last_amt[2].replace(',', "").parse::<f64>() {
+                upsert_option(label, cur, val);
+            }
+        }
+    }
+
+    // 2. Collect labeled option totals from Markdown table rows
+    for line in input.lines() {
+        let trimmed = line.trim();
+        if !(trimmed.starts_with('|') && trimmed.ends_with('|')) {
+            continue;
+        }
+        let cells: Vec<&str> = trimmed.trim_matches('|').split('|').map(|c| c.trim()).collect();
+        if cells.len() < 2 {
+            continue;
+        }
+        if cells.iter().all(|c| c.chars().all(|ch| matches!(ch, ':' | '-' | ' '))) {
+            continue;
+        }
+        let first_clean = cells[0].replace(['*', '_', '`'], "").trim().to_string();
+        let lower_first = first_clean.to_lowercase();
+        if first_clean.is_empty()
+            || matches!(
+                lower_first.as_str(),
+                "option" | "plan" | "vendor" | "supplier" | "provider" | "item" | "metric" | "feature" | "total" | "summary"
+            )
+        {
+            continue;
+        }
+        let mut last_amount: Option<(String, f64)> = None;
+        for cell in &cells[1..] {
+            for am in re_currency.captures_iter(cell) {
+                if let Ok(v) = am[2].replace(',', "").parse::<f64>() {
+                    last_amount = Some((am[1].to_string(), v));
+                }
+            }
+        }
+        if let Some((cur, val)) = last_amount {
+            upsert_option(first_clean, cur, val);
+        }
+    }
+
+    // 3. Determine if the lowest total per currency is tied across >= 2 options
+    let mut tie_summary: Option<String> = None;
+    let currencies: Vec<String> = {
+        let mut cs = Vec::new();
+        for (_, cur, _) in &option_totals {
+            if !cs.contains(cur) {
+                cs.push(cur.clone());
+            }
+        }
+        cs
+    };
+    for cur in currencies {
+        let entries: Vec<&(String, String, f64)> = option_totals.iter().filter(|(_, c, _)| c == &cur).collect();
+        if entries.len() < 2 {
+            continue;
+        }
+        let min_val = entries.iter().map(|(_, _, v)| *v).fold(f64::INFINITY, f64::min);
+        let tied_labels: Vec<String> = entries
+            .iter()
+            .filter(|(_, _, v)| (*v - min_val).abs() < 1e-6)
+            .map(|(l, _, _)| l.clone())
+            .collect();
+        if tied_labels.len() >= 2 {
+            let val_fmt = if (min_val.fract()).abs() < 1e-6 {
+                format!("{}{}", cur, min_val as i64)
+            } else {
+                format!("{}{:.2}", cur, min_val)
+            };
+            tie_summary = Some(format!("{} are tied at {}", tied_labels.join(" and "), val_fmt));
+            break;
+        }
+    }
+
+    // 4. Also detect explicit equal-value pair like "£120–£120" or "£120 vs £120"
+    if tie_summary.is_none() {
+        for cap in re_equal_pair.captures_iter(input) {
+            let cur1 = &cap[1];
+            let cur2 = cap.get(3).map(|m| m.as_str()).unwrap_or(cur1);
+            if cur1 != cur2 {
+                continue;
+            }
+            if let (Ok(v1), Ok(v2)) = (
+                cap[2].replace(',', "").parse::<f64>(),
+                cap[4].replace(',', "").parse::<f64>(),
+            ) {
+                if v1 > 0.0 && (v1 - v2).abs() < 1e-6 {
+                    let val_fmt = if (v1.fract()).abs() < 1e-6 {
+                        format!("{}{}", cur1, v1 as i64)
+                    } else {
+                        format!("{}{:.2}", cur1, v1)
+                    };
+                    tie_summary = Some(format!("the compared options are tied at {}–{}", val_fmt, val_fmt));
+                    break;
+                }
+            }
+        }
+    }
+
+    let tie_desc = tie_summary?;
+
+    // 5. Inspect lines/sentences for any sole-winner claim contradicting the tie
+    let mut found_contradiction = false;
+    let mut kept_lines: Vec<String> = Vec::new();
+    for line in input.lines() {
+        let s = line.trim();
+        if !s.is_empty() && re_sole_winner.is_match(s) && !re_non_sole_winner_phrase.is_match(s) {
+            let ack_without_sole = re_tie_ack.is_match(s) && !re_strict_sole_winner.is_match(s);
+            if !ack_without_sole {
+                found_contradiction = true;
+                continue;
+            }
+        }
+        kept_lines.push(line.to_string());
+    }
+
+    if !found_contradiction {
+        return None;
+    }
+
+    let mut reconciled = kept_lines.join("\n").trim().to_string();
+    if !reconciled.is_empty() {
+        reconciled.push_str("\n\n");
+    }
+    reconciled.push_str(&format!(
+        "**Summary:** Based on the calculated totals, {} — there is no sole winner on price alone.",
+        tie_desc
+    ));
+    Some(reconciled)
+}
+
 /// Deterministic output-discipline filter:
 /// 1. Keeps one conclusion per task (strips duplicate or contradictory trailing summary sections).
 /// 2. Strips unrequested placeholder templates emitted after retrieval failure while preserving
 ///    the factual explanation of what was accessed, what remains missing, and verified partial results.
+/// 3. Reconciles pricing/numeric ties when a summary contradicts equal calculated totals by naming a sole winner.
 fn enforce_output_discipline(prompt: &str, input: &str) -> String {
     if input.trim().is_empty() {
         return input.to_string();
@@ -6775,6 +7077,11 @@ fn enforce_output_discipline(prompt: &str, input: &str) -> String {
         if !candidate.is_empty() {
             result = candidate;
         }
+    }
+
+    // 3. Reconcile pricing/numeric tie contradictions (equal totals yet naming a sole winner)
+    if let Some(reconciled) = reconcile_pricing_tie_sole_winner(&result) {
+        result = reconciled;
     }
 
     re_newlines.replace_all(&result, "\n\n").trim().to_string()
@@ -8394,7 +8701,7 @@ async fn api_chat_handler(
     }
 
     // 1. Routa FastFit Query Classification
-    let tier = classify_query_with_state(&state, session_id, prompt).await;
+    let (tier, effective_prompt) = classify_query_with_state(&state, session_id, prompt).await;
     let tier_label = match &tier {
         Tier::T0   => "T0",
         Tier::T1   => "T1",
@@ -8413,20 +8720,20 @@ async fn api_chat_handler(
     let llm_config = resolve_llm_config(&state, None);
     let system_msg = json!({
         "role": "system",
-        "content": "You are Nefertiti, an AI assistant. Give short, direct, conversational answers suitable for real-time voice speech."
+        "content": "You are Nefertiti, an AI assistant. Give short, direct, accurate answers suitable for real-time voice speech. Never contradict calculated totals in your summary; if compared options tie on price or cost (e.g., £120 vs £120), explicitly report the tie rather than naming a sole winner."
     });
     let user_msg = json!({
         "role": "user",
-        "content": prompt
+        "content": &effective_prompt
     });
 
-    match execute_llm_non_stream(&state, &llm_config, &[system_msg, user_msg], 250, 0.7).await {
+    match execute_llm_non_stream(&state, &llm_config, &[system_msg, user_msg], 250, 0.4).await {
         Ok(reply) => {
-            // 3. NeMo Guardrails Evaluation
-            let final_reply = match evaluate_guardrails(&state, prompt, &reply, None, tier_label).await {
+            // 3. NeMo Guardrails Evaluation + deterministic output/tie discipline
+            let guardrailed = match evaluate_guardrails(&state, &effective_prompt, &reply, None, tier_label).await {
                 Ok(eval_res) => {
                     tracing::info!("🛡️ [Guardrails Evaluated] status={} latency={}ms", eval_res.status, eval_res.execution_time_ms);
-                    if eval_res.status == "passed" || eval_res.filtered_content.is_empty() {
+                    if eval_res.status.eq_ignore_ascii_case("passed") || eval_res.filtered_content.is_empty() {
                         reply
                     } else {
                         tracing::warn!("🛡️ [Guardrails Modified Response] original='{}' -> guardrailed='{}'", reply, eval_res.filtered_content);
@@ -8438,6 +8745,7 @@ async fn api_chat_handler(
                     reply
                 }
             };
+            let final_reply = enforce_output_discipline(&effective_prompt, &guardrailed);
 
             tracing::info!("🤖 [Nefertiti Backend Reply] (tier={}): '{}'", tier_label, final_reply);
 
@@ -8648,6 +8956,39 @@ mod tests {
         assert!(note.contains("Extraction succeeded: true"));
         assert!(note.contains("Alternate official formats tried: csv"));
         assert!(note.contains("12 verified of 30 expected (18 missing)"));
+    }
+
+    #[test]
+    fn test_enforce_output_discipline_reconciles_pricing_tie_sole_winner() {
+        let raw = "Pricing breakdown:\n- Option A: £100 + £20 fee = £120\n- Option B: £120 flat = £120\n\nSummary: Option A is the cheapest option and sole winner.";
+        let out = enforce_output_discipline("Compare Option A and Option B pricing", raw);
+        assert!(!out.contains("sole winner."));
+        assert!(out.contains("Option A and Option B are tied at £120"));
+        assert!(out.contains("no sole winner on price alone"));
+    }
+
+    #[test]
+    fn test_enforce_output_discipline_preserves_accurate_tie_and_real_winner() {
+        let accurate_tie = "- Option A: £120\n- Option B: £120\n\nSummary: Both Option A and Option B are tied at £120, so there is no sole winner.";
+        assert_eq!(
+            enforce_output_discipline("Compare Option A and Option B", accurate_tie),
+            accurate_tie
+        );
+
+        let real_winner = "- Option A: £110\n- Option B: £120\n\nSummary: Option A is the cheapest option at £110.";
+        assert_eq!(
+            enforce_output_discipline("Compare Option A and Option B", real_winner),
+            real_winner
+        );
+    }
+
+    #[test]
+    fn test_is_numeric_pricing_comparison_query() {
+        assert!(is_numeric_pricing_comparison_query(
+            "Compare Option A (£100 + £20 fee) vs Option B (£120 flat). Which is cheapest?"
+        ));
+        assert!(!is_numeric_pricing_comparison_query("Fix it."));
+        assert!(!is_numeric_pricing_comparison_query("Tell me a joke about pricing"));
     }
 }
 

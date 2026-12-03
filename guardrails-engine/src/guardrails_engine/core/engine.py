@@ -99,7 +99,13 @@ class NeMoGuardrailsEngine:
         else:
             # Unintended Failure / Hallucination / Output Discipline -> Prompt Refinement Loop
             flag_str = ", ".join(metrics.flags) if metrics.flags else "ungrounded claims or policy issues"
-            if any("Output Discipline Violation" in f for f in (metrics.flags or [])):
+            if any("Numeric tie contradiction" in f for f in (metrics.flags or [])):
+                retry_prompt = (
+                    f"Your previous output contained a numerical contradiction: [{flag_str}]. "
+                    "Your calculated totals are tied, so do NOT declare a sole winner or claim one tied option is uniquely cheapest. "
+                    "Explicitly report the tie with the exact equal totals and list all tied options (mentioning a tie-breaker only if the user provided one)."
+                )
+            elif any("Output Discipline Violation" in f for f in (metrics.flags or [])):
                 retry_prompt = (
                     f"Your previous output contained issues: [{flag_str}]. "
                     "Return ONE clear, self-contained conclusion per task without appending a second or contradictory summary. "

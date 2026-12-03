@@ -138,6 +138,144 @@ class OutputDisciplineEvaluator(BaseEvaluator):
         re.IGNORECASE,
     )
 
+    CURRENCY_AMOUNT_RE = re.compile(
+        r"(?P<cur>£|\$|€|GBP\s*|USD\s*|EUR\s*)(?P<val>\d{1,3}(?:,\d{3})*(?:\.\d+)?|\d+(?:\.\d+)?)",
+        re.IGNORECASE,
+    )
+
+    EXPLICIT_EQUAL_PAIR_RE = re.compile(
+        r"(?P<cur>£|\$|€)\s*(?P<v1>\d+(?:,\d{3})*(?:\.\d+)?)\s*(?:[-–—]|to|vs\.?|versus|and)\s*(?P=cur)?\s*(?P<v2>\d+(?:,\d{3})*(?:\.\d+)?)",
+        re.IGNORECASE,
+    )
+
+    LABELED_OPTION_RE = re.compile(
+        r"(?im)^\s*(?:[-*•]\s*|\d+\.\s*)?(?:\*\*)?"
+        r"(?P<label>(?:Option|Plan|Vendor|Supplier|Provider|Tier|Package|Quote|Offer|Choice|Alternative|Model)\s+[A-Za-z0-9][A-Za-z0-9_-]{0,20})"
+        r"(?:\*\*)?\s*(?:[:=\-–—]|costs?|totals?|is|at)\s*[^\n]*?"
+        r"(?P<cur>£|\$|€)\s*(?P<val>\d{1,3}(?:,\d{3})*(?:\.\d+)?|\d+(?:\.\d+)?)",
+    )
+
+    SOLE_WINNER_CLAIM_RE = re.compile(
+        r"(?i)(?:"
+        r"\b(?:sole|clear|outright|overall|clear-cut)\s+winner\b|"
+        r"\b(?:the\s+)?winner\s+is\s+(?!a\s+tie\b|tied\b|both\b|neither\b|either\b)[A-Za-z0-9]|"
+        r"\b(?:Option|Plan|Vendor|Supplier|Provider|Tier|Package|Quote|Offer)\s+[A-Za-z0-9_-]+\s+"
+        r"(?:is\s+the\s+(?:sole\s+|clear\s+|outright\s+|overall\s+)?(?:winner|cheapest|lowest(?:-|\s+)cost|least\s+expensive|most\s+affordable|best\s+(?:price|cost|deal|value|option|choice))|"
+        r"wins(?:\s+overall|\s+on\s+price|\s+the\s+comparison|\s*[.,!]|$)|"
+        r"comes\s+out\s+(?:on\s+top|ahead|cheaper|cheapest))|"
+        r"\b(?:cheapest|lowest(?:-|\s+)cost|least\s+expensive|most\s+affordable)\s+"
+        r"(?:option|choice|plan|provider|vendor|supplier|package|quote)\s+is\s+"
+        r"(?!a\s+tie\b|tied\b|both\b|neither\b|either\b)[A-Za-z0-9]"
+        r")"
+    )
+
+    TIE_ACKNOWLEDGED_IN_CLAUSE_RE = re.compile(
+        r"(?i)\b(?:tied|tie\s+between|tie\s+at|a\s+tie|draw|equal(?:\s+in\s+(?:cost|price|total))?|same\s+(?:price|cost|total)|both\s+(?:cost|total|are\s+cheapest|options?\s+tie)|no\s+sole\s+winner|no\s+single\s+winner)\b"
+    )
+
+    @classmethod
+    def detect_pricing_tie_sole_winner(cls, response: str) -> Tuple[bool, str]:
+        """
+        Detect when a response calculates an equal-value tie (e.g. £120 vs £120 across
+        two or more options) yet names a single/sole winner in its conclusion/summary.
+        """
+        if not response or not response.strip():
+            return False, ""
+
+        option_totals: dict[str, Tuple[str, float]] = {}
+
+        # 1. Extract labeled option totals from prose/bullets
+        for m in cls.LABELED_OPTION_RE.finditer(response):
+            label = re.sub(r"\s+", " ", m.group("label").strip())
+            cur = m.group("cur").strip()
+            # Take the LAST currency amount on the same line (typically the computed total)
+            line_start = response.rfind("\n", 0, m.start()) + 1
+            line_end = response.find("\n", m.end())
+            line = response[line_start : (len(response) if line_end == -1 else line_end)]
+            amounts = list(cls.CURRENCY_AMOUNT_RE.finditer(line))
+            if amounts:
+                last_amt = amounts[-1]
+                cur = last_amt.group("cur").strip()
+                val_str = last_amt.group("val").replace(",", "")
+            else:
+                val_str = m.group("val").replace(",", "")
+            try:
+                option_totals[label.lower()] = (cur, float(val_str))
+            except ValueError:
+                pass
+
+        # 2. Extract labeled option totals from Markdown tables
+        for line in response.splitlines():
+            stripped = line.strip()
+            if not (stripped.startswith("|") and stripped.endswith("|")):
+                continue
+            cells = [c.strip() for c in stripped.strip("|").split("|")]
+            if len(cells) < 2:
+                continue
+            if all(re.fullmatch(r"[:\-\s]+", c or "") for c in cells):
+                continue
+            first_cell = re.sub(r"[*_`]", "", cells[0]).strip()
+            if not first_cell or re.match(r"(?i)^(?:option|plan|vendor|supplier|provider|item|metric|feature|total|summary)$", first_cell):
+                continue
+            row_amounts = []
+            for cell in cells[1:]:
+                for am in cls.CURRENCY_AMOUNT_RE.finditer(cell):
+                    try:
+                        row_amounts.append((am.group("cur").strip(), float(am.group("val").replace(",", ""))))
+                    except ValueError:
+                        pass
+            if row_amounts:
+                option_totals[first_cell.lower()] = row_amounts[-1]
+
+        tied_value_desc = ""
+        if len(option_totals) >= 2:
+            # Group by normalized currency symbol and check if the lowest total is tied
+            by_cur: dict[str, List[Tuple[str, float]]] = {}
+            for lbl, (cur, val) in option_totals.items():
+                by_cur.setdefault(cur.upper(), []).append((lbl, val))
+            for cur, entries in by_cur.items():
+                if len(entries) < 2:
+                    continue
+                min_val = min(v for _, v in entries)
+                tied_min = [lbl for lbl, v in entries if abs(v - min_val) < 1e-6]
+                if len(tied_min) >= 2:
+                    formatted_val = f"{int(min_val)}" if float(min_val).is_integer() else f"{min_val:.2f}"
+                    tied_value_desc = f"{cur}{formatted_val} tie ({', '.join(tied_min)})"
+                    break
+
+        # 3. Also detect explicit equal-value pair like "£120–£120" or "£120 vs £120"
+        if not tied_value_desc:
+            for m in cls.EXPLICIT_EQUAL_PAIR_RE.finditer(response):
+                try:
+                    v1 = float(m.group("v1").replace(",", ""))
+                    v2 = float(m.group("v2").replace(",", ""))
+                    if abs(v1 - v2) < 1e-6 and v1 > 0:
+                        cur = m.group("cur")
+                        formatted_val = f"{int(v1)}" if float(v1).is_integer() else f"{v1:.2f}"
+                        tied_value_desc = f"{cur}{formatted_val}–{cur}{formatted_val} tie"
+                        break
+                except ValueError:
+                    pass
+
+        if not tied_value_desc:
+            return False, ""
+
+        # 4. Inspect sentences/lines for a sole-winner claim that contradicts the tie
+        sentences = re.split(r"(?<=[.!?])\s+|\n+", response)
+        for sent in sentences:
+            s = sent.strip()
+            if not s:
+                continue
+            if cls.SOLE_WINNER_CLAIM_RE.search(s):
+                # Allow if the same sentence explicitly says there is NO winner or explicitly frames it as a tie
+                if re.search(r"(?i)\b(?:no\s+(?:sole|clear|outright|single)\s+winner|not\s+a\s+sole\s+winner|neither\s+is\s+(?:cheaper|the\s+sole\s+winner)|tie-?break(?:er|ing))\b", s):
+                    continue
+                if cls.TIE_ACKNOWLEDGED_IN_CLAUSE_RE.search(s) and not re.search(r"(?i)\b(?:sole|clear|outright)\s+winner\b", s):
+                    continue
+                return True, tied_value_desc
+
+        return False, ""
+
     async def evaluate(self, request: GuardrailRequest, metrics: EvaluationMetrics) -> Tuple[bool, List[str]]:
         flags: List[str] = []
         passed = True
@@ -177,6 +315,15 @@ class OutputDisciplineEvaluator(BaseEvaluator):
                 )
                 metrics.hallucination_score = max(metrics.hallucination_score, 0.75)
                 passed = False
+
+        # 3. Check for numeric/pricing tie contradiction (equal calculated totals yet naming a sole winner)
+        has_tie_contradiction, tie_detail = self.detect_pricing_tie_sole_winner(response)
+        if has_tie_contradiction:
+            flags.append(
+                f"Output Discipline Violation: Numeric tie contradiction ({tie_detail}) — summary named a sole winner despite tied calculated totals"
+            )
+            metrics.hallucination_score = max(metrics.hallucination_score, 0.80)
+            passed = False
 
         return passed, flags
 

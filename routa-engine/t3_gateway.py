@@ -1412,6 +1412,121 @@ _TEMPLATE_SECTION_START_RE = re.compile(
 )
 
 
+_CURRENCY_AMT_RE = re.compile(r"(?P<cur>£|\$|€)\s*(?P<val>\d{1,3}(?:,\d{3})*(?:\.\d+)?|\d+(?:\.\d+)?)")
+_LABELED_OPTION_RE = re.compile(
+    r"(?im)^\s*(?:[-*•]\s*|\d+\.\s*)?(?:\*\*)?"
+    r"(?P<label>(?:Option|Plan|Vendor|Supplier|Provider|Tier|Package|Quote|Offer|Choice|Alternative|Model)\s+[A-Za-z0-9][A-Za-z0-9_-]{0,20})"
+    r"(?:\*\*)?\s*(?:[:=\-–—]|costs?|totals?|is|at)\s*(?P<rhs>[^\n]+)$"
+)
+_EQUAL_PAIR_RE = re.compile(
+    r"(?P<cur>£|\$|€)\s*(?P<v1>\d+(?:,\d{3})*(?:\.\d+)?)\s*(?:[-–—]|to|vs\.?|versus|and)\s*(?P=cur)?\s*(?P<v2>\d+(?:,\d{3})*(?:\.\d+)?)",
+    re.IGNORECASE,
+)
+_SOLE_WINNER_RE = re.compile(
+    r"(?i)(?:"
+    r"\b(?:sole|clear|outright|overall|clear-cut)\s+winner\b|"
+    r"\b(?:the\s+)?winner\s+is\s+(?!a\s+tie\b|tied\b|both\b|neither\b|either\b)[A-Za-z0-9]|"
+    r"\b(?:Option|Plan|Vendor|Supplier|Provider|Tier|Package|Quote|Offer)\s+[A-Za-z0-9_-]+\s+"
+    r"(?:is\s+the\s+(?:sole\s+|clear\s+|outright\s+|overall\s+)?(?:winner|cheapest|lowest(?:-|\s+)cost|least\s+expensive|most\s+affordable|best\s+(?:price|cost|deal|value|option|choice))|"
+    r"wins(?:\s+overall|\s+on\s+price|\s+the\s+comparison|\s*[.,!]|$)|"
+    r"comes\s+out\s+(?:on\s+top|ahead|cheaper|cheapest))|"
+    r"\b(?:cheapest|lowest(?:-|\s+)cost|least\s+expensive|most\s+affordable)\s+"
+    r"(?:option|choice|plan|provider|vendor|supplier|package|quote)\s+is\s+"
+    r"(?!a\s+tie\b|tied\b|both\b|neither\b|either\b)[A-Za-z0-9]"
+    r")"
+)
+_NON_SOLE_WINNER_RE = re.compile(
+    r"(?i)\b(?:no\s+(?:sole|clear|outright|single)\s+winner|not\s+a\s+sole\s+winner|neither\s+is\s+(?:cheaper|the\s+sole\s+winner)|tie-?break(?:er|ing))\b"
+)
+_TIE_ACK_RE = re.compile(
+    r"(?i)\b(?:tied|tie\s+between|tie\s+at|a\s+tie|draw|equal(?:\s+in\s+(?:cost|price|total))?|same\s+(?:price|cost|total)|both\s+(?:cost|total|are\s+cheapest|options?\s+tie)|no\s+sole\s+winner|no\s+single\s+winner)\b"
+)
+
+
+def reconcile_pricing_tie_sole_winner(text: str) -> Optional[str]:
+    """Reconcile responses where calculated totals are tied (e.g. £120 vs £120) yet a sole winner is named."""
+    if not text or not text.strip():
+        return None
+    option_totals: Dict[str, tuple[str, str, float]] = {}
+
+    for m in _LABELED_OPTION_RE.finditer(text):
+        label = re.sub(r"\s+", " ", m.group("label").strip())
+        amts = list(_CURRENCY_AMT_RE.finditer(m.group("rhs")))
+        if amts:
+            last = amts[-1]
+            try:
+                option_totals[label.lower()] = (label, last.group("cur"), float(last.group("val").replace(",", "")))
+            except ValueError:
+                pass
+
+    for line in text.splitlines():
+        s = line.strip()
+        if not (s.startswith("|") and s.endswith("|")):
+            continue
+        cells = [c.strip() for c in s.strip("|").split("|")]
+        if len(cells) < 2 or all(re.fullmatch(r"[:\-\s]+", c or "") for c in cells):
+            continue
+        first = re.sub(r"[*_`]", "", cells[0]).strip()
+        if not first or first.lower() in {"option", "plan", "vendor", "supplier", "provider", "item", "metric", "feature", "total", "summary"}:
+            continue
+        row_amts = []
+        for c in cells[1:]:
+            for am in _CURRENCY_AMT_RE.finditer(c):
+                try:
+                    row_amts.append((am.group("cur"), float(am.group("val").replace(",", ""))))
+                except ValueError:
+                    pass
+        if row_amts:
+            option_totals[first.lower()] = (first, row_amts[-1][0], row_amts[-1][1])
+
+    tie_desc = None
+    by_cur: Dict[str, List[tuple[str, float]]] = {}
+    for _, (lbl, cur, val) in option_totals.items():
+        by_cur.setdefault(cur, []).append((lbl, val))
+    for cur, entries in by_cur.items():
+        if len(entries) < 2:
+            continue
+        min_v = min(v for _, v in entries)
+        tied = [lbl for lbl, v in entries if abs(v - min_v) < 1e-6]
+        if len(tied) >= 2:
+            vfmt = f"{cur}{int(min_v)}" if float(min_v).is_integer() else f"{cur}{min_v:.2f}"
+            tie_desc = f"{' and '.join(tied)} are tied at {vfmt}"
+            break
+
+    if not tie_desc:
+        for m in _EQUAL_PAIR_RE.finditer(text):
+            try:
+                v1 = float(m.group("v1").replace(",", ""))
+                v2 = float(m.group("v2").replace(",", ""))
+                if v1 > 0 and abs(v1 - v2) < 1e-6:
+                    cur = m.group("cur")
+                    vfmt = f"{cur}{int(v1)}" if float(v1).is_integer() else f"{cur}{v1:.2f}"
+                    tie_desc = f"the compared options are tied at {vfmt}–{vfmt}"
+                    break
+            except ValueError:
+                pass
+
+    if not tie_desc:
+        return None
+
+    found = False
+    kept_lines: List[str] = []
+    for line in text.splitlines():
+        s = line.strip()
+        if s and _SOLE_WINNER_RE.search(s) and not _NON_SOLE_WINNER_RE.search(s):
+            if not (_TIE_ACK_RE.search(s) and not re.search(r"(?i)\b(?:sole|clear|outright)\s+winner\b", s)):
+                found = True
+                continue
+        kept_lines.append(line)
+
+    if not found:
+        return None
+
+    reconciled = "\n".join(kept_lines).strip()
+    note = f"**Summary:** Based on the calculated totals, {tie_desc} — there is no sole winner on price alone."
+    return f"{reconciled}\n\n{note}" if reconciled else note
+
+
 def enforce_output_discipline(prompt: str, text: str) -> str:
     """
     Deterministic output-discipline cleanup for Tier 3 responses:
@@ -1419,6 +1534,7 @@ def enforce_output_discipline(prompt: str, text: str) -> str:
        or contradictory trailing wrap-ups appended after a failure.
     2. When retrieval fails and the user did NOT ask for a template, strip unrequested
        placeholder template sections/tables while preserving factual status details.
+    3. Reconcile pricing/numeric tie contradictions where equal calculated totals name a sole winner.
     """
     if not text or not text.strip():
         return text
@@ -1468,6 +1584,10 @@ def enforce_output_discipline(prompt: str, text: str) -> str:
         candidate = re.sub(r"\n{3,}", "\n\n", candidate).strip()
         if candidate:
             result = candidate
+
+    reconciled = reconcile_pricing_tie_sole_winner(result)
+    if reconciled is not None:
+        result = reconciled
 
     return re.sub(r"\n{3,}", "\n\n", result).strip()
 
@@ -1886,6 +2006,41 @@ def format_retrieval_diagnostics_prompt_block(entries: List[Dict[str, Any]]) -> 
     return "\n\n".join(blocks)
 
 
+async def verify_code_mutations(
+    source_code: str,
+    test_code: str = "",
+    module_name: str = "subject",
+    custom_mutants: Optional[List[Dict[str, Any]]] = None,
+    max_auto_mutants: int = 4,
+) -> Dict[str, Any]:
+    """
+    Delegate differential original-vs-broken-copy test verification to Coder Crew's
+    POST /dev/verify endpoint, returning direct runner telemetry (runtime, command,
+    exit code, test counts) and assertion-linked defect explanations.
+    """
+    coder_url = A2A_AGENT_ENDPOINTS.get("coder_crew", "https://localhost:8186")
+    payload: Dict[str, Any] = {
+        "module_name": module_name or "subject",
+        "source_code": source_code,
+        "test_code": test_code or "",
+        "max_auto_mutants": max(1, min(int(max_auto_mutants or 4), 10)),
+    }
+    if custom_mutants:
+        payload["custom_mutants"] = custom_mutants
+    try:
+        async with _agents_mtls_client(timeout=45.0) as client:
+            resp = await client.post(f"{coder_url}/dev/verify", json=payload)
+            if resp.status_code == 200:
+                return resp.json()
+            return {
+                "status": "error",
+                "error": f"Coder Crew /dev/verify returned HTTP {resp.status_code}: {resp.text[:300]}",
+            }
+    except Exception as e:
+        logger.warning(f"Coder Crew /dev/verify call failed: {e}")
+        return {"status": "error", "error": f"Coder Crew /dev/verify unreachable: {e}"}
+
+
 # Hermes Delegation Handler
 async def call_hermes_framework(
     prompt: str,
@@ -1931,7 +2086,9 @@ async def call_hermes_framework(
         "2. Do NOT expose internal server file paths (e.g. /home/..., /opt/...), internal cipher UUIDs, cryptographic hashes/fingerprints (e.g. sha256), or internal system debugging probes to the user.\n"
         "3. SINGLE CONCLUSION ONLY: Return ONE clear, self-contained conclusion per task. NEVER append a second summary, recap, or contradictory wrap-up section.\n"
         "4. HONEST RETRIEVAL FAILURE DIAGNOSIS & OFFICIAL FORMAT RECOVERY: For any web page, government publication, PDF, or procurement/supplier table retrieval, use tool_retrieve_source (or tool_search_web) and ALWAYS report transparently when retrieval fails or is incomplete: (a) whether browsing was available, whether the request was attempted, whether the source loaded, and whether extraction succeeded, (b) every alternate official format tried (HTML, PDF, CSV, JSON, XML), (c) all verified partial results retrieved, and (d) exact missing records (e.g., X verified of 30 expected entries; Y missing).\n"
-        "5. NO UNREQUESTED TEMPLATES: NEVER invent placeholder suppliers, vendors, records, or figures (e.g., Supplier A, Acme Corp, $XX,XXX, TBD). Provide a template ONLY when the user explicitly requests one."
+        "5. NO UNREQUESTED TEMPLATES: NEVER invent placeholder suppliers, vendors, records, or figures (e.g., Supplier A, Acme Corp, $XX,XXX, TBD). Provide a template ONLY when the user explicitly requests one.\n"
+        "6. NUMERIC & TIE CONSISTENCY: Ensure your final summary strictly matches all calculated figures. If two or more options tie on total price/cost/metric (e.g., £120 vs £120), explicitly report the tie and list all tied options instead of naming a sole winner (unless the user explicitly specified a secondary tie-breaker).\n"
+        "7. CRITICAL REQUIREMENT TEST & MUTATION VERIFICATION: For code generation or test tasks covering critical requirements, use tool_verify_code_mutations to run the same test suite against the original code AND deliberately broken copies (e.g., flipping first-record-wins to last-record-wins). Report the exact runner command, exit code, runtime_ms, tests_run/tests_passed/tests_failed, and tie each explanation directly to the assertion that detected or missed the defect."
     )
 
     if capabilities_summary:
@@ -2048,6 +2205,28 @@ async def call_hermes_framework(
                     "required": ["query"]
                 }
             }
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "tool_verify_code_mutations",
+                "description": "Run the same Python test suite against original code and deliberately broken copies (e.g., flipping first-record-wins to last-record-wins), returning runner-captured command, exit code, runtime_ms, test counts, and assertion-tied explanations.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "module_name": { "type": "string", "description": "Python module name under test (default 'subject')" },
+                        "source_code": { "type": "string", "description": "Original Python source code" },
+                        "test_code": { "type": "string", "description": "Optional unittest module source code (omit for single-file --self-test)" },
+                        "custom_mutants": {
+                            "type": "array",
+                            "description": "Optional list of custom deliberately broken copies [{id, category, description, mutated_line, mutated_code}]",
+                            "items": { "type": "object" }
+                        },
+                        "max_auto_mutants": { "type": "integer", "description": "Max auto-generated AST broken copies (default 4)" }
+                    },
+                    "required": ["source_code"]
+                }
+            }
         }
     ]
 
@@ -2110,6 +2289,7 @@ async def call_hermes_framework(
                     is_add = fn_name in ("tool_add_project_credential", "add_project_credential", "vaultwarden__add_project_credential")
                     is_retrieve = fn_name in ("tool_retrieve_source", "retrieve_source")
                     is_search = fn_name in ("tool_search_web", "search_web")
+                    is_verify_mutations = fn_name in ("tool_verify_code_mutations", "verify_code_mutations")
 
                     if is_list and tool_list_preapproved_project_credentials:
                         pname = args.get("project_name") or active_project_str
@@ -2164,6 +2344,18 @@ async def call_hermes_framework(
                             )
                             if retrieval_log is not None:
                                 retrieval_log.append(res)
+                    elif is_verify_mutations:
+                        src_code = str(args.get("source_code") or "")
+                        if not src_code.strip():
+                            res = {"status": "error", "message": "Missing required 'source_code' parameter."}
+                        else:
+                            res = await verify_code_mutations(
+                                source_code=src_code,
+                                test_code=str(args.get("test_code") or ""),
+                                module_name=str(args.get("module_name") or "subject"),
+                                custom_mutants=args.get("custom_mutants"),
+                                max_auto_mutants=int(args.get("max_auto_mutants") or 4),
+                            )
                     else:
                         res = {"error": f"Tool '{fn_name}' not available or unknown"}
 

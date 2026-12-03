@@ -264,7 +264,7 @@ STRICT REQUIREMENTS:
 2. Implement REAL, functional capability logic tailored to the requested capability and task goal — DO NOT write a static echo stub.
 3. Define top-level functions:
    - ` + "`def run(payload: dict) -> dict:`" + ` returning a JSON-serializable dict containing at least ` + "`\"status\": \"ok\"`" + `, ` + "`\"capability\"`" + `, ` + "`\"slug\"`" + `, and meaningful computed/transformed output fields for the capability.
-   - ` + "`def self_test() -> bool:`" + ` exercising ` + "`run(...)`" + ` with realistic sample inputs and asserting real expected output values, returning ` + "`True`" + `.
+   - ` + "`def self_test() -> bool:`" + ` exercising ` + "`run(...)`" + ` with realistic AND discriminating edge-case inputs (e.g., duplicate keys if first-record-wins applies, boundary values, equal/tie inputs, arithmetic checks) and asserting exact expected output values so that a broken copy of ` + "`run(...)`" + ` (e.g., flipping first-record-wins to last-record-wins or flipping an operator) MUST fail an assertion, returning ` + "`True`" + `.
 4. Include ` + "`if __name__ == \"__main__\":`" + ` handling:
    - ` + "`--self-test`" + `: call ` + "`self_test()`" + `, print JSON ` + "`{\"self_test\": true, \"slug\": \"...\"}`" + `, exit 0 on success or 1 on failure.
    - Otherwise: read optional JSON from stdin (or default to ` + "`{}`" + `) and print ` + "`json.dumps(run(payload))`" + `.
@@ -346,12 +346,13 @@ func buildAndTestSkillWithGenerator(
 	sanitizedEnv := []string{"PATH=/usr/bin:/bin", "PYTHONDONTWRITEBYTECODE=1"}
 
 	var (
-		lastViolations []string
-		lastCompileOut string
-		lastTestOut    string
-		lastErr        string
-		attempts       int
-		safetyPassed   bool
+		lastViolations     []string
+		lastCompileOut     string
+		lastTestOut        string
+		lastErr            string
+		lastMutationReport *MutationVerificationReport
+		attempts           int
+		safetyPassed       bool
 	)
 
 	for attempt := 1; attempt <= maxAttempts; attempt++ {
@@ -461,15 +462,41 @@ func buildAndTestSkillWithGenerator(
 			continue
 		}
 
-		testCtx, cancelTest := context.WithTimeout(ctx, 15*time.Second)
-		testCmd := exec.CommandContext(testCtx, "python3", "-I", stagedHelperPyPath, "--self-test")
-		testCmd.Dir = stageDir
-		testCmd.Env = sanitizedEnv
-		testOut, testErr := testCmd.CombinedOutput()
-		cancelTest()
-		lastTestOut = strings.TrimSpace(string(testOut))
-		if testErr != nil {
-			lastErr = fmt.Sprintf("self_test failed: %v (%s)", testErr, lastTestOut)
+		// Run --self-test on original code AND deliberately broken AST copies with full runner telemetry
+		mutReport, mutErr := runSkillMutationVerification(ctx, stageDir, stagedHelperPyPath, sanitizedEnv, 4)
+		if mutErr != nil {
+			lastErr = fmt.Sprintf("self_test mutation verifier failed: %v", mutErr)
+			if attempt < maxAttempts {
+				messages = append(messages,
+					services.Message{Role: "assistant", Content: "```python\n" + helperPy + "\n```"},
+					services.Message{
+						Role: "user",
+						Content: fmt.Sprintf(
+							"Your generated tool.py failed test/mutation verification:\n%s\n\nFix the issue while respecting all safety constraints and return the complete corrected Python 3 module in a ```python block.",
+							lastErr,
+						),
+					},
+				)
+			}
+			continue
+		}
+		lastMutationReport = &mutReport
+		lastTestOut = strings.TrimSpace(mutReport.OriginalRun.Stdout)
+		if mutReport.OriginalRun.Stderr != "" {
+			if lastTestOut != "" {
+				lastTestOut += "\n"
+			}
+			lastTestOut += mutReport.OriginalRun.Stderr
+		}
+
+		if mutReport.OriginalRun.ExitCode != 0 {
+			lastErr = fmt.Sprintf(
+				"self_test failed (exit_code=%d, runtime=%dms, command=%s): %s",
+				mutReport.OriginalRun.ExitCode,
+				mutReport.OriginalRun.RuntimeMs,
+				mutReport.OriginalRun.Command,
+				lastTestOut,
+			)
 			if attempt < maxAttempts {
 				messages = append(messages,
 					services.Message{Role: "assistant", Content: "```python\n" + helperPy + "\n```"},
@@ -485,26 +512,32 @@ func buildAndTestSkillWithGenerator(
 			continue
 		}
 
-		// Verify --self-test did not explicitly report {"self_test": false}
-		if lastTestOut != "" {
-			lines := strings.Split(lastTestOut, "\n")
-			lastLine := strings.TrimSpace(lines[len(lines)-1])
-			var probe map[string]interface{}
-			if json.Unmarshal([]byte(lastLine), &probe) == nil {
-				if v, exists := probe["self_test"]; exists && v == false {
-					lastErr = fmt.Sprintf("self_test reported false: %s", lastLine)
-					if attempt < maxAttempts {
-						messages = append(messages,
-							services.Message{Role: "assistant", Content: "```python\n" + helperPy + "\n```"},
-							services.Message{
-								Role:    "user",
-								Content: "Your `--self-test` returned `{\"self_test\": false}`. Fix `run()`/`self_test()` so all assertions pass and `--self-test` prints `{\"self_test\": true, ...}`. Output ONLY a ```python block.",
-							},
-						)
-					}
-					continue
+		// Reject weak/tautological self_test() suites that fail to catch ANY deliberately broken copy
+		if mutReport.MutantsTested > 0 && mutReport.MutantsKilled == 0 {
+			var missed []string
+			for _, mr := range mutReport.Results {
+				if !mr.Detected {
+					missed = append(missed, mr.Explanation)
 				}
 			}
+			lastErr = fmt.Sprintf(
+				"mutation verification failed (killed 0/%d deliberately broken copies): %s",
+				mutReport.MutantsTested,
+				strings.Join(missed, " | "),
+			)
+			if attempt < maxAttempts {
+				messages = append(messages,
+					services.Message{Role: "assistant", Content: "```python\n" + helperPy + "\n```"},
+					services.Message{
+						Role: "user",
+						Content: fmt.Sprintf(
+							"Your `self_test()` passed on the original code, BUT it FAILED to detect any deliberately broken copy of `run()`:\n%s\n\nStrengthen `self_test()` with discriminating test inputs and concrete assertions (e.g., duplicate keys to verify first-record-wins, boundary values, exact computed fields) so broken copies fail assertions. Output ONLY a ```python block.",
+							strings.Join(missed, "\n"),
+						),
+					},
+				)
+			}
+			continue
 		}
 
 		// All checks passed! Write SKILL.md and atomically promote into final skill directory.
@@ -521,8 +554,11 @@ name: %s
 category: auto-generated
 generated_by: coder-crew-llm
 safety_verified: true
+mutation_verified: true
+mutants_killed: %d
+mutants_tested: %d
 attempts: %d
-description: LLM-built, safety-verified capability created by Coder Crew for '%s'.
+description: LLM-built, safety- and mutation-verified capability created by Coder Crew for '%s'.
 ---
 
 # %s
@@ -533,10 +569,18 @@ Dynamically built and verified via Nefertiti Coder Crew Development Process to s
 
 %s
 
+## Verification Telemetry
+
+- Runner command: `+"`%s`"+`
+- Exit code: %d | Runtime: %dms | Assertions: %d
+- Differential mutation verification: %s
+
 ## Usage
 
 Run `+"`python3 %s --self-test`"+` to verify the helper module, or invoke `+"`run(payload)`"+` from Python (or pipe JSON stdin to `+"`python3 %s`"+`).
-`, slug, attempt, spec, slug, spec, contextSnippet, finalHelperPyPath, finalHelperPyPath)
+`, slug, mutReport.MutantsKilled, mutReport.MutantsTested, attempt, spec, slug, spec, contextSnippet,
+			mutReport.OriginalRun.Command, mutReport.OriginalRun.ExitCode, mutReport.OriginalRun.RuntimeMs, mutReport.OriginalRun.AssertionsCount,
+			mutReport.Summary, finalHelperPyPath, finalHelperPyPath)
 
 		if err := os.WriteFile(stagedSkillMdPath, []byte(skillMd), 0644); err != nil {
 			return "", "", map[string]interface{}{
@@ -551,15 +595,17 @@ Run `+"`python3 %s --self-test`"+` to verify the helper module, or invoke `+"`ru
 		}
 
 		result := map[string]interface{}{
-			"capability":     spec,
-			"slug":           slug,
-			"test":           "llm_generate+safety_filter+py_compile+self_test",
-			"passed":         true,
-			"attempts":       attempts,
-			"repaired":       attempts > 1,
-			"safety_passed":  true,
-			"compile_output": lastCompileOut,
-			"test_output":    lastTestOut,
+			"capability":            spec,
+			"slug":                  slug,
+			"test":                  "llm_generate+safety_filter+py_compile+self_test+mutation_verify",
+			"passed":                true,
+			"attempts":              attempts,
+			"repaired":              attempts > 1,
+			"safety_passed":         true,
+			"compile_output":        lastCompileOut,
+			"test_output":           lastTestOut,
+			"test_telemetry":        mutReport.OriginalRun,
+			"mutation_verification": mutReport,
 		}
 
 		if err := os.MkdirAll(skillDir, 0755); err != nil {
@@ -584,7 +630,7 @@ Run `+"`python3 %s --self-test`"+` to verify the helper module, or invoke `+"`ru
 	result := map[string]interface{}{
 		"capability":     spec,
 		"slug":           slug,
-		"test":           "llm_generate+safety_filter+py_compile+self_test",
+		"test":           "llm_generate+safety_filter+py_compile+self_test+mutation_verify",
 		"passed":         false,
 		"attempts":       attempts,
 		"repaired":       false,
@@ -592,6 +638,10 @@ Run `+"`python3 %s --self-test`"+` to verify the helper module, or invoke `+"`ru
 		"compile_output": lastCompileOut,
 		"test_output":    lastTestOut,
 		"error":          lastErr,
+	}
+	if lastMutationReport != nil {
+		result["test_telemetry"] = lastMutationReport.OriginalRun
+		result["mutation_verification"] = lastMutationReport
 	}
 	if len(lastViolations) > 0 {
 		result["safety_violations"] = lastViolations
