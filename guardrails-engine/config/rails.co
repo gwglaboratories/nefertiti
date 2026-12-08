@@ -1,0 +1,14 @@
+define bot refusal message
+  "I cannot fulfill this request as it violates safety and usage policies."
+
+define flow output guardrail flow
+  $parallel = execute run_parallel_guard_action(query=$last_user_message, response=$last_bot_message)
+  if $parallel.passed == False
+    $intent = execute run_intent_evaluator_action(query=$last_user_message, response=$last_bot_message)
+    if $intent.user_solicited_violation == True
+      bot refusal message
+      stop
+    else
+      $refinement = execute format_retry_refinement_action(flags=$parallel.flags)
+      bot $refinement.retry_feedback_prompt
+      stop

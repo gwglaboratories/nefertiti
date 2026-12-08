@@ -1,0 +1,165 @@
+# =============================================================================
+# ENVIRONMENT & SECRETS
+# =============================================================================
+.env
+.env.*
+*.env
+**/.env
+**/.env.*
+!**/.env.example
+*.pem
+*.key
+*.pfx
+*.p12
+agents/certs/*.key
+agents/certs/*.crt
+backend/mlkem_server_key.enc
+
+# =============================================================================
+# DATABASES & STORAGE
+# =============================================================================
+*.db
+*.db-shm
+*.db-wal
+*.sqlite
+*.sqlite3
+*.sqlite3-shm
+*.sqlite3-wal
+vaultwarden-engine/vw-data/
+backend/data/
+backend/coordinator.db
+routa.db
+routa-engine/routa.db
+data/hive.db
+feedback.db
+self-improving/feedback.db
+laya-engine/feedback.db
+laya-engine/laya_feedback.db
+laya-engine/vector_store/
+voicemem_memoryspace/
+
+# =============================================================================
+# LOGS & TEMPORARY FILES
+# =============================================================================
+*.log
+**/*.log
+routa-engine/*.log
+agents/*.log
+sudo.txt
+tmp/
+
+# =============================================================================
+# NODE & JAVASCRIPT
+# =============================================================================
+node_modules/
+**/node_modules/
+deployments/
+release/
+*.exe
+frontend/dist/
+
+# =============================================================================
+# PYTHON
+# =============================================================================
+__pycache__/
+**/__pycache__/
+*.pyc
+*.pyo
+*.pyd
+venv
+venv/
+**/venv
+**/venv/
+.venv
+.venv/
+**/.venv
+**/.venv/
+.pytest_cache/
+**/.pytest_cache/
+*.egg-info/
+**/*.egg-info/
+.modelscope_cache/
+fastfit-classifier/.venv
+voicemem_engine/venv
+voicemem-engine/venv
+
+# =============================================================================
+# RUST BUILD ARTIFACTS
+# =============================================================================
+target/
+**/target/
+
+# =============================================================================
+# COMPILED AGENT BINARIES
+# =============================================================================
+agents/bin/
+agents/coder_crew
+agents/infrastructure
+agents/research
+agents/security
+agents/coordinator/coordinator
+
+# =============================================================================
+# ARTIFACTS & EXPERIMENTS
+# =============================================================================
+searengine/
+old/
+backendold/
+mlkem_frontend_test/
+routa-engine/frontend/
+routa-engine/artifacts/routa-dashboard-brief-page1.png
+routa-engine/artifacts/routa-dashboard-brief.pdf
+routa-engine/artifacts/security/scan-report.md
+routa-engine/artifacts/security/scan-report.json
+trainingdata/train_1.json
+trainingdata/train_2.5.json
+trainingdata/train_2.json
+trainingdata/train_3.json
+livekit-engine/captured_questions.txt
+livekit-test/captured_questions.txt
+core.sql
+
+# =============================================================================
+# TESTS & PRIVATE BETA CODES (LOCAL ONLY)
+# =============================================================================
+documentation/invitation_codes.md
+frontend/tests/
+agents/test/
+agents/cmd/test_mdns2.go
+agents/test_callback.go
+agents/redundancy/redundancy_test.go
+audio/stt/test_stt.py
+backend/src/bin/ml_kem_test.rs
+guardrails-engine/tests/
+laya-engine/test_*.py
+routa-engine/test-*.sh
+voicemem-engine/test_run.py
+container/
+docker-compose.yml
+critical.md
+missing.md
+todo-list.md
+documentation/upload_file.py
+backend_reference.py
+mcpserver_reference.py
+documentation/logs_analysis.md
+documentation/overview.md
+documentation/notes-only.md
+
+# =============================================================================
+# RETIRED / REPLACED SERVICES (LOCAL ONLY)
+# =============================================================================
+fastfit-classifier/
+audio/stt/
+audio/voice/
+voicemem-engine/
+agents/.old/
+agents/testmcp/
+agents/read_db_tmp.go
+agents/cmd/out.json
+agents/cmd/out2.txt
+agents/subagents/coder-crew/output/*.zip
+screenshots/
+script/
+self-improving/
+
