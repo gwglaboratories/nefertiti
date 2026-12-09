@@ -127,3 +127,60 @@ pub struct DelegateResult {
     #[serde(default)]
     pub vault_verified: Option<bool>,
 }
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum PacketDirection {
+    Inbound,
+    Outbound,
+    Loopback,
+    Unknown,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum CaptureMode {
+    RawPacket,
+    SocketFallback,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PacketRecord {
+    pub seq: u64,
+    pub timestamp: String,
+    pub interface: String,
+    pub direction: PacketDirection,
+    pub protocol: String,
+    pub src_ip: String,
+    pub src_port: Option<u16>,
+    pub dst_ip: String,
+    pub dst_port: Option<u16>,
+    pub length: usize,
+    pub flags: String,
+    pub info: String,
+    pub process_name: Option<String>,
+    pub pid: Option<u32>,
+    pub is_nefertiti_process: bool,
+    pub privacy_class: PrivacyClass,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PacketCaptureStatus {
+    pub mode: CaptureMode,
+    pub running: bool,
+    pub paused: bool,
+    pub buffered_count: usize,
+    pub capacity: usize,
+    pub total_captured: u64,
+    pub dropped_count: u64,
+    pub localhost_packets: u64,
+    pub trusted_hive_packets: u64,
+    pub external_packets: u64,
+    pub privilege_notice: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PacketBatchResponse {
+    pub status: PacketCaptureStatus,
+    pub packets: Vec<PacketRecord>,
+}

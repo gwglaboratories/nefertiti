@@ -144,3 +144,44 @@ export interface DelegateResult {
   summary?: string | null;
   vault_verified?: boolean | null;
 }
+
+export type PacketDirection = 'INBOUND' | 'OUTBOUND' | 'LOOPBACK' | 'UNKNOWN';
+export type CaptureMode = 'RAW_PACKET' | 'SOCKET_FALLBACK';
+
+export interface PacketRecord {
+  seq: number;
+  timestamp: string;
+  interface: string;
+  direction: PacketDirection;
+  protocol: string;
+  src_ip: string;
+  src_port: number | null;
+  dst_ip: string;
+  dst_port: number | null;
+  length: number;
+  flags: string;
+  info: string;
+  process_name: string | null;
+  pid: number | null;
+  is_nefertiti_process: boolean;
+  privacy_class: PrivacyClass;
+}
+
+export interface PacketCaptureStatus {
+  mode: CaptureMode;
+  running: boolean;
+  paused: boolean;
+  buffered_count: number;
+  capacity: number;
+  total_captured: number;
+  dropped_count: number;
+  localhost_packets: number;
+  trusted_hive_packets: number;
+  external_packets: number;
+  privilege_notice: string | null;
+}
+
+export interface PacketBatchResponse {
+  status: PacketCaptureStatus;
+  packets: PacketRecord[];
+}

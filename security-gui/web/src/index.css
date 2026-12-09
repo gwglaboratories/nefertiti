@@ -184,3 +184,111 @@ input[type='number'] {
 input:focus {
   border-color: var(--border-accent);
 }
+
+/* Auditable Packet Monitor Scrollbar & Virtual Rows */
+.packet-scroll {
+  overflow-y: scroll;
+  overflow-x: auto;
+  scrollbar-width: auto;
+  scrollbar-color: rgba(148, 163, 184, 0.55) #0a0d16;
+}
+
+.packet-scroll::-webkit-scrollbar {
+  width: 12px;
+  height: 10px;
+}
+
+.packet-scroll::-webkit-scrollbar-track {
+  background: #0a0d16;
+  border-left: 1px solid rgba(148, 163, 184, 0.14);
+}
+
+.packet-scroll::-webkit-scrollbar-thumb {
+  background: rgba(148, 163, 184, 0.48);
+  border-radius: 6px;
+  border: 2px solid #0a0d16;
+}
+
+.packet-scroll::-webkit-scrollbar-thumb:hover {
+  background: rgba(192, 253, 18, 0.65);
+}
+
+.packet-grid-header,
+.packet-grid-row {
+  display: grid;
+  grid-template-columns: 64px 96px 76px 76px 104px 62px 175px 175px 62px 128px minmax(260px, 1fr);
+  align-items: center;
+  min-width: 1280px;
+}
+
+.packet-grid-header {
+  position: sticky;
+  top: 0;
+  z-index: 4;
+  background: var(--bg-panel-alt);
+  border-bottom: 1px solid var(--border-subtle);
+  font-size: 0.74rem;
+  font-weight: 700;
+  color: var(--text-secondary);
+  text-transform: uppercase;
+  letter-spacing: 0.03em;
+  height: 34px;
+}
+
+.packet-grid-header > div,
+.packet-grid-row > div {
+  padding: 0 0.5rem;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.packet-grid-row {
+  height: 32px;
+  font-size: 0.78rem;
+  border-bottom: 1px solid rgba(148, 163, 184, 0.08);
+  cursor: pointer;
+  transition: background 0.08s ease;
+}
+
+.packet-grid-row:hover {
+  background: rgba(255, 255, 255, 0.045);
+}
+
+.packet-grid-row.is-match {
+  background: rgba(251, 191, 36, 0.1);
+}
+
+.packet-grid-row.is-active-match {
+  background: rgba(192, 253, 18, 0.16);
+  box-shadow: inset 3px 0 0 var(--accent-lime);
+}
+
+.packet-grid-row.is-selected {
+  background: rgba(56, 189, 248, 0.15);
+  box-shadow: inset 3px 0 0 var(--accent-blue);
+}
+
+.find-bar {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  flex-wrap: wrap;
+  padding: 0.6rem 0.85rem;
+  border-radius: 0.75rem;
+  background: #0d1220;
+  border: 1px solid rgba(192, 253, 18, 0.42);
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.35);
+}
+
+.kbd-chip {
+  display: inline-flex;
+  align-items: center;
+  padding: 0.12rem 0.38rem;
+  border-radius: 0.3rem;
+  background: rgba(255, 255, 255, 0.07);
+  border: 1px solid rgba(148, 163, 184, 0.28);
+  font-family: ui-monospace, monospace;
+  font-size: 0.7rem;
+  color: #cbd5e1;
+}

@@ -1,0 +1,32 @@
+# Frontend build & dependencies
+web/node_modules/
+web/dist/
+web/.vite/
+web/package-lock.json
+
+# Rust / Tauri build artifacts
+manager/target/
+manager/gen/
+*.deb
+*.AppImage
+*.msi
+*.dmg
+
+# Bundled sidecar binaries & generated Routa static assets
+# (Re-populated before release builds via ./scripts/prepare-sidecars.sh)
+manager/binaries/
+manager/resources/routa-frontend/
+manager/resources/routa-flows/
+
+# Local runtime state, encrypted vaults, databases & logs
+*.enc
+*.enc.tmp
+*.db
+*.db-wal
+*.db-shm
+kanban_local.json
+*.log
+.DS_Store
+
+# Unused stray root Cargo.toml (Rust project lives in manager/)
+/Cargo.toml

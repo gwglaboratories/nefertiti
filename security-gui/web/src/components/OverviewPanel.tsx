@@ -13,12 +13,14 @@ import type {
   HiveConnectionStatus,
   HiveOverviewData,
   NetworkSnapshot,
+  PacketCaptureStatus,
   PostureReport,
 } from '../types/security';
 
 interface Props {
   posture: PostureReport | null;
   network: NetworkSnapshot | null;
+  packetStatus: PacketCaptureStatus | null;
   hiveStatus: HiveConnectionStatus;
   hiveOverview: HiveOverviewData | null;
   scanning: boolean;
@@ -29,6 +31,7 @@ interface Props {
 export const OverviewPanel: React.FC<Props> = ({
   posture,
   network,
+  packetStatus,
   hiveStatus,
   hiveOverview,
   scanning,
@@ -162,14 +165,15 @@ export const OverviewPanel: React.FC<Props> = ({
 
         <div className="card" style={{ cursor: 'pointer' }} onClick={() => onNavigate('network')}>
           <div style={{ fontSize: '0.74rem', color: '#94a3b8', textTransform: 'uppercase' }}>
-            Active Sockets
+            Auditable Packet Buffer
           </div>
           <div style={{ fontSize: '1.5rem', fontWeight: 800, marginTop: '0.35rem', color: '#38bdf8' }}>
-            {network?.total_connections ?? 0}
+            {(packetStatus?.buffered_count ?? 0).toLocaleString()}
           </div>
           <div style={{ fontSize: '0.78rem', color: '#94a3b8', marginTop: '0.2rem' }}>
-            {network?.localhost_count ?? 0} local · {network?.trusted_hive_count ?? 0} trusted ·{' '}
-            {network?.external_count ?? 0} external
+            {packetStatus?.mode === 'RAW_PACKET' ? 'Raw AF_PACKET' : 'Socket fallback'} ·{' '}
+            {(packetStatus?.external_packets ?? 0).toLocaleString()} external ·{' '}
+            {network?.total_connections ?? 0} sockets
           </div>
         </div>
 

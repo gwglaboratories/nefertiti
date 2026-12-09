@@ -2,9 +2,11 @@ use crate::hive_bridge::{
     delegate_finding_to_hive, fetch_overview_from_hive, mark_synced, HiveBridgeState,
 };
 use crate::models::{
-    AppSettings, DelegateResult, HiveConnectionStatus, LocalFinding, NetworkSnapshot, PostureReport,
+    AppSettings, DelegateResult, HiveConnectionStatus, LocalFinding, NetworkSnapshot,
+    PacketBatchResponse, PacketCaptureStatus, PostureReport,
 };
 use crate::net_monitor::capture_network_snapshot;
+use crate::packet_monitor::{PacketCaptureEngine, DEFAULT_PACKET_BUFFER_CAPACITY};
 use crate::posture_scan::run_local_posture_scan;
 use serde_json::{json, Value};
 use std::sync::Arc;
@@ -16,16 +18,23 @@ pub struct ManagerState {
     pub hive: RwLock<HiveBridgeState>,
     pub last_network: RwLock<Option<NetworkSnapshot>>,
     pub last_posture: RwLock<Option<PostureReport>>,
+    pub packet_engine: Arc<PacketCaptureEngine>,
     pub http_client: reqwest::Client,
 }
 
 impl ManagerState {
     pub fn new() -> Self {
+        let default_settings = AppSettings::default();
+        let packet_engine = PacketCaptureEngine::new(
+            DEFAULT_PACKET_BUFFER_CAPACITY,
+            default_settings.trusted_hosts.clone(),
+        );
         Self {
-            settings: RwLock::new(AppSettings::default()),
+            settings: RwLock::new(default_settings),
             hive: RwLock::new(HiveBridgeState::new_local_only()),
             last_network: RwLock::new(None),
             last_posture: RwLock::new(None),
+            packet_engine,
             http_client: reqwest::Client::new(),
         }
     }
@@ -41,6 +50,7 @@ pub async fn get_network_snapshot(
     let snap = tokio::task::spawn_blocking(move || capture_network_snapshot(&trusted))
         .await
         .map_err(|e| format!("Network snapshot worker failed: {}", e))?;
+    state.packet_engine.update_process_index(&snap);
     *state.last_network.write().await = Some(snap.clone());
     Ok(snap)
 }
@@ -77,6 +87,9 @@ pub async fn update_settings(
     if sanitized.scan_interval_sec < 15 {
         sanitized.scan_interval_sec = 15;
     }
+    state
+        .packet_engine
+        .update_trusted_hosts(sanitized.trusted_hosts.clone());
     *state.settings.write().await = sanitized.clone();
     Ok(sanitized)
 }
@@ -183,12 +196,56 @@ pub async fn export_audit_json(state: State<'_, SharedManagerState>) -> Result<S
     let posture = state.last_posture.read().await.clone();
     let network = state.last_network.read().await.clone();
     let hive = state.hive.read().await.status();
+    let packet_status = state.packet_engine.status();
     let payload = json!({
         "schema": "nefertiti-security-gui-audit/v1",
         "exported_at": chrono::Utc::now().to_rfc3339(),
         "hive_bridge": hive,
         "posture_report": posture,
         "network_snapshot": network,
+        "packet_capture_status": packet_status,
     });
     serde_json::to_string_pretty(&payload).map_err(|e| format!("Failed to serialize audit JSON: {}", e))
+}
+
+#[tauri::command]
+pub async fn get_packet_status(
+    state: State<'_, SharedManagerState>,
+) -> Result<PacketCaptureStatus, String> {
+    Ok(state.packet_engine.status())
+}
+
+#[tauri::command]
+pub async fn get_packets(
+    state: State<'_, SharedManagerState>,
+    since_seq: Option<u64>,
+    limit: Option<usize>,
+) -> Result<PacketBatchResponse, String> {
+    let max = limit.unwrap_or(2000).clamp(1, 50_000);
+    Ok(state.packet_engine.fetch_batch(since_seq, max))
+}
+
+#[tauri::command]
+pub async fn set_packet_capture_paused(
+    state: State<'_, SharedManagerState>,
+    paused: bool,
+) -> Result<PacketCaptureStatus, String> {
+    Ok(state.packet_engine.set_paused(paused))
+}
+
+#[tauri::command]
+pub async fn clear_packet_buffer(
+    state: State<'_, SharedManagerState>,
+) -> Result<PacketCaptureStatus, String> {
+    Ok(state.packet_engine.clear())
+}
+
+#[tauri::command]
+pub async fn export_packets_json(state: State<'_, SharedManagerState>) -> Result<String, String> {
+    state.packet_engine.export_json()
+}
+
+#[tauri::command]
+pub async fn export_packets_csv(state: State<'_, SharedManagerState>) -> Result<String, String> {
+    Ok(state.packet_engine.export_csv())
 }

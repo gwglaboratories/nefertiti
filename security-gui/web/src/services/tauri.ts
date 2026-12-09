@@ -7,6 +7,8 @@ import type {
   HiveOverviewData,
   LocalFinding,
   NetworkSnapshot,
+  PacketBatchResponse,
+  PacketCaptureStatus,
   PostureReport,
 } from '../types/security';
 
@@ -55,6 +57,33 @@ export const SecurityBridge = {
 
   async exportAuditJson(): Promise<string> {
     return invoke<string>('export_audit_json');
+  },
+
+  async getPacketStatus(): Promise<PacketCaptureStatus> {
+    return invoke<PacketCaptureStatus>('get_packet_status');
+  },
+
+  async getPackets(sinceSeq?: number | null, limit = 2000): Promise<PacketBatchResponse> {
+    return invoke<PacketBatchResponse>('get_packets', {
+      sinceSeq: sinceSeq ?? null,
+      limit,
+    });
+  },
+
+  async setPacketCapturePaused(paused: boolean): Promise<PacketCaptureStatus> {
+    return invoke<PacketCaptureStatus>('set_packet_capture_paused', { paused });
+  },
+
+  async clearPacketBuffer(): Promise<PacketCaptureStatus> {
+    return invoke<PacketCaptureStatus>('clear_packet_buffer');
+  },
+
+  async exportPacketsJson(): Promise<string> {
+    return invoke<string>('export_packets_json');
+  },
+
+  async exportPacketsCsv(): Promise<string> {
+    return invoke<string>('export_packets_csv');
   },
 
   async onNetworkSnapshot(cb: (snapshot: NetworkSnapshot) => void): Promise<UnlistenFn> {

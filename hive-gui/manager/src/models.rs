@@ -1,0 +1,368 @@
+use serde::{Deserialize, Serialize};
+
+// ============================================================
+// Security & Network Transparency Models
+// ============================================================
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum PrivacyClass {
+    Localhost,
+    TrustedHive,
+    External,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NetworkConnection {
+    pub protocol: String,
+    pub local_addr: String,
+    pub local_port: u16,
+    pub remote_addr: String,
+    pub remote_port: u16,
+    pub state: String,
+    pub pid: Option<u32>,
+    pub process_name: String,
+    pub is_nefertiti_process: bool,
+    pub privacy_class: PrivacyClass,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NetworkSnapshot {
+    pub captured_at: String,
+    pub hostname: String,
+    pub os: String,
+    pub total_connections: usize,
+    pub localhost_count: usize,
+    pub trusted_hive_count: usize,
+    pub external_count: usize,
+    pub nefertiti_external_count: usize,
+    pub listening_wildcard_count: usize,
+    pub connections: Vec<NetworkConnection>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum PacketDirection {
+    Inbound,
+    Outbound,
+    Loopback,
+    Unknown,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum CaptureMode {
+    RawPacket,
+    SocketFallback,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PacketRecord {
+    pub seq: u64,
+    pub timestamp: String,
+    pub interface: String,
+    pub direction: PacketDirection,
+    pub protocol: String,
+    pub src_ip: String,
+    pub src_port: Option<u16>,
+    pub dst_ip: String,
+    pub dst_port: Option<u16>,
+    pub length: usize,
+    pub flags: String,
+    pub info: String,
+    pub process_name: Option<String>,
+    pub pid: Option<u32>,
+    pub is_nefertiti_process: bool,
+    pub privacy_class: PrivacyClass,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PacketCaptureStatus {
+    pub mode: CaptureMode,
+    pub running: bool,
+    pub paused: bool,
+    pub buffered_count: usize,
+    pub capacity: usize,
+    pub total_captured: u64,
+    pub dropped_count: u64,
+    pub localhost_packets: u64,
+    pub trusted_hive_packets: u64,
+    pub external_packets: u64,
+    pub privilege_notice: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PacketBatchResponse {
+    pub status: PacketCaptureStatus,
+    pub packets: Vec<PacketRecord>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LocalFinding {
+    pub id: String,
+    pub severity: String,
+    pub category: String,
+    pub title: String,
+    pub description: String,
+    pub target: String,
+    pub recommendation: String,
+    pub source: String,
+    pub status: String,
+    pub detected_at: String,
+    #[serde(default)]
+    pub remediation_report: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FirewallStatus {
+    pub enabled: Option<bool>,
+    pub engine: String,
+    pub detail: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PostureReport {
+    pub scanned_at: String,
+    pub hostname: String,
+    pub os: String,
+    pub posture_score: u8,
+    pub healthy: bool,
+    pub firewall: FirewallStatus,
+    pub findings: Vec<LocalFinding>,
+    pub checked_paths: usize,
+    pub checked_certs: usize,
+}
+
+// ============================================================
+// Local Encrypted Credential Vault Models (Hive GUI)
+// ============================================================
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VaultEntrySummary {
+    pub id: String,
+    pub label: String,
+    pub service: String,
+    pub username: String,
+    pub notes: String,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VaultEntryInput {
+    pub label: String,
+    pub service: String,
+    pub username: String,
+    pub secret: String,
+    #[serde(default)]
+    pub notes: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VaultStatus {
+    pub initialized: bool,
+    pub unlocked: bool,
+    pub entry_count: usize,
+    pub vault_path: String,
+}
+
+// ============================================================
+// Local Routa & Kanban Board Models (Hive GUI)
+// ============================================================
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct KanbanColumn {
+    pub id: String,
+    pub name: String,
+    pub position: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct KanbanCard {
+    pub id: String,
+    pub title: String,
+    pub description: String,
+    pub column_id: String,
+    pub labels: Vec<String>,
+    pub created_at: String,
+    #[serde(default)]
+    pub comment: Option<String>,
+    #[serde(default)]
+    pub source: String, // "routa" | "local_offline"
+    #[serde(default)]
+    pub fifo_job_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RoutaStatus {
+    pub mode: String, // "routa_sidecar" | "routa_existing" | "local_offline_store"
+    pub running: bool,
+    pub api_url: String,
+    pub binary_path: Option<String>,
+    pub bundled_sidecar: bool,
+    pub static_dir: Option<String>,
+    pub workspace_id: String,
+    pub board_id: Option<String>,
+    pub version: Option<String>,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct KanbanBoardSnapshot {
+    pub status: RoutaStatus,
+    pub columns: Vec<KanbanColumn>,
+    pub cards: Vec<KanbanCard>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GoalPlanStep {
+    pub title: String,
+    pub description: String,
+    pub labels: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GoalConfirmationRequest {
+    pub goal_id: String,
+    pub goal_summary: String,
+    pub original_prompt: String,
+    pub suggested_steps: Vec<GoalPlanStep>,
+    pub required_credentials: Vec<String>,
+}
+
+// ============================================================
+// Chat & Smart Request Router Models (Offline Default -> Paid API)
+// ============================================================
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ChatMessage {
+    pub id: String,
+    pub role: String, // "user" | "assistant" | "system"
+    pub content: String,
+    pub timestamp: String,
+    pub route: String, // "offline_local_llm" | "paid_no_logs_api" | "hive_goal_confirm"
+    #[serde(default)]
+    pub goal_proposal: Option<GoalConfirmationRequest>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ChatReply {
+    pub message: ChatMessage,
+    pub goal_proposal: Option<GoalConfirmationRequest>,
+    pub provider_used: String,
+}
+
+// ============================================================
+// Settings & Paid Plan (No-Logs LLM API + Hosted Hive Mind MCP + FIFO Queue)
+// ============================================================
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AppSettings {
+    pub scan_interval_sec: u64,
+    pub trusted_hosts: Vec<String>,
+    pub extra_scan_paths: Vec<String>,
+    pub local_only_mode: bool,
+    // Offline Local LLM defaults
+    pub local_llm_url: String,
+    pub local_llm_model: String,
+    // Local Routa sidecar configuration
+    pub local_routa_url: String,
+    pub local_routa_binary: String,
+    // Paid Plan (Opt-in only)
+    pub paid_plan_enabled: bool,
+    pub hive_backend_url: String,
+    pub hosted_llm_api_url: String,
+    pub hosted_llm_model: String,
+    pub hosted_mcp_url: String,
+    pub hosted_fifo_queue_url: String,
+}
+
+impl Default for AppSettings {
+    fn default() -> Self {
+        Self {
+            scan_interval_sec: 60,
+            trusted_hosts: vec!["127.0.0.1".to_string(), "::1".to_string()],
+            extra_scan_paths: Vec::new(),
+            local_only_mode: true,
+            local_llm_url: "http://127.0.0.1:11434".to_string(),
+            local_llm_model: "llama3.2".to_string(),
+            local_routa_url: "http://127.0.0.1:3210".to_string(),
+            local_routa_binary: String::new(),
+            paid_plan_enabled: false,
+            hive_backend_url: "http://127.0.0.1:42617".to_string(),
+            hosted_llm_api_url: String::new(),
+            hosted_llm_model: "nefertiti-no-logs".to_string(),
+            hosted_mcp_url: String::new(),
+            hosted_fifo_queue_url: String::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct McpToolInfo {
+    pub name: String,
+    pub description: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HostedMcpCapabilities {
+    pub connected: bool,
+    pub endpoint: String,
+    pub server_name: Option<String>,
+    pub agents: Vec<String>,
+    pub skills: Vec<String>,
+    pub tools: Vec<McpToolInfo>,
+    pub synced_at: String,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FifoDispatchResult {
+    pub status: String,
+    pub card_id: String,
+    pub card_title: String,
+    pub fifo_job_id: Option<String>,
+    pub queue_position: Option<usize>,
+    pub summary: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HiveConnectionStatus {
+    pub connected: bool,
+    pub local_only_mode: bool,
+    pub paid_plan_enabled: bool,
+    pub backend_url: String,
+    pub mcp_connected: bool,
+    pub mcp_tool_count: usize,
+    pub last_sync: Option<String>,
+    pub error: Option<String>,
+}
+
+impl Default for HiveConnectionStatus {
+    fn default() -> Self {
+        Self {
+            connected: false,
+            local_only_mode: true,
+            paid_plan_enabled: false,
+            backend_url: "http://127.0.0.1:42617".to_string(),
+            mcp_connected: false,
+            mcp_tool_count: 0,
+            last_sync: None,
+            error: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DelegateResult {
+    pub status: String,
+    pub finding_id: String,
+    #[serde(default)]
+    pub task_id: Option<String>,
+    #[serde(default)]
+    pub remediation_status: Option<String>,
+    #[serde(default)]
+    pub summary: Option<String>,
+    #[serde(default)]
+    pub vault_verified: Option<bool>,
+}

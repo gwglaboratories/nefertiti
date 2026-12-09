@@ -12,6 +12,7 @@ import type {
   HiveOverviewData,
   LocalFinding,
   NetworkSnapshot,
+  PacketCaptureStatus,
   PostureReport,
 } from './types/security';
 
@@ -37,6 +38,7 @@ export const App: React.FC = () => {
   const [tab, setTab] = useState<Tab>('overview');
   const [posture, setPosture] = useState<PostureReport | null>(null);
   const [network, setNetwork] = useState<NetworkSnapshot | null>(null);
+  const [packetStatus, setPacketStatus] = useState<PacketCaptureStatus | null>(null);
   const [settings, setSettings] = useState<AppSettings>(DEFAULT_SETTINGS);
   const [hiveStatus, setHiveStatus] = useState<HiveConnectionStatus>(DEFAULT_HIVE_STATUS);
   const [hiveOverview, setHiveOverview] = useState<HiveOverviewData | null>(null);
@@ -63,8 +65,12 @@ export const App: React.FC = () => {
   const refreshNetwork = useCallback(async () => {
     if (!isTauriRuntime()) return;
     try {
-      const snap = await SecurityBridge.getNetworkSnapshot();
+      const [snap, pktStatus] = await Promise.all([
+        SecurityBridge.getNetworkSnapshot(),
+        SecurityBridge.getPacketStatus(),
+      ]);
       setNetwork(snap);
+      setPacketStatus(pktStatus);
     } catch (e: unknown) {
       setError(e instanceof Error ? e.message : String(e));
     }
@@ -302,6 +308,7 @@ export const App: React.FC = () => {
           <OverviewPanel
             posture={posture}
             network={network}
+            packetStatus={packetStatus}
             hiveStatus={hiveStatus}
             hiveOverview={hiveOverview}
             scanning={scanning}
