@@ -1,6 +1,7 @@
 //! Offline-First Local Encrypted Credential Vault (Native Rust).
 //!
-//! Stores user passwords, API keys, and tokens strictly on the local PC using:
+//! Stores user passwords, API keys, and the pre-built **Nefertiti Paid Subscription Product Key**
+//! container strictly on the local PC using:
 //! - PBKDF2-HMAC-SHA256 (200,000 iterations) key derivation from the user's Master Password
 //! - AES-256-GCM authenticated encryption with a fresh 96-bit CSPRNG nonce per save
 //! - Restrictive `0600` file permissions on Unix
@@ -8,7 +9,7 @@
 //! Plaintext secrets exist only in RAM while the vault is explicitly unlocked and are cleared
 //! immediately on `lock()`. Zero credentials are ever synced to cloud storage.
 
-use crate::models::{VaultEntryInput, VaultEntrySummary, VaultStatus};
+use crate::models::{SubscriptionKeyStatus, VaultEntryInput, VaultEntrySummary, VaultStatus};
 use chrono::Utc;
 use ring::aead::{Aad, LessSafeKey, Nonce, UnboundKey, AES_256_GCM};
 use ring::pbkdf2;
@@ -23,6 +24,9 @@ const SALT_LEN: usize = 16;
 const NONCE_LEN: usize = 12;
 const PBKDF2_ITERS: u32 = 200_000;
 
+pub const RESERVED_SUBSCRIPTION_CONTAINER_ID: &str = "nefertiti-paid-subscription-key";
+pub const RESERVED_SUBSCRIPTION_CONTAINER_LABEL: &str = "Nefertiti Paid Subscription Key";
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct VaultEntry {
     id: String,
@@ -31,6 +35,8 @@ struct VaultEntry {
     username: String,
     secret: String,
     notes: String,
+    #[serde(default)]
+    is_reserved: bool,
     created_at: String,
     updated_at: String,
 }
@@ -87,6 +93,35 @@ impl LocalVault {
         }
     }
 
+    /// Ensures the pre-built Subscription Product Key container always exists once unlocked.
+    fn ensure_prebuilt_subscription_container(&mut self) -> bool {
+        if let Some(existing) = self
+            .entries
+            .iter_mut()
+            .find(|e| e.id == RESERVED_SUBSCRIPTION_CONTAINER_ID)
+        {
+            existing.is_reserved = true;
+            return false;
+        }
+        let now = Utc::now().to_rfc3339();
+        self.entries.insert(
+            0,
+            VaultEntry {
+                id: RESERVED_SUBSCRIPTION_CONTAINER_ID.to_string(),
+                label: RESERVED_SUBSCRIPTION_CONTAINER_LABEL.to_string(),
+                service: "nefertitiai.com (Paid Plan / 14-Day Trial)".to_string(),
+                username: "anonymous-product-key".to_string(),
+                secret: String::new(),
+                notes: "Pre-built container for your Nefertiti Paid Subscription or 14-Day Trial product key. Used automatically by the Post-Quantum Encrypted Bridge (zero account/email required)."
+                    .to_string(),
+                is_reserved: true,
+                created_at: now.clone(),
+                updated_at: now,
+            },
+        );
+        true
+    }
+
     /// Initializes a brand-new local encrypted vault OR unlocks an existing one with `master_password`.
     pub fn unlock_or_init(&mut self, master_password: &str) -> Result<VaultStatus, String> {
         let pw = master_password.trim();
@@ -129,10 +164,13 @@ impl LocalVault {
             self.master_key = Some(key_bytes);
             self.salt = Some(salt);
             self.entries = payload.entries;
+            if self.ensure_prebuilt_subscription_container() {
+                self.persist()?;
+            }
             return Ok(self.status());
         }
 
-        // Create new encrypted vault on disk
+        // Create new encrypted vault on disk with the pre-built Subscription Key container
         let rng = SystemRandom::new();
         let mut salt = [0u8; SALT_LEN];
         rng.fill(&mut salt)
@@ -142,6 +180,7 @@ impl LocalVault {
         self.master_key = Some(key_bytes);
         self.salt = Some(salt);
         self.entries = Vec::new();
+        self.ensure_prebuilt_subscription_container();
         self.persist()?;
         Ok(self.status())
     }
@@ -159,6 +198,97 @@ impl LocalVault {
         self.status()
     }
 
+    pub fn subscription_key_status(&self) -> SubscriptionKeyStatus {
+        if !self.is_unlocked() {
+            return SubscriptionKeyStatus {
+                container_id: RESERVED_SUBSCRIPTION_CONTAINER_ID.to_string(),
+                container_label: RESERVED_SUBSCRIPTION_CONTAINER_LABEL.to_string(),
+                vault_unlocked: false,
+                configured: false,
+                key_preview: None,
+                plan_tier: None,
+                updated_at: None,
+            };
+        }
+        match self
+            .entries
+            .iter()
+            .find(|e| e.id == RESERVED_SUBSCRIPTION_CONTAINER_ID)
+        {
+            Some(entry) if !entry.secret.trim().is_empty() => {
+                let raw = entry.secret.trim();
+                let preview = mask_product_key(raw);
+                let plan_tier = infer_plan_tier(raw);
+                SubscriptionKeyStatus {
+                    container_id: entry.id.clone(),
+                    container_label: entry.label.clone(),
+                    vault_unlocked: true,
+                    configured: true,
+                    key_preview: Some(preview),
+                    plan_tier: Some(plan_tier),
+                    updated_at: Some(entry.updated_at.clone()),
+                }
+            }
+            _ => SubscriptionKeyStatus {
+                container_id: RESERVED_SUBSCRIPTION_CONTAINER_ID.to_string(),
+                container_label: RESERVED_SUBSCRIPTION_CONTAINER_LABEL.to_string(),
+                vault_unlocked: true,
+                configured: false,
+                key_preview: None,
+                plan_tier: None,
+                updated_at: None,
+            },
+        }
+    }
+
+    pub fn set_subscription_key(&mut self, product_key: &str) -> Result<SubscriptionKeyStatus, String> {
+        if !self.is_unlocked() {
+            return Err("Unlock your Local Vault first to store your subscription product key.".to_string());
+        }
+        let clean = product_key.trim();
+        if clean.len() < 8 {
+            return Err("Product key appears too short (minimum 8 characters).".to_string());
+        }
+        self.ensure_prebuilt_subscription_container();
+        if let Some(entry) = self
+            .entries
+            .iter_mut()
+            .find(|e| e.id == RESERVED_SUBSCRIPTION_CONTAINER_ID)
+        {
+            entry.secret = clean.to_string();
+            entry.updated_at = Utc::now().to_rfc3339();
+        }
+        self.persist()?;
+        Ok(self.subscription_key_status())
+    }
+
+    pub fn clear_subscription_key(&mut self) -> Result<SubscriptionKeyStatus, String> {
+        if !self.is_unlocked() {
+            return Err("Vault is locked.".to_string());
+        }
+        if let Some(entry) = self
+            .entries
+            .iter_mut()
+            .find(|e| e.id == RESERVED_SUBSCRIPTION_CONTAINER_ID)
+        {
+            entry.secret.clear();
+            entry.updated_at = Utc::now().to_rfc3339();
+        }
+        self.persist()?;
+        Ok(self.subscription_key_status())
+    }
+
+    pub fn get_subscription_key(&self) -> Option<String> {
+        if !self.is_unlocked() {
+            return None;
+        }
+        self.entries
+            .iter()
+            .find(|e| e.id == RESERVED_SUBSCRIPTION_CONTAINER_ID)
+            .map(|e| e.secret.trim().to_string())
+            .filter(|s| !s.is_empty())
+    }
+
     pub fn list_summaries(&self) -> Result<Vec<VaultEntrySummary>, String> {
         if !self.is_unlocked() {
             return Err("Vault is locked. Unlock with your master password first.".to_string());
@@ -172,6 +302,8 @@ impl LocalVault {
                 service: e.service.clone(),
                 username: e.username.clone(),
                 notes: e.notes.clone(),
+                is_reserved: e.is_reserved || e.id == RESERVED_SUBSCRIPTION_CONTAINER_ID,
+                has_secret: !e.secret.trim().is_empty(),
                 created_at: e.created_at.clone(),
                 updated_at: e.updated_at.clone(),
             })
@@ -194,10 +326,12 @@ impl LocalVault {
             .iter_mut()
             .find(|e| e.label.eq_ignore_ascii_case(&label))
         {
-            existing.service = service;
-            existing.username = input.username.trim().to_string();
+            if !existing.is_reserved {
+                existing.service = service;
+                existing.username = input.username.trim().to_string();
+                existing.notes = input.notes.trim().to_string();
+            }
             existing.secret = input.secret;
-            existing.notes = input.notes.trim().to_string();
             existing.updated_at = now;
             let summary = VaultEntrySummary {
                 id: existing.id.clone(),
@@ -205,6 +339,8 @@ impl LocalVault {
                 service: existing.service.clone(),
                 username: existing.username.clone(),
                 notes: existing.notes.clone(),
+                is_reserved: existing.is_reserved,
+                has_secret: !existing.secret.trim().is_empty(),
                 created_at: existing.created_at.clone(),
                 updated_at: existing.updated_at.clone(),
             };
@@ -219,6 +355,7 @@ impl LocalVault {
             username: input.username.trim().to_string(),
             secret: input.secret,
             notes: input.notes.trim().to_string(),
+            is_reserved: false,
             created_at: now.clone(),
             updated_at: now,
         };
@@ -228,6 +365,8 @@ impl LocalVault {
             service: entry.service.clone(),
             username: entry.username.clone(),
             notes: entry.notes.clone(),
+            is_reserved: false,
+            has_secret: true,
             created_at: entry.created_at.clone(),
             updated_at: entry.updated_at.clone(),
         };
@@ -250,6 +389,11 @@ impl LocalVault {
     pub fn delete_entry(&mut self, id: &str) -> Result<VaultStatus, String> {
         if !self.is_unlocked() {
             return Err("Vault is locked.".to_string());
+        }
+        if id == RESERVED_SUBSCRIPTION_CONTAINER_ID {
+            // Preserve the pre-built container; only clear its secret
+            self.clear_subscription_key()?;
+            return Ok(self.status());
         }
         let before = self.entries.len();
         self.entries.retain(|e| e.id != id);
@@ -300,6 +444,27 @@ impl LocalVault {
     }
 }
 
+fn mask_product_key(key: &str) -> String {
+    let chars: Vec<char> = key.chars().collect();
+    if chars.len() <= 10 {
+        return "••••••••".to_string();
+    }
+    let head: String = chars[..6].iter().collect();
+    let tail: String = chars[chars.len() - 4..].iter().collect();
+    format!("{}••••••{}", head, tail)
+}
+
+fn infer_plan_tier(key: &str) -> String {
+    let upper = key.to_ascii_uppercase();
+    if upper.contains("TRIAL") {
+        "14-Day Free Trial".to_string()
+    } else if upper.contains("ENT") {
+        "Enterprise Paid Plan".to_string()
+    } else {
+        "Paid Subscription".to_string()
+    }
+}
+
 fn derive_key(password: &str, salt: &[u8; SALT_LEN]) -> [u8; 32] {
     let mut key = [0u8; 32];
     pbkdf2::derive(
@@ -338,6 +503,25 @@ mod tests {
         assert!(!vault.is_initialized());
         let st = vault.unlock_or_init("SuperSecretMaster123!").expect("init vault");
         assert!(st.initialized && st.unlocked);
+        // Pre-built Subscription Key container is auto-created
+        assert_eq!(st.entry_count, 1);
+        assert!(!vault.subscription_key_status().configured);
+
+        // Store subscription product key in pre-built container
+        let sub = vault
+            .set_subscription_key("NFRT-PRO-DEMO-1234-5678")
+            .expect("set product key");
+        assert!(sub.configured);
+        assert_eq!(sub.plan_tier.as_deref(), Some("Paid Subscription"));
+        assert_eq!(
+            vault.get_subscription_key().as_deref(),
+            Some("NFRT-PRO-DEMO-1234-5678")
+        );
+
+        // Deleting reserved container only clears its secret, never deletes the container
+        vault.delete_entry(RESERVED_SUBSCRIPTION_CONTAINER_ID).unwrap();
+        assert!(!vault.subscription_key_status().configured);
+        assert_eq!(vault.list_summaries().unwrap().len(), 1);
 
         let added = vault
             .upsert_entry(VaultEntryInput {
@@ -363,9 +547,9 @@ mod tests {
         // Wrong password fails cleanly
         assert!(vault.unlock_or_init("WrongPassword!").is_err());
 
-        // Correct password restores entry
+        // Correct password restores both pre-built container + user entry
         let unlocked = vault.unlock_or_init("SuperSecretMaster123!").expect("re-unlock");
-        assert_eq!(unlocked.entry_count, 1);
+        assert_eq!(unlocked.entry_count, 2);
         assert_eq!(vault.reveal_secret(&added.id).unwrap(), "dummy_example_value_98765");
 
         let _ = std::fs::remove_dir_all(&dir);

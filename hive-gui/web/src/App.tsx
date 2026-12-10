@@ -16,6 +16,7 @@ import { KanbanPanel } from './components/KanbanPanel';
 import { NetworkMonitor } from './components/NetworkMonitor';
 import { OverviewPanel } from './components/OverviewPanel';
 import { SettingsPanel } from './components/SettingsPanel';
+import { TrialOfferModal } from './components/TrialOfferModal';
 import { VaultPanel } from './components/VaultPanel';
 import { isTauriRuntime, SecurityBridge } from './services/tauri';
 import type {
@@ -29,6 +30,8 @@ import type {
   PacketCaptureStatus,
   PostureReport,
   RoutaStatus,
+  SubscriptionKeyStatus,
+  SystemResourceMetrics,
   VaultStatus,
 } from './types/security';
 
@@ -54,6 +57,16 @@ const DEFAULT_HIVE_STATUS: HiveConnectionStatus = {
   local_only_mode: true,
   paid_plan_enabled: false,
   backend_url: 'http://127.0.0.1:42617',
+  auth_mode: 'none',
+  pq_tunnel: {
+    active: false,
+    algorithm: 'ML-KEM-768 (FIPS 203) + AES-256-GCM',
+    session_id_prefix: null,
+    established_at: null,
+    expires_at: null,
+    ephemeral_purge_enforced: true,
+    error: null,
+  },
   mcp_connected: false,
   mcp_tool_count: 0,
   last_sync: null,
@@ -67,6 +80,10 @@ export const App: React.FC = () => {
   const [packetStatus, setPacketStatus] = useState<PacketCaptureStatus | null>(null);
   const [routaStatus, setRoutaStatus] = useState<RoutaStatus | null>(null);
   const [vaultStatus, setVaultStatus] = useState<VaultStatus | null>(null);
+  const [subKeyStatus, setSubKeyStatus] = useState<SubscriptionKeyStatus | null>(null);
+  const [resources, setResources] = useState<SystemResourceMetrics | null>(null);
+  const [trialModalMetrics, setTrialModalMetrics] = useState<SystemResourceMetrics | null>(null);
+
   const [settings, setSettings] = useState<AppSettings>(DEFAULT_SETTINGS);
   const [hiveStatus, setHiveStatus] = useState<HiveConnectionStatus>(DEFAULT_HIVE_STATUS);
   const [hiveOverview, setHiveOverview] = useState<HiveOverviewData | null>(null);
@@ -95,16 +112,18 @@ export const App: React.FC = () => {
   const refreshNetwork = useCallback(async () => {
     if (!isTauriRuntime()) return;
     try {
-      const [snap, pktStatus, rStatus, vStatus] = await Promise.all([
+      const [snap, pktStatus, rStatus, vStatus, skStatus] = await Promise.all([
         SecurityBridge.getNetworkSnapshot(),
         SecurityBridge.getPacketStatus(),
         SecurityBridge.routaStatus(),
         SecurityBridge.vaultStatus(),
+        SecurityBridge.vaultGetSubscriptionKeyStatus(),
       ]);
       setNetwork(snap);
       setPacketStatus(pktStatus);
       setRoutaStatus(rStatus);
       setVaultStatus(vStatus);
+      setSubKeyStatus(skStatus);
     } catch (e: unknown) {
       setError(e instanceof Error ? e.message : String(e));
     }
@@ -129,39 +148,47 @@ export const App: React.FC = () => {
   useEffect(() => {
     if (!isTauriRuntime()) {
       setError(
-        'Running in standalone browser preview — launch via the Nefertiti Hive GUI Rust binary for live OS packet capture, local Routa, and encrypted Vault.'
+        'Running in standalone browser preview — launch via the Nefertiti Hive GUI Rust binary for live OS packet capture, ML-KEM-768 PQ bridge, local Routa, and encrypted Vault.'
       );
       return;
     }
 
-    let unlisten: (() => void) | null = null;
+    const unlisteners: Array<() => void> = [];
     (async () => {
       try {
-        const [s, hs, caps] = await Promise.all([
+        const [s, hs, caps, res] = await Promise.all([
           SecurityBridge.getSettings(),
           SecurityBridge.getHiveStatus(),
           SecurityBridge.getHostedMcpCapabilities(),
+          SecurityBridge.getSystemResources(),
         ]);
         setSettings(s);
         setHiveStatus(hs);
         setMcpCaps(caps);
+        setResources(res);
       } catch (e: unknown) {
         setError(e instanceof Error ? e.message : String(e));
       }
       await Promise.all([runScan(), refreshNetwork()]);
-      unlisten = await SecurityBridge.onNetworkSnapshot((snap) => setNetwork(snap));
+      unlisteners.push(await SecurityBridge.onNetworkSnapshot((snap) => setNetwork(snap)));
+      unlisteners.push(await SecurityBridge.onResourceMetrics((m) => setResources(m)));
+      unlisteners.push(
+        await SecurityBridge.onTrialOfferTriggered((m) => {
+          setTrialModalMetrics((curr) => curr ?? m);
+        })
+      );
     })();
 
     const pollNet = window.setInterval(refreshNetwork, 2000);
     return () => {
       window.clearInterval(pollNet);
-      if (unlisten) unlisten();
+      unlisteners.forEach((fn) => fn());
     };
   }, [runScan, refreshNetwork]);
 
   const handleConnectHive = async (params: {
     backendUrl: string;
-    authToken: string;
+    authToken?: string;
     hostedLlmApiUrl?: string;
     hostedMcpUrl?: string;
     hostedFifoQueueUrl?: string;
@@ -172,21 +199,38 @@ export const App: React.FC = () => {
     try {
       const status = await SecurityBridge.connectHive(params);
       setHiveStatus(status);
-      const [s, caps] = await Promise.all([
+      const [s, caps, sk] = await Promise.all([
         SecurityBridge.getSettings(),
         SecurityBridge.getHostedMcpCapabilities(),
+        SecurityBridge.vaultGetSubscriptionKeyStatus(),
       ]);
       setSettings(s);
       setMcpCaps(caps);
+      setSubKeyStatus(sk);
       if (status.connected) {
         const overview = await SecurityBridge.fetchHiveOverview().catch(() => null);
         if (overview) setHiveOverview(overview);
-        setBanner(`Paid Plan connected to ${params.backendUrl}.`);
+        setBanner(
+          status.pq_tunnel.active
+            ? `Post-Quantum ML-KEM-768 Paid Bridge connected to ${params.backendUrl}.`
+            : `Paid Plan connected to ${params.backendUrl}.`
+        );
       }
     } catch (e: unknown) {
       setError(e instanceof Error ? e.message : String(e));
     } finally {
       setConnecting(false);
+    }
+  };
+
+  const handleRekeyPq = async () => {
+    setError(null);
+    try {
+      const pq = await SecurityBridge.establishPqTunnel();
+      setHiveStatus(await SecurityBridge.getHiveStatus());
+      setBanner(`Rotated ML-KEM-768 session key (session ${pq.session_id_prefix}…).`);
+    } catch (e: unknown) {
+      setError(e instanceof Error ? e.message : String(e));
     }
   };
 
@@ -197,7 +241,7 @@ export const App: React.FC = () => {
     setHiveOverview(null);
     setMcpCaps(null);
     setSettings(await SecurityBridge.getSettings());
-    setBanner('Disconnected from Paid Plan. Returned to 100% Offline Local-Only Mode.');
+    setBanner('Disconnected from Paid Plan & wiped ML-KEM-768 session keys. Returned to 100% Offline Mode.');
   };
 
   const handleSyncMcp = async () => {
@@ -258,6 +302,31 @@ export const App: React.FC = () => {
     setSettings(saved);
     setBanner('Local Hive GUI settings saved.');
     await Promise.all([runScan(), refreshNetwork()]);
+  };
+
+  const handleTrialSnooze = async () => {
+    setTrialModalMetrics(null);
+    if (isTauriRuntime()) {
+      await SecurityBridge.dismissTrialOffer(false);
+    }
+  };
+
+  const handleTrialDismissForever = async () => {
+    setTrialModalMetrics(null);
+    if (isTauriRuntime()) {
+      await SecurityBridge.dismissTrialOffer(true);
+    }
+  };
+
+  const handleActivateTrial = async () => {
+    setTrialModalMetrics(null);
+    if (isTauriRuntime()) {
+      await SecurityBridge.dismissTrialOffer(false);
+    }
+    setTab('hive');
+    setBanner(
+      '14-Day Free Trial ready — store your anonymous trial Product Key in Local Vault (or paste it below) to connect over the ML-KEM-768 Post-Quantum Bridge.'
+    );
   };
 
   const combinedFindings = useMemo<LocalFinding[]>(() => {
@@ -331,7 +400,7 @@ export const App: React.FC = () => {
           </button>
           <button className={`nav-item ${tab === 'hive' ? 'active' : ''}`} onClick={() => setTab('hive')}>
             <Link2 size={16} />
-            <span>Plan &amp; Bridge</span>
+            <span>Plan &amp; PQ Bridge</span>
           </button>
           <button className={`nav-item ${tab === 'settings' ? 'active' : ''}`} onClick={() => setTab('settings')}>
             <Settings size={16} />
@@ -339,6 +408,7 @@ export const App: React.FC = () => {
           </button>
         </nav>
 
+        {/* Live Local CPU / RAM Load & Mode Footer */}
         <div
           style={{
             padding: '0.7rem',
@@ -347,12 +417,29 @@ export const App: React.FC = () => {
             border: '1px solid rgba(148,163,184,0.16)',
             fontSize: '0.74rem',
             color: '#94a3b8',
+            display: 'flex',
+            flexDirection: 'column',
+            gap: '0.35rem',
           }}
         >
           <div style={{ fontWeight: 700, color: hiveStatus.connected ? '#38bdf8' : '#c0fd12' }}>
-            {hiveStatus.connected ? '● Paid Plan Connected' : '● Offline by Default'}
+            {hiveStatus.connected
+              ? hiveStatus.pq_tunnel.active
+                ? '● Paid Plan (ML-KEM-768)'
+                : '● Paid Plan Connected'
+              : '● Offline by Default'}
           </div>
-          <div style={{ marginTop: '0.2rem' }}>Native Rust · Local Vault · Zero-Log</div>
+          {resources && (
+            <div style={{ display: 'flex', justifyContent: 'space-between', fontFamily: 'ui-monospace, monospace', fontSize: '0.7rem' }}>
+              <span style={{ color: resources.cpu_percent >= 95 ? '#fbbf24' : '#94a3b8' }}>
+                CPU {resources.cpu_percent.toFixed(0)}%
+              </span>
+              <span style={{ color: resources.ram_percent >= 95 ? '#fbbf24' : '#94a3b8' }}>
+                RAM {resources.ram_percent.toFixed(0)}%
+              </span>
+            </div>
+          )}
+          <div>Native Rust · Local Vault · Zero-Log</div>
         </div>
       </aside>
 
@@ -414,7 +501,9 @@ export const App: React.FC = () => {
           />
         )}
         {tab === 'kanban' && <KanbanPanel hiveStatus={hiveStatus} onNavigate={setTab} />}
-        {tab === 'vault' && <VaultPanel onStatusChange={setVaultStatus} />}
+        {tab === 'vault' && (
+          <VaultPanel onStatusChange={setVaultStatus} onSubscriptionKeyChange={setSubKeyStatus} />
+        )}
         {tab === 'findings' && (
           <FindingsPanel
             findings={combinedFindings}
@@ -430,17 +519,29 @@ export const App: React.FC = () => {
           <HiveBridgePanel
             settings={settings}
             hiveStatus={hiveStatus}
+            subKeyStatus={subKeyStatus}
             hiveOverview={hiveOverview}
             mcpCaps={mcpCaps}
             connecting={connecting}
             onConnect={handleConnectHive}
             onDisconnect={handleDisconnectHive}
+            onRekeyPq={handleRekeyPq}
             onSyncMcp={handleSyncMcp}
             onRefreshOverview={refreshHiveOverview}
+            onNavigate={setTab}
           />
         )}
         {tab === 'settings' && <SettingsPanel settings={settings} onSave={handleSaveSettings} />}
       </main>
+
+      {trialModalMetrics && !hiveStatus.paid_plan_enabled && (
+        <TrialOfferModal
+          metrics={trialModalMetrics}
+          onActivateTrial={handleActivateTrial}
+          onSnooze={handleTrialSnooze}
+          onDismissForever={handleTrialDismissForever}
+        />
+      )}
     </div>
   );
 };

@@ -8,6 +8,7 @@
 //!   and Routa Kanban card decomposition.
 
 use crate::models::{AppSettings, ChatMessage, ChatReply};
+use crate::pq_bridge::{decrypt_pq_response, encrypt_pq_envelope, PqSession};
 use crate::routa_manager::build_goal_confirmation;
 use chrono::Utc;
 use serde_json::{json, Value};
@@ -38,10 +39,13 @@ pub fn should_propose_hive_goal(prompt: &str) -> bool {
     multi_clause || (has_verb && clean.len() >= 40)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub async fn route_chat_message(
     client: &reqwest::Client,
     settings: &AppSettings,
     paid_auth_token: Option<&str>,
+    paid_auth_mode: &str,
+    pq_session: Option<&PqSession>,
     history: &[ChatMessage],
     user_prompt: &str,
     force_hive_goal: bool,
@@ -103,6 +107,8 @@ pub async fn route_chat_message(
             client,
             &base,
             Some(token),
+            paid_auth_mode,
+            pq_session,
             &settings.hosted_llm_model,
             history,
             prompt,
@@ -114,13 +120,21 @@ pub async fn route_chat_message(
             role: "assistant".to_string(),
             content,
             timestamp: Utc::now().to_rfc3339(),
-            route: "paid_no_logs_api".to_string(),
+            route: if pq_session.is_some() {
+                "paid_pq_no_logs_api".to_string()
+            } else {
+                "paid_no_logs_api".to_string()
+            },
             goal_proposal: None,
         };
         return Ok(ChatReply {
             message: msg,
             goal_proposal: None,
-            provider_used: format!("Hosted No-Logs API ({})", settings.hosted_llm_model),
+            provider_used: format!(
+                "Hosted No-Logs API{} ({})",
+                if pq_session.is_some() { " [ML-KEM-768 PQ]" } else { "" },
+                settings.hosted_llm_model
+            ),
         });
     }
 
@@ -131,8 +145,17 @@ pub async fn route_chat_message(
     }
 
     let local_result = if local_base.contains("/v1/chat/completions") {
-        call_openai_compatible(client, local_base, None, &settings.local_llm_model, history, prompt)
-            .await
+        call_openai_compatible(
+            client,
+            local_base,
+            None,
+            "none",
+            None,
+            &settings.local_llm_model,
+            history,
+            prompt,
+        )
+        .await
     } else {
         // Try Ollama native /api/chat first, then OpenAI-compatible /v1/chat/completions
         match call_ollama_chat(client, local_base, &settings.local_llm_model, history, prompt).await
@@ -143,6 +166,8 @@ pub async fn route_chat_message(
                 call_openai_compatible(
                     client,
                     &compat_url,
+                    None,
+                    "none",
                     None,
                     &settings.local_llm_model,
                     history,
@@ -241,10 +266,13 @@ async fn call_ollama_chat(
         .ok_or_else(|| "Ollama response missing message.content".to_string())
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn call_openai_compatible(
     client: &reqwest::Client,
     endpoint: &str,
     bearer_token: Option<&str>,
+    auth_mode: &str,
+    pq_session: Option<&PqSession>,
     model: &str,
     history: &[ChatMessage],
     prompt: &str,
@@ -260,17 +288,31 @@ async fn call_openai_compatible(
     }
     messages.push(json!({ "role": "user", "content": prompt }));
 
+    let plain_body = json!({
+        "model": model,
+        "messages": messages,
+        "temperature": 0.3,
+        "ephemeral_purge": true
+    });
+    let wire_body = match pq_session {
+        Some(sess) => encrypt_pq_envelope(sess, &plain_body)?,
+        None => plain_body,
+    };
+
     let mut req = client
         .post(endpoint)
-        .json(&json!({
-            "model": model,
-            "messages": messages,
-            "temperature": 0.3
-        }))
+        .header("X-Ephemeral-Purge", "true")
+        .json(&wire_body)
         .timeout(std::time::Duration::from_secs(90));
 
     if let Some(tok) = bearer_token {
+        if auth_mode == "vault_product_key" || tok.to_ascii_uppercase().starts_with("NFRT-") {
+            req = req.header("X-Nefertiti-Product-Key", tok);
+        }
         req = req.bearer_auth(tok);
+    }
+    if let Some(sess) = pq_session {
+        req = req.header("X-MLKEM-Session-Id", &sess.session_id);
     }
 
     let resp = req
@@ -282,15 +324,20 @@ async fn call_openai_compatible(
         let body = resp.text().await.unwrap_or_default();
         return Err(format!("LLM API HTTP {}: {}", code, body));
     }
-    let body: Value = resp
+    let raw_body: Value = resp
         .json()
         .await
         .map_err(|e| format!("Invalid LLM response JSON: {}", e))?;
+    let body = match pq_session {
+        Some(sess) => decrypt_pq_response(sess, &raw_body)?,
+        None => raw_body,
+    };
     body.get("choices")
         .and_then(|c| c.get(0))
         .and_then(|c0| c0.get("message"))
         .and_then(|m| m.get("content"))
         .and_then(|s| s.as_str())
+        .or_else(|| body.get("response").and_then(|s| s.as_str()))
         .map(|s| s.to_string())
         .ok_or_else(|| "LLM API response missing choices[0].message.content".to_string())
 }

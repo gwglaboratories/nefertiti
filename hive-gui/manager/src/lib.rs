@@ -6,17 +6,21 @@ pub mod models;
 pub mod net_monitor;
 pub mod packet_monitor;
 pub mod posture_scan;
+pub mod pq_bridge;
+pub mod resource_monitor;
 pub mod routa_manager;
 
 use commands::{
     chat_clear_history, chat_get_history, chat_send_message, clear_packet_buffer, connect_hive,
-    delegate_remediation_to_hive, disconnect_hive, export_audit_json, export_packets_csv,
-    export_packets_json, fetch_hive_overview, get_hive_status, get_hosted_mcp_capabilities,
-    get_network_snapshot, get_packet_status, get_packets, get_settings, kanban_commit_goal,
-    kanban_create_card, kanban_delegate_next_backlog_fifo, kanban_delete_card, kanban_get_board,
-    kanban_move_card, routa_start_or_connect, routa_status, routa_stop, run_posture_scan,
-    set_packet_capture_paused, sync_hosted_mcp, update_settings, vault_delete, vault_list,
-    vault_lock, vault_reveal, vault_status, vault_unlock, vault_upsert, ManagerState,
+    delegate_remediation_to_hive, disconnect_hive, dismiss_trial_offer, establish_pq_tunnel,
+    export_audit_json, export_packets_csv, export_packets_json, fetch_hive_overview,
+    get_hive_status, get_hosted_mcp_capabilities, get_network_snapshot, get_packet_status,
+    get_packets, get_settings, get_system_resources, kanban_commit_goal, kanban_create_card,
+    kanban_delegate_next_backlog_fifo, kanban_delete_card, kanban_get_board, kanban_move_card,
+    routa_start_or_connect, routa_status, routa_stop, run_posture_scan, set_packet_capture_paused,
+    sync_hosted_mcp, update_settings, vault_clear_subscription_key, vault_delete,
+    vault_get_subscription_key_status, vault_list, vault_lock, vault_reveal,
+    vault_set_subscription_key, vault_status, vault_unlock, vault_upsert, ManagerState,
     SharedManagerState,
 };
 use net_monitor::capture_network_snapshot;
@@ -28,6 +32,7 @@ pub fn run() {
     let shared_state: SharedManagerState = Arc::new(ManagerState::new());
     let bg_state = Arc::clone(&shared_state);
     let routa_boot_state = Arc::clone(&shared_state);
+    let res_state = Arc::clone(&shared_state);
 
     tauri::Builder::default()
         .manage(shared_state)
@@ -59,6 +64,24 @@ pub fn run() {
                     }
                 }
             });
+
+            // 4. Periodic 3s CPU / RAM utilization sampler (triggers 95% Free 14-Day Trial popup)
+            let res_handle = app.handle().clone();
+            tauri::async_runtime::spawn(async move {
+                let mut interval = tokio::time::interval(std::time::Duration::from_secs(3));
+                loop {
+                    interval.tick().await;
+                    let paid = res_state.hive.read().await.paid_plan_enabled;
+                    let metrics = {
+                        let mut mon = res_state.resource_monitor.write().await;
+                        mon.sample(paid)
+                    };
+                    let _ = res_handle.emit("system:resource_metrics", &metrics);
+                    if metrics.trial_popup_eligible {
+                        let _ = res_handle.emit("system:trial_offer_triggered", &metrics);
+                    }
+                }
+            });
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -72,7 +95,10 @@ pub fn run() {
             export_packets_json,
             export_packets_csv,
             export_audit_json,
-            // Local Encrypted Credential Vault
+            // System CPU / RAM Load & 95% Trial Offer
+            get_system_resources,
+            dismiss_trial_offer,
+            // Local Encrypted Credential Vault & Pre-Built Subscription Key Container
             vault_status,
             vault_unlock,
             vault_lock,
@@ -80,6 +106,9 @@ pub fn run() {
             vault_upsert,
             vault_reveal,
             vault_delete,
+            vault_get_subscription_key_status,
+            vault_set_subscription_key,
+            vault_clear_subscription_key,
             // Local Routa & Kanban Board
             routa_status,
             routa_start_or_connect,
@@ -94,10 +123,11 @@ pub fn run() {
             chat_get_history,
             chat_send_message,
             chat_clear_history,
-            // Settings & Paid Plan Cloud Bridge (No-Logs LLM + MCP + FIFO)
+            // Settings & Paid Plan Post-Quantum Bridge (ML-KEM-768 + No-Logs LLM + MCP + FIFO)
             get_settings,
             update_settings,
             get_hive_status,
+            establish_pq_tunnel,
             connect_hive,
             disconnect_hive,
             sync_hosted_mcp,

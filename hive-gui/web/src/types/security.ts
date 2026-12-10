@@ -106,8 +106,42 @@ export interface VaultEntrySummary {
   service: string;
   username: string;
   notes: string;
+  is_reserved: boolean;
+  has_secret: boolean;
   created_at: string;
   updated_at: string;
+}
+
+export interface SubscriptionKeyStatus {
+  container_id: string;
+  container_label: string;
+  vault_unlocked: boolean;
+  configured: boolean;
+  key_preview: string | null;
+  plan_tier: string | null;
+  updated_at: string | null;
+}
+
+export interface SystemResourceMetrics {
+  cpu_percent: number;
+  ram_percent: number;
+  ram_used_mb: number;
+  ram_total_mb: number;
+  threshold_percent: number;
+  threshold_breached: boolean;
+  sustained_breach_count: number;
+  trial_popup_eligible: boolean;
+  sampled_at: string;
+}
+
+export interface PqTunnelStatus {
+  active: boolean;
+  algorithm: string;
+  session_id_prefix: string | null;
+  established_at: string | null;
+  expires_at: string | null;
+  ephemeral_purge_enforced: boolean;
+  error: string | null;
 }
 
 export interface VaultEntryInput {
@@ -241,6 +275,8 @@ export interface HiveConnectionStatus {
   local_only_mode: boolean;
   paid_plan_enabled: boolean;
   backend_url: string;
+  auth_mode: string;
+  pq_tunnel: PqTunnelStatus;
   mcp_connected: boolean;
   mcp_tool_count: number;
   last_sync: string | null;

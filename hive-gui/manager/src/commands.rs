@@ -8,11 +8,13 @@ use crate::models::{
     AppSettings, ChatMessage, ChatReply, DelegateResult, FifoDispatchResult,
     GoalConfirmationRequest, HiveConnectionStatus, HostedMcpCapabilities, KanbanBoardSnapshot,
     KanbanCard, LocalFinding, NetworkSnapshot, PacketBatchResponse, PacketCaptureStatus,
-    PostureReport, RoutaStatus, VaultEntryInput, VaultEntrySummary, VaultStatus,
+    PostureReport, PqTunnelStatus, RoutaStatus, SubscriptionKeyStatus, SystemResourceMetrics,
+    VaultEntryInput, VaultEntrySummary, VaultStatus,
 };
 use crate::net_monitor::capture_network_snapshot;
 use crate::packet_monitor::{PacketCaptureEngine, DEFAULT_PACKET_BUFFER_CAPACITY};
 use crate::posture_scan::run_local_posture_scan;
+use crate::resource_monitor::ResourceMonitor;
 use crate::routa_manager::LocalRoutaManager;
 use chrono::Utc;
 use serde_json::{json, Value};
@@ -29,6 +31,7 @@ pub struct ManagerState {
     pub packet_engine: Arc<PacketCaptureEngine>,
     pub vault: RwLock<LocalVault>,
     pub routa: RwLock<LocalRoutaManager>,
+    pub resource_monitor: RwLock<ResourceMonitor>,
     pub chat_history: RwLock<Vec<ChatMessage>>,
     pub http_client: reqwest::Client,
 }
@@ -54,6 +57,7 @@ impl ManagerState {
             packet_engine,
             vault: RwLock::new(vault),
             routa: RwLock::new(routa),
+            resource_monitor: RwLock::new(ResourceMonitor::new()),
             chat_history: RwLock::new(Vec::new()),
             http_client: reqwest::Client::new(),
         }
@@ -147,12 +151,14 @@ pub async fn export_audit_json(state: State<'_, SharedManagerState>) -> Result<S
     let packet_status = state.packet_engine.status();
     let routa = state.routa.read().await.status();
     let vault = state.vault.read().await.status();
+    let resources = state.resource_monitor.read().await.last_metrics();
     let payload = json!({
         "schema": "nefertiti-hive-gui-audit/v2",
         "exported_at": Utc::now().to_rfc3339(),
         "hive_bridge": hive,
         "routa_engine": routa,
         "local_vault": vault,
+        "system_resources": resources,
         "posture_report": posture,
         "network_snapshot": network,
         "packet_capture_status": packet_status,
@@ -162,7 +168,33 @@ pub async fn export_audit_json(state: State<'_, SharedManagerState>) -> Result<S
 }
 
 // ============================================================
-// Local Encrypted Credential Vault Commands (Hive GUI)
+// System CPU/RAM Load Monitor & 95% Free 14-Day Trial Commands
+// ============================================================
+
+#[tauri::command]
+pub async fn get_system_resources(
+    state: State<'_, SharedManagerState>,
+) -> Result<SystemResourceMetrics, String> {
+    let paid = state.hive.read().await.paid_plan_enabled;
+    let mut guard = state.resource_monitor.write().await;
+    Ok(guard.sample(paid))
+}
+
+#[tauri::command]
+pub async fn dismiss_trial_offer(
+    state: State<'_, SharedManagerState>,
+    permanent: Option<bool>,
+) -> Result<(), String> {
+    state
+        .resource_monitor
+        .write()
+        .await
+        .dismiss_trial_offer(permanent.unwrap_or(false));
+    Ok(())
+}
+
+// ============================================================
+// Local Encrypted Credential Vault & Pre-Built Subscription Key Container
 // ============================================================
 
 #[tauri::command]
@@ -212,6 +244,28 @@ pub async fn vault_delete(
     id: String,
 ) -> Result<VaultStatus, String> {
     state.vault.write().await.delete_entry(&id)
+}
+
+#[tauri::command]
+pub async fn vault_get_subscription_key_status(
+    state: State<'_, SharedManagerState>,
+) -> Result<SubscriptionKeyStatus, String> {
+    Ok(state.vault.read().await.subscription_key_status())
+}
+
+#[tauri::command]
+pub async fn vault_set_subscription_key(
+    state: State<'_, SharedManagerState>,
+    product_key: String,
+) -> Result<SubscriptionKeyStatus, String> {
+    state.vault.write().await.set_subscription_key(&product_key)
+}
+
+#[tauri::command]
+pub async fn vault_clear_subscription_key(
+    state: State<'_, SharedManagerState>,
+) -> Result<SubscriptionKeyStatus, String> {
+    state.vault.write().await.clear_subscription_key()
 }
 
 // ============================================================
@@ -292,12 +346,12 @@ pub async fn kanban_commit_goal(
 }
 
 /// Pops the next card in the local Kanban Backlog (FIFO order) and dispatches it
-/// to the Hosted Hive Mind FIFO Queue (Paid Plan opt-in only).
+/// to the Hosted Hive Mind FIFO Queue via the Post-Quantum ML-KEM-768 Tunnel (Paid Plan opt-in).
 #[tauri::command]
 pub async fn kanban_delegate_next_backlog_fifo(
     state: State<'_, SharedManagerState>,
 ) -> Result<FifoDispatchResult, String> {
-    let (connected, paid, mcp_connected, mcp_url, fifo_url, token) = {
+    let (connected, paid, mcp_connected, mcp_url, fifo_url, token, auth_mode, pq_session) = {
         let guard = state.hive.read().await;
         (
             guard.connected,
@@ -310,6 +364,8 @@ pub async fn kanban_delegate_next_backlog_fifo(
             guard.effective_mcp_url(),
             guard.effective_fifo_url(),
             guard.auth_token.clone(),
+            guard.auth_mode.clone(),
+            guard.pq.active_session(),
         )
     };
 
@@ -319,7 +375,7 @@ pub async fn kanban_delegate_next_backlog_fifo(
                 .to_string(),
         );
     }
-    let tok = token.ok_or_else(|| "Missing Paid Plan session token.".to_string())?;
+    let tok = token.ok_or_else(|| "Missing Paid Plan Product Key or session token.".to_string())?;
 
     let next_card = {
         let mut routa = state.routa.write().await;
@@ -335,11 +391,12 @@ pub async fn kanban_delegate_next_backlog_fifo(
         &mcp_url,
         &fifo_url,
         &tok,
+        &auth_mode,
+        pq_session.as_ref(),
         &next_card,
     )
     .await?;
 
-    // Advance card from Backlog -> In Progress locally
     {
         let mut routa = state.routa.write().await;
         let _ = routa
@@ -380,7 +437,14 @@ pub async fn chat_send_message(
     force_hive_goal: Option<bool>,
 ) -> Result<ChatReply, String> {
     let settings = state.settings.read().await.clone();
-    let paid_token = state.hive.read().await.auth_token.clone();
+    let (paid_token, paid_auth_mode, pq_session) = {
+        let hive = state.hive.read().await;
+        (
+            hive.auth_token.clone(),
+            hive.auth_mode.clone(),
+            hive.pq.active_session(),
+        )
+    };
     let history_snapshot = state.chat_history.read().await.clone();
 
     let user_msg = ChatMessage {
@@ -389,7 +453,11 @@ pub async fn chat_send_message(
         content: prompt.trim().to_string(),
         timestamp: Utc::now().to_rfc3339(),
         route: if settings.paid_plan_enabled && !settings.local_only_mode {
-            "paid_no_logs_api".to_string()
+            if pq_session.is_some() {
+                "paid_pq_no_logs_api".to_string()
+            } else {
+                "paid_no_logs_api".to_string()
+            }
         } else {
             "offline_local_llm".to_string()
         },
@@ -400,6 +468,8 @@ pub async fn chat_send_message(
         &state.http_client,
         &settings,
         paid_token.as_deref(),
+        &paid_auth_mode,
+        pq_session.as_ref(),
         &history_snapshot,
         &prompt,
         force_hive_goal.unwrap_or(false),
@@ -416,7 +486,7 @@ pub async fn chat_send_message(
 }
 
 // ============================================================
-// Settings & Paid Plan Cloud Bridge Commands
+// Settings & Paid Plan Post-Quantum Bridge Commands
 // ============================================================
 
 #[tauri::command]
@@ -457,32 +527,89 @@ pub async fn get_hive_status(
 }
 
 #[tauri::command]
+pub async fn establish_pq_tunnel(
+    state: State<'_, SharedManagerState>,
+    backend_url: Option<String>,
+) -> Result<PqTunnelStatus, String> {
+    let target = backend_url
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| state.hive.try_read().map(|g| g.backend_url.clone()).unwrap_or_default());
+    if target.trim().is_empty() {
+        return Err("Hosted backend URL is required for ML-KEM-768 handshake.".to_string());
+    }
+    let mut guard = state.hive.write().await;
+    guard.pq.establish(&state.http_client, &target).await
+}
+
+#[tauri::command]
 pub async fn connect_hive(
     state: State<'_, SharedManagerState>,
     backend_url: String,
-    auth_token: String,
+    auth_token: Option<String>,
     hosted_llm_api_url: Option<String>,
     hosted_mcp_url: Option<String>,
     hosted_fifo_queue_url: Option<String>,
 ) -> Result<HiveConnectionStatus, String> {
     let url = backend_url.trim().trim_end_matches('/').to_string();
-    let token = auth_token.trim().to_string();
-    if url.is_empty() || token.is_empty() {
-        return Err("Hosted URL and API/JWT token are required to activate Paid Plan.".to_string());
+    if url.is_empty() {
+        return Err("Hosted Hive Backend URL is required.".to_string());
     }
 
-    // Attempt MCP capability discovery &/or security overview validation
+    // Resolve credential: explicit input OR automatically read from the pre-built Local Vault Subscription Key container
+    let manual_token = auth_token.unwrap_or_default().trim().to_string();
+    let (resolved_token, auth_mode) = if !manual_token.is_empty() {
+        let mode = if manual_token.to_ascii_uppercase().starts_with("NFRT-") {
+            // If Vault is unlocked, also store it inside the pre-built Subscription Key container
+            let mut v = state.vault.write().await;
+            if v.is_unlocked() {
+                let _ = v.set_subscription_key(&manual_token);
+            }
+            "vault_product_key".to_string()
+        } else {
+            "bearer_token".to_string()
+        };
+        (manual_token, mode)
+    } else {
+        let vault_key = state.vault.read().await.get_subscription_key();
+        match vault_key {
+            Some(k) => (k, "vault_product_key".to_string()),
+            None => {
+                return Err(
+                    "No Product Key or token provided. Unlock your Local Vault and store your Subscription Product Key in the pre-built container, or paste a key/token here."
+                        .to_string(),
+                );
+            }
+        }
+    };
+
+    // 1. Establish Post-Quantum ML-KEM-768 + AES-256-GCM tunnel with server
+    let pq_res = {
+        let mut guard = state.hive.write().await;
+        guard.pq.establish(&state.http_client, &url).await
+    };
+    let pq_session = state.hive.read().await.pq.active_session();
+
+    // 2. Discover Hosted Hive Mind MCP capabilities & optionally fetch security overview
     let mcp_target = hosted_mcp_url
         .clone()
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| format!("{}/mcp", url));
 
-    let overview_ok = fetch_overview_from_hive(&state.http_client, &url, &token).await;
-    let mcp_caps = sync_hosted_mcp_capabilities(&state.http_client, &mcp_target, &token).await;
+    let overview_ok = fetch_overview_from_hive(&state.http_client, &url, &resolved_token, &auth_mode).await;
+    let mcp_caps = sync_hosted_mcp_capabilities(
+        &state.http_client,
+        &mcp_target,
+        &resolved_token,
+        &auth_mode,
+        pq_session.as_ref(),
+    )
+    .await;
 
-    if overview_ok.is_err() && !mcp_caps.connected {
-        let err = overview_ok
+    // Succeed if Post-Quantum ML-KEM-768 handshake, MCP, or Security Overview succeeded
+    if pq_res.is_err() && overview_ok.is_err() && !mcp_caps.connected {
+        let err = pq_res
             .err()
+            .or_else(|| overview_ok.err())
             .or_else(|| mcp_caps.error.clone())
             .unwrap_or_else(|| "Unable to reach Hosted Hive Mind.".to_string());
         let mut guard = state.hive.write().await;
@@ -491,6 +618,8 @@ pub async fn connect_hive(
         guard.paid_plan_enabled = false;
         guard.backend_url = url;
         guard.auth_token = None;
+        guard.auth_mode = "none".to_string();
+        guard.pq.clear();
         guard.last_error = Some(err.clone());
         return Err(err);
     }
@@ -502,7 +631,8 @@ pub async fn connect_hive(
     guard.backend_url = url.clone();
     guard.mcp_url = hosted_mcp_url.clone().unwrap_or_default();
     guard.fifo_queue_url = hosted_fifo_queue_url.clone().unwrap_or_default();
-    guard.auth_token = Some(token);
+    guard.auth_token = Some(resolved_token);
+    guard.auth_mode = auth_mode;
     guard.mcp_capabilities = Some(mcp_caps);
     mark_synced(&mut guard);
 
@@ -534,6 +664,8 @@ pub async fn disconnect_hive(
     guard.local_only_mode = true;
     guard.paid_plan_enabled = false;
     guard.auth_token = None;
+    guard.auth_mode = "none".to_string();
+    guard.pq.clear();
     guard.mcp_capabilities = None;
     guard.last_error = None;
     {
@@ -548,15 +680,28 @@ pub async fn disconnect_hive(
 pub async fn sync_hosted_mcp(
     state: State<'_, SharedManagerState>,
 ) -> Result<HostedMcpCapabilities, String> {
-    let (connected, mcp_url, token) = {
+    let (connected, mcp_url, token, auth_mode, pq_session) = {
         let guard = state.hive.read().await;
-        (guard.connected, guard.effective_mcp_url(), guard.auth_token.clone())
+        (
+            guard.connected,
+            guard.effective_mcp_url(),
+            guard.auth_token.clone(),
+            guard.auth_mode.clone(),
+            guard.pq.active_session(),
+        )
     };
     if !connected {
         return Err("Connect Paid Plan first to sync Hosted Hive Mind MCP capabilities.".to_string());
     }
     let tok = token.ok_or_else(|| "Missing session token.".to_string())?;
-    let caps = sync_hosted_mcp_capabilities(&state.http_client, &mcp_url, &tok).await;
+    let caps = sync_hosted_mcp_capabilities(
+        &state.http_client,
+        &mcp_url,
+        &tok,
+        &auth_mode,
+        pq_session.as_ref(),
+    )
+    .await;
     state.hive.write().await.mcp_capabilities = Some(caps.clone());
     Ok(caps)
 }
@@ -570,15 +715,20 @@ pub async fn get_hosted_mcp_capabilities(
 
 #[tauri::command]
 pub async fn fetch_hive_overview(state: State<'_, SharedManagerState>) -> Result<Value, String> {
-    let (connected, url, token) = {
+    let (connected, url, token, auth_mode) = {
         let guard = state.hive.read().await;
-        (guard.connected, guard.backend_url.clone(), guard.auth_token.clone())
+        (
+            guard.connected,
+            guard.backend_url.clone(),
+            guard.auth_token.clone(),
+            guard.auth_mode.clone(),
+        )
     };
     if !connected {
         return Err("Hive GUI is in Offline / Local-Only Mode.".to_string());
     }
     let tok = token.ok_or_else(|| "Missing session token".to_string())?;
-    let data = fetch_overview_from_hive(&state.http_client, &url, &tok).await?;
+    let data = fetch_overview_from_hive(&state.http_client, &url, &tok, &auth_mode).await?;
     let mut guard = state.hive.write().await;
     mark_synced(&mut guard);
     Ok(data)
@@ -589,15 +739,20 @@ pub async fn delegate_remediation_to_hive(
     state: State<'_, SharedManagerState>,
     finding: LocalFinding,
 ) -> Result<DelegateResult, String> {
-    let (connected, url, token) = {
+    let (connected, url, token, auth_mode) = {
         let guard = state.hive.read().await;
-        (guard.connected, guard.backend_url.clone(), guard.auth_token.clone())
+        (
+            guard.connected,
+            guard.backend_url.clone(),
+            guard.auth_token.clone(),
+            guard.auth_mode.clone(),
+        )
     };
     if !connected {
         return Err("Hive GUI is in Offline / Local-Only Mode. Activate Paid Plan to delegate remediation.".to_string());
     }
     let tok = token.ok_or_else(|| "Missing session token".to_string())?;
-    let result = delegate_finding_to_hive(&state.http_client, &url, &tok, &finding).await?;
+    let result = delegate_finding_to_hive(&state.http_client, &url, &tok, &auth_mode, &finding).await?;
     let mut guard = state.hive.write().await;
     mark_synced(&mut guard);
     Ok(result)

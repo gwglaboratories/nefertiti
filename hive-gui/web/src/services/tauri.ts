@@ -17,7 +17,10 @@ import type {
   PacketBatchResponse,
   PacketCaptureStatus,
   PostureReport,
+  PqTunnelStatus,
   RoutaStatus,
+  SubscriptionKeyStatus,
+  SystemResourceMetrics,
   VaultEntryInput,
   VaultEntrySummary,
   VaultStatus,
@@ -80,6 +83,23 @@ export const SecurityBridge = {
   },
   async vaultDelete(id: string): Promise<VaultStatus> {
     return invoke<VaultStatus>('vault_delete', { id });
+  },
+  async vaultGetSubscriptionKeyStatus(): Promise<SubscriptionKeyStatus> {
+    return invoke<SubscriptionKeyStatus>('vault_get_subscription_key_status');
+  },
+  async vaultSetSubscriptionKey(productKey: string): Promise<SubscriptionKeyStatus> {
+    return invoke<SubscriptionKeyStatus>('vault_set_subscription_key', { productKey });
+  },
+  async vaultClearSubscriptionKey(): Promise<SubscriptionKeyStatus> {
+    return invoke<SubscriptionKeyStatus>('vault_clear_subscription_key');
+  },
+
+  // System CPU/RAM Resource Monitor & 95% Trial Offer
+  async getSystemResources(): Promise<SystemResourceMetrics> {
+    return invoke<SystemResourceMetrics>('get_system_resources');
+  },
+  async dismissTrialOffer(permanent = false): Promise<void> {
+    return invoke<void>('dismiss_trial_offer', { permanent });
   },
 
   // Local Routa & Kanban Board
@@ -150,16 +170,19 @@ export const SecurityBridge = {
   async getHiveStatus(): Promise<HiveConnectionStatus> {
     return invoke<HiveConnectionStatus>('get_hive_status');
   },
+  async establishPqTunnel(backendUrl?: string): Promise<PqTunnelStatus> {
+    return invoke<PqTunnelStatus>('establish_pq_tunnel', { backendUrl: backendUrl ?? null });
+  },
   async connectHive(params: {
     backendUrl: string;
-    authToken: string;
+    authToken?: string;
     hostedLlmApiUrl?: string;
     hostedMcpUrl?: string;
     hostedFifoQueueUrl?: string;
   }): Promise<HiveConnectionStatus> {
     return invoke<HiveConnectionStatus>('connect_hive', {
       backendUrl: params.backendUrl,
-      authToken: params.authToken,
+      authToken: params.authToken ?? null,
       hostedLlmApiUrl: params.hostedLlmApiUrl ?? null,
       hostedMcpUrl: params.hostedMcpUrl ?? null,
       hostedFifoQueueUrl: params.hostedFifoQueueUrl ?? null,
@@ -186,5 +209,17 @@ export const SecurityBridge = {
       return () => {};
     }
     return listen<NetworkSnapshot>('network:snapshot', (event) => cb(event.payload));
+  },
+  async onResourceMetrics(cb: (metrics: SystemResourceMetrics) => void): Promise<UnlistenFn> {
+    if (!isTauriRuntime()) {
+      return () => {};
+    }
+    return listen<SystemResourceMetrics>('system:resource_metrics', (event) => cb(event.payload));
+  },
+  async onTrialOfferTriggered(cb: (metrics: SystemResourceMetrics) => void): Promise<UnlistenFn> {
+    if (!isTauriRuntime()) {
+      return () => {};
+    }
+    return listen<SystemResourceMetrics>('system:trial_offer_triggered', (event) => cb(event.payload));
   },
 };

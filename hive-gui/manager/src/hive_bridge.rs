@@ -1,13 +1,15 @@
-//! Opt-in Paid Plan Cloud Bridge — Hosted No-Logs LLM API, Hosted Hive Mind MCP & FIFO Queue.
+//! Opt-in Paid Plan Cloud Bridge — Post-Quantum ML-KEM-768 Tunnel, Hosted No-Logs LLM API,
+//! Hosted Hive Mind MCP & Ephemeral FIFO Queue.
 //!
 //! Strictly offline (`local_only_mode = true`, `paid_plan_enabled = false`) by default.
 //! Zero outbound requests are ever emitted until the user explicitly connects their Paid Plan
-//! or Hive instance with credentials.
+//! (using their anonymous Product Key from the pre-built Local Vault container, or a Bearer token).
 
 use crate::models::{
     DelegateResult, FifoDispatchResult, HiveConnectionStatus, HostedMcpCapabilities, KanbanCard,
     LocalFinding, McpToolInfo,
 };
+use crate::pq_bridge::{decrypt_pq_response, encrypt_pq_envelope, PqBridgeState, PqSession};
 use chrono::Utc;
 use serde_json::{json, Value};
 use std::time::Duration;
@@ -21,6 +23,8 @@ pub struct HiveBridgeState {
     pub mcp_url: String,
     pub fifo_queue_url: String,
     pub auth_token: Option<String>,
+    pub auth_mode: String, // "none" | "vault_product_key" | "bearer_token"
+    pub pq: PqBridgeState,
     pub mcp_capabilities: Option<HostedMcpCapabilities>,
     pub last_sync: Option<String>,
     pub last_error: Option<String>,
@@ -36,6 +40,8 @@ impl HiveBridgeState {
             mcp_url: String::new(),
             fifo_queue_url: String::new(),
             auth_token: None,
+            auth_mode: "none".to_string(),
+            pq: PqBridgeState::new(),
             mcp_capabilities: None,
             last_sync: None,
             last_error: None,
@@ -48,6 +54,8 @@ impl HiveBridgeState {
             local_only_mode: self.local_only_mode,
             paid_plan_enabled: self.paid_plan_enabled,
             backend_url: self.backend_url.clone(),
+            auth_mode: self.auth_mode.clone(),
+            pq_tunnel: self.pq.status(),
             mcp_connected: self
                 .mcp_capabilities
                 .as_ref()
@@ -88,6 +96,23 @@ pub fn mark_synced(state: &mut HiveBridgeState) {
     state.last_error = None;
 }
 
+fn attach_auth_headers(
+    mut req: reqwest::RequestBuilder,
+    auth_token: &str,
+    auth_mode: &str,
+    pq_session: Option<&PqSession>,
+) -> reqwest::RequestBuilder {
+    req = req.header("X-Ephemeral-Purge", "true");
+    if auth_mode == "vault_product_key" || auth_token.to_ascii_uppercase().starts_with("NFRT-") {
+        req = req.header("X-Nefertiti-Product-Key", auth_token);
+    }
+    req = req.bearer_auth(auth_token);
+    if let Some(sess) = pq_session {
+        req = req.header("X-MLKEM-Session-Id", &sess.session_id);
+    }
+    req
+}
+
 fn unwrap_error_body(status: u16, body: &str) -> String {
     if let Ok(v) = serde_json::from_str::<Value>(body) {
         for key in ["error", "detail", "message"] {
@@ -106,24 +131,25 @@ fn unwrap_error_body(status: u16, body: &str) -> String {
     }
 }
 
-/// Connects to the Hosted Hive Mind MCP server (JSON-RPC 2.0 `initialize` + `tools/list`)
-/// so local Routa has live capability context on what the hosted Hive Mind can execute.
+/// Connects to the Hosted Hive Mind MCP server (JSON-RPC 2.0 `initialize` + `tools/list`),
+/// encrypting payloads through the active ML-KEM-768 PQ tunnel when established.
 pub async fn sync_hosted_mcp_capabilities(
     client: &reqwest::Client,
     mcp_url: &str,
     auth_token: &str,
+    auth_mode: &str,
+    pq_session: Option<&PqSession>,
 ) -> HostedMcpCapabilities {
     let now = Utc::now().to_rfc3339();
     let mut server_name = None;
 
-    // 1. MCP initialize handshake
     let init_payload = json!({
         "jsonrpc": "2.0",
         "id": Uuid::new_v4().to_string(),
         "method": "initialize",
         "params": {
             "protocolVersion": "2024-11-05",
-            "capabilities": {},
+            "capabilities": { "pq_mlkem768": pq_session.is_some() },
             "clientInfo": {
                 "name": "nefertiti-hive-gui",
                 "version": "0.1.0"
@@ -131,18 +157,27 @@ pub async fn sync_hosted_mcp_capabilities(
         }
     });
 
-    let init_resp = client
-        .post(mcp_url)
-        .bearer_auth(auth_token)
-        .header("Accept", "application/json")
-        .json(&init_payload)
-        .timeout(Duration::from_secs(12))
-        .send()
-        .await;
+    let wire_init = match pq_session {
+        Some(sess) => encrypt_pq_envelope(sess, &init_payload).unwrap_or(init_payload),
+        None => init_payload,
+    };
 
-    match init_resp {
+    let init_req = attach_auth_headers(
+        client.post(mcp_url).header("Accept", "application/json"),
+        auth_token,
+        auth_mode,
+        pq_session,
+    )
+    .json(&wire_init)
+    .timeout(Duration::from_secs(12));
+
+    match init_req.send().await {
         Ok(resp) if resp.status().is_success() => {
-            if let Ok(v) = resp.json::<Value>().await {
+            if let Ok(raw_v) = resp.json::<Value>().await {
+                let v = match pq_session {
+                    Some(sess) => decrypt_pq_response(sess, &raw_v).unwrap_or(raw_v),
+                    None => raw_v,
+                };
                 server_name = v
                     .get("result")
                     .and_then(|r| r.get("serverInfo"))
@@ -179,29 +214,38 @@ pub async fn sync_hosted_mcp_capabilities(
         }
     }
 
-    // 2. MCP tools/list
     let list_payload = json!({
         "jsonrpc": "2.0",
         "id": Uuid::new_v4().to_string(),
         "method": "tools/list",
         "params": {}
     });
+    let wire_list = match pq_session {
+        Some(sess) => encrypt_pq_envelope(sess, &list_payload).unwrap_or(list_payload),
+        None => list_payload,
+    };
 
     let mut tools = Vec::new();
     let mut agents = Vec::new();
     let mut skills = Vec::new();
 
-    if let Ok(resp) = client
-        .post(mcp_url)
-        .bearer_auth(auth_token)
-        .header("Accept", "application/json")
-        .json(&list_payload)
-        .timeout(Duration::from_secs(12))
-        .send()
-        .await
+    if let Ok(resp) = attach_auth_headers(
+        client.post(mcp_url).header("Accept", "application/json"),
+        auth_token,
+        auth_mode,
+        pq_session,
+    )
+    .json(&wire_list)
+    .timeout(Duration::from_secs(12))
+    .send()
+    .await
     {
         if resp.status().is_success() {
-            if let Ok(v) = resp.json::<Value>().await {
+            if let Ok(raw_v) = resp.json::<Value>().await {
+                let v = match pq_session {
+                    Some(sess) => decrypt_pq_response(sess, &raw_v).unwrap_or(raw_v),
+                    None => raw_v,
+                };
                 if let Some(arr) = v
                     .get("result")
                     .and_then(|r| r.get("tools"))
@@ -249,13 +293,16 @@ pub async fn sync_hosted_mcp_capabilities(
 }
 
 /// Dispatches the next Kanban backlog card into the Hosted Hive Mind FIFO Queue
-/// (via MCP `enqueue_backlog_card` if MCP is connected, else HTTPS POST to `fifo_url`).
+/// wrapped inside the ML-KEM-768 + AES-256-GCM post-quantum envelope (with `ephemeral_purge: true`).
+#[allow(clippy::too_many_arguments)]
 pub async fn dispatch_card_to_fifo_queue(
     client: &reqwest::Client,
     mcp_connected: bool,
     mcp_url: &str,
     fifo_url: &str,
     auth_token: &str,
+    auth_mode: &str,
+    pq_session: Option<&PqSession>,
     card: &KanbanCard,
 ) -> Result<FifoDispatchResult, String> {
     if mcp_connected {
@@ -270,20 +317,28 @@ pub async fn dispatch_card_to_fifo_queue(
                     "title": card.title,
                     "description": card.description,
                     "labels": card.labels,
-                    "source": "nefertiti-hive-gui"
+                    "source": "nefertiti-hive-gui",
+                    "ephemeral_purge_user_data": true,
+                    "retain_sanitized_capabilities": true
                 }
             }
         });
-        if let Ok(resp) = client
-            .post(mcp_url)
-            .bearer_auth(auth_token)
-            .json(&mcp_call)
+        let wire_body = match pq_session {
+            Some(sess) => encrypt_pq_envelope(sess, &mcp_call)?,
+            None => mcp_call,
+        };
+        if let Ok(resp) = attach_auth_headers(client.post(mcp_url), auth_token, auth_mode, pq_session)
+            .json(&wire_body)
             .timeout(Duration::from_secs(30))
             .send()
             .await
         {
             if resp.status().is_success() {
-                let body: Value = resp.json().await.unwrap_or_else(|_| json!({}));
+                let raw_body: Value = resp.json().await.unwrap_or_else(|_| json!({}));
+                let body = match pq_session {
+                    Some(sess) => decrypt_pq_response(sess, &raw_body).unwrap_or(raw_body),
+                    None => raw_body,
+                };
                 let job_id = body
                     .get("result")
                     .and_then(|r| r.get("job_id"))
@@ -291,7 +346,11 @@ pub async fn dispatch_card_to_fifo_queue(
                     .map(|s| s.to_string())
                     .or_else(|| Some(format!("fifo-{}", &Uuid::new_v4().to_string()[..8])));
                 return Ok(FifoDispatchResult {
-                    status: "enqueued_via_mcp".to_string(),
+                    status: if pq_session.is_some() {
+                        "enqueued_pq_mcp".to_string()
+                    } else {
+                        "enqueued_via_mcp".to_string()
+                    },
                     card_id: card.id.clone(),
                     card_title: card.title.clone(),
                     fifo_job_id: job_id,
@@ -301,25 +360,31 @@ pub async fn dispatch_card_to_fifo_queue(
                         .and_then(|x| x.as_u64())
                         .map(|n| n as usize),
                     summary: format!(
-                        "Card '{}' enqueued onto Hosted Hive Mind FIFO Queue via MCP.",
-                        card.title
+                        "Card '{}' enqueued onto Hosted Hive Mind FIFO Queue{} (ephemeral purge enabled).",
+                        card.title,
+                        if pq_session.is_some() { " via ML-KEM-768 PQ Tunnel" } else { " via MCP" }
                     ),
                 });
             }
         }
     }
 
-    // Fallback: direct HTTPS FIFO queue endpoint
-    let resp = client
-        .post(fifo_url)
-        .bearer_auth(auth_token)
-        .json(&json!({
-            "card_id": card.id,
-            "title": card.title,
-            "description": card.description,
-            "labels": card.labels,
-            "source": "nefertiti-hive-gui"
-        }))
+    let plain_payload = json!({
+        "card_id": card.id,
+        "title": card.title,
+        "description": card.description,
+        "labels": card.labels,
+        "source": "nefertiti-hive-gui",
+        "ephemeral_purge_user_data": true,
+        "retain_sanitized_capabilities": true
+    });
+    let wire_payload = match pq_session {
+        Some(sess) => encrypt_pq_envelope(sess, &plain_payload)?,
+        None => plain_payload,
+    };
+
+    let resp = attach_auth_headers(client.post(fifo_url), auth_token, auth_mode, pq_session)
+        .json(&wire_payload)
         .timeout(Duration::from_secs(30))
         .send()
         .await
@@ -331,12 +396,16 @@ pub async fn dispatch_card_to_fifo_queue(
         return Err(unwrap_error_body(status.as_u16(), &text));
     }
 
-    let body: Value = serde_json::from_str(&text).unwrap_or_else(|_| json!({}));
+    let raw_body: Value = serde_json::from_str(&text).unwrap_or_else(|_| json!({}));
+    let body = match pq_session {
+        Some(sess) => decrypt_pq_response(sess, &raw_body).unwrap_or(raw_body),
+        None => raw_body,
+    };
     Ok(FifoDispatchResult {
         status: body
             .get("status")
             .and_then(|x| x.as_str())
-            .unwrap_or("enqueued")
+            .unwrap_or(if pq_session.is_some() { "enqueued_pq" } else { "enqueued" })
             .to_string(),
         card_id: card.id.clone(),
         card_title: card.title.clone(),
@@ -349,7 +418,11 @@ pub async fn dispatch_card_to_fifo_queue(
             .get("queue_position")
             .and_then(|x| x.as_u64())
             .map(|n| n as usize),
-        summary: format!("Card '{}' enqueued onto Hosted Hive Mind FIFO Queue.", card.title),
+        summary: format!(
+            "Card '{}' enqueued onto Hosted Hive Mind FIFO Queue{}.",
+            card.title,
+            if pq_session.is_some() { " via ML-KEM-768 PQ Tunnel" } else { "" }
+        ),
     })
 }
 
@@ -357,11 +430,10 @@ pub async fn fetch_overview_from_hive(
     client: &reqwest::Client,
     backend_url: &str,
     auth_token: &str,
+    auth_mode: &str,
 ) -> Result<Value, String> {
     let url = format!("{}/api/admin/security/overview", backend_url.trim_end_matches('/'));
-    let resp = client
-        .get(&url)
-        .bearer_auth(auth_token)
+    let resp = attach_auth_headers(client.get(&url), auth_token, auth_mode, None)
         .timeout(Duration::from_secs(15))
         .send()
         .await
@@ -380,14 +452,13 @@ pub async fn delegate_finding_to_hive(
     client: &reqwest::Client,
     backend_url: &str,
     auth_token: &str,
+    auth_mode: &str,
     finding: &LocalFinding,
 ) -> Result<DelegateResult, String> {
     let url = format!("{}/api/admin/security/remediate", backend_url.trim_end_matches('/'));
     let payload = json!({ "finding_id": finding.id });
 
-    let resp = client
-        .post(&url)
-        .bearer_auth(auth_token)
+    let resp = attach_auth_headers(client.post(&url), auth_token, auth_mode, None)
         .json(&payload)
         .timeout(Duration::from_secs(650))
         .send()
@@ -439,5 +510,6 @@ mod tests {
         assert!(!st.paid_plan_enabled);
         assert!(!st.connected);
         assert!(st.auth_token.is_none());
+        assert!(!st.pq.is_valid());
     }
 }

@@ -144,8 +144,59 @@ pub struct VaultEntrySummary {
     pub service: String,
     pub username: String,
     pub notes: String,
+    pub is_reserved: bool,
+    pub has_secret: bool,
     pub created_at: String,
     pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SubscriptionKeyStatus {
+    pub container_id: String,
+    pub container_label: String,
+    pub vault_unlocked: bool,
+    pub configured: bool,
+    pub key_preview: Option<String>,
+    pub plan_tier: Option<String>,
+    pub updated_at: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SystemResourceMetrics {
+    pub cpu_percent: f32,
+    pub ram_percent: f32,
+    pub ram_used_mb: u64,
+    pub ram_total_mb: u64,
+    pub threshold_percent: f32,
+    pub threshold_breached: bool,
+    pub sustained_breach_count: u32,
+    pub trial_popup_eligible: bool,
+    pub sampled_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PqTunnelStatus {
+    pub active: bool,
+    pub algorithm: String,
+    pub session_id_prefix: Option<String>,
+    pub established_at: Option<String>,
+    pub expires_at: Option<String>,
+    pub ephemeral_purge_enforced: bool,
+    pub error: Option<String>,
+}
+
+impl Default for PqTunnelStatus {
+    fn default() -> Self {
+        Self {
+            active: false,
+            algorithm: "ML-KEM-768 (FIPS 203) + AES-256-GCM".to_string(),
+            session_id_prefix: None,
+            established_at: None,
+            expires_at: None,
+            ephemeral_purge_enforced: true,
+            error: None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -332,6 +383,8 @@ pub struct HiveConnectionStatus {
     pub local_only_mode: bool,
     pub paid_plan_enabled: bool,
     pub backend_url: String,
+    pub auth_mode: String, // "none" | "vault_product_key" | "bearer_token"
+    pub pq_tunnel: PqTunnelStatus,
     pub mcp_connected: bool,
     pub mcp_tool_count: usize,
     pub last_sync: Option<String>,
@@ -345,6 +398,8 @@ impl Default for HiveConnectionStatus {
             local_only_mode: true,
             paid_plan_enabled: false,
             backend_url: "http://127.0.0.1:42617".to_string(),
+            auth_mode: "none".to_string(),
+            pq_tunnel: PqTunnelStatus::default(),
             mcp_connected: false,
             mcp_tool_count: 0,
             last_sync: None,

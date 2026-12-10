@@ -2,48 +2,60 @@ import React, { useState } from 'react';
 import {
   Activity,
   Cpu,
+  KeyRound,
   Link2,
+  Lock,
   RefreshCw,
   ShieldCheck,
   Unlink,
 } from 'lucide-react';
 import type {
   AppSettings,
+  AppTab,
   HiveConnectionStatus,
   HiveOverviewData,
   HostedMcpCapabilities,
+  SubscriptionKeyStatus,
 } from '../types/security';
 
 interface Props {
   settings: AppSettings;
   hiveStatus: HiveConnectionStatus;
+  subKeyStatus: SubscriptionKeyStatus | null;
   hiveOverview: HiveOverviewData | null;
   mcpCaps: HostedMcpCapabilities | null;
   connecting: boolean;
   onConnect: (params: {
     backendUrl: string;
-    authToken: string;
+    authToken?: string;
     hostedLlmApiUrl?: string;
     hostedMcpUrl?: string;
     hostedFifoQueueUrl?: string;
   }) => Promise<void>;
   onDisconnect: () => Promise<void>;
+  onRekeyPq: () => Promise<void>;
   onSyncMcp: () => Promise<void>;
   onRefreshOverview: () => Promise<void>;
+  onNavigate: (tab: AppTab) => void;
 }
 
 export const HiveBridgePanel: React.FC<Props> = ({
   settings,
   hiveStatus,
+  subKeyStatus,
   hiveOverview,
   mcpCaps,
   connecting,
   onConnect,
   onDisconnect,
+  onRekeyPq,
   onSyncMcp,
   onRefreshOverview,
+  onNavigate,
 }) => {
-  const [backendUrl, setBackendUrl] = useState(hiveStatus.backend_url || settings.hive_backend_url || 'http://127.0.0.1:42617');
+  const [backendUrl, setBackendUrl] = useState(
+    hiveStatus.backend_url || settings.hive_backend_url || 'http://127.0.0.1:42617'
+  );
   const [hostedLlmApiUrl, setHostedLlmApiUrl] = useState(settings.hosted_llm_api_url || '');
   const [hostedMcpUrl, setHostedMcpUrl] = useState(settings.hosted_mcp_url || '');
   const [hostedFifoQueueUrl, setHostedFifoQueueUrl] = useState(settings.hosted_fifo_queue_url || '');
@@ -53,7 +65,7 @@ export const HiveBridgePanel: React.FC<Props> = ({
     e.preventDefault();
     await onConnect({
       backendUrl,
-      authToken,
+      authToken: authToken.trim() || undefined,
       hostedLlmApiUrl,
       hostedMcpUrl,
       hostedFifoQueueUrl,
@@ -61,6 +73,12 @@ export const HiveBridgePanel: React.FC<Props> = ({
     setAuthToken('');
   };
 
+  const canConnect =
+    !connecting &&
+    backendUrl.trim().length > 0 &&
+    (authToken.trim().length > 0 || Boolean(subKeyStatus?.configured));
+
+  const pq = hiveStatus.pq_tunnel;
   const queen = hiveOverview?.queen_redundancy;
   const remediations = queen?.remediations ?? [];
 
@@ -69,11 +87,84 @@ export const HiveBridgePanel: React.FC<Props> = ({
       <div>
         <h1 style={{ margin: 0, fontSize: '1.35rem', display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
           <Link2 size={21} color="#c0fd12" />
-          <span>Paid Plan &amp; Hosted Hive Mind Bridge</span>
+          <span>Paid Plan &amp; Post-Quantum Encrypted Bridge</span>
         </h1>
         <p style={{ margin: '0.2rem 0 0', color: '#94a3b8', fontSize: '0.83rem' }}>
-          Offline by default. Connecting a Paid Plan switches Chat to your Hosted No-Logs LLM API, connects local Routa to Hosted Hive Mind via MCP, and enables FIFO Backlog Queue delegation.
+          Offline by default. Connecting a Paid Plan establishes an <strong>ML-KEM-768 (FIPS 203) + AES-256-GCM</strong> tunnel between your PC and Nefertiti servers for ephemeral Hosted Hive Mind execution &amp; API pass-through — purging 100% of user data post-processing.
         </p>
+      </div>
+
+      {/* Post-Quantum Tunnel Status Card */}
+      <div
+        className="card"
+        style={{
+          borderColor: pq.active ? 'rgba(52,211,153,0.48)' : 'rgba(148,163,184,0.22)',
+          background: pq.active ? 'rgba(6,78,59,0.2)' : 'var(--bg-panel)',
+          display: 'flex',
+          justifyContent: 'space-between',
+          alignItems: 'center',
+          flexWrap: 'wrap',
+          gap: '0.75rem',
+        }}
+      >
+        <div style={{ display: 'flex', alignItems: 'center', gap: '0.65rem' }}>
+          <Lock size={19} color={pq.active ? '#34d399' : '#94a3b8'} />
+          <div>
+            <div style={{ fontWeight: 800, fontSize: '0.9rem', color: pq.active ? '#6ee7b7' : '#f8fafc' }}>
+              {pq.active
+                ? `Post-Quantum Tunnel Active — ${pq.algorithm}`
+                : `Post-Quantum Bridge Standby (${pq.algorithm})`}
+            </div>
+            <div style={{ fontSize: '0.78rem', color: '#cbd5e1', marginTop: '0.15rem' }}>
+              {pq.active
+                ? `Session ${pq.session_id_prefix}… · Ephemeral user-data purge enforced · Only sanitized new tools/agents retained server-side`
+                : 'No outbound traffic until you connect using your Vault Product Key.'}
+            </div>
+          </div>
+        </div>
+        {hiveStatus.connected && (
+          <button type="button" className="btn" onClick={onRekeyPq}>
+            <RefreshCw size={14} />
+            <span>Re-Key ML-KEM-768</span>
+          </button>
+        )}
+      </div>
+
+      {/* Vault Subscription Product Key Auto-Auth Status */}
+      <div
+        className="card"
+        style={{
+          padding: '0.75rem 0.95rem',
+          display: 'flex',
+          justifyContent: 'space-between',
+          alignItems: 'center',
+          flexWrap: 'wrap',
+          gap: '0.6rem',
+        }}
+      >
+        <div style={{ display: 'flex', alignItems: 'center', gap: '0.55rem', fontSize: '0.82rem' }}>
+          <KeyRound size={16} color={subKeyStatus?.configured ? '#c0fd12' : '#fbbf24'} />
+          <div>
+            <strong>Local Vault Subscription Key Container: </strong>
+            {subKeyStatus?.configured ? (
+              <span style={{ color: '#6ee7b7' }}>
+                Ready ({subKeyStatus.plan_tier} · {subKeyStatus.key_preview}) — click Connect below with blank key field to authenticate automatically.
+              </span>
+            ) : subKeyStatus?.vault_unlocked ? (
+              <span style={{ color: '#fbbf24' }}>
+                Vault unlocked, no Product Key stored yet. Paste one below or save it in Local Vault.
+              </span>
+            ) : (
+              <span style={{ color: '#94a3b8' }}>
+                Vault is locked — unlock Local Vault to auto-load your Product Key, or paste a key below.
+              </span>
+            )}
+          </div>
+        </div>
+        <button type="button" className="btn" style={{ padding: '0.35rem 0.7rem', fontSize: '0.77rem' }} onClick={() => onNavigate('vault')}>
+          <KeyRound size={13} />
+          <span>Open Local Vault</span>
+        </button>
       </div>
 
       {/* Connection Form */}
@@ -87,7 +178,9 @@ export const HiveBridgePanel: React.FC<Props> = ({
               color: hiveStatus.connected ? '#6ee7b7' : '#cbd5e1',
             }}
           >
-            {hiveStatus.connected ? '● PAID PLAN ACTIVE' : '● OFFLINE BY DEFAULT (LOCAL-ONLY)'}
+            {hiveStatus.connected
+              ? `● PAID PLAN ACTIVE (${hiveStatus.auth_mode === 'vault_product_key' ? 'VAULT PRODUCT KEY' : 'BEARER'})`
+              : '● OFFLINE BY DEFAULT (LOCAL-ONLY)'}
           </span>
           {hiveStatus.last_sync && (
             <span style={{ fontSize: '0.78rem', color: '#94a3b8' }}>
@@ -98,7 +191,7 @@ export const HiveBridgePanel: React.FC<Props> = ({
 
         <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(260px, 1fr))', gap: '0.75rem' }}>
           <label style={{ display: 'flex', flexDirection: 'column', gap: '0.3rem', fontSize: '0.8rem', color: '#cbd5e1' }}>
-            <span>Hosted Hive Backend URL</span>
+            <span>Hosted Nefertiti Server URL</span>
             <input
               type="text"
               value={backendUrl}
@@ -108,42 +201,49 @@ export const HiveBridgePanel: React.FC<Props> = ({
             />
           </label>
           <label style={{ display: 'flex', flexDirection: 'column', gap: '0.3rem', fontSize: '0.8rem', color: '#cbd5e1' }}>
-            <span>Paid Plan API / Admin JWT Token (held in RAM only)</span>
+            <span>
+              Product Key / Token{' '}
+              {subKeyStatus?.configured ? '(optional — using Vault key automatically)' : '(saved in RAM / Vault)'}
+            </span>
             <input
               type="password"
               value={authToken}
               onChange={(e) => setAuthToken(e.target.value)}
-              placeholder="Paste Bearer token..."
+              placeholder={
+                subKeyStatus?.configured
+                  ? `Leave blank to use ${subKeyStatus.key_preview}`
+                  : 'NFRT-PRO-... or Bearer token'
+              }
               disabled={hiveStatus.connected}
             />
           </label>
           <label style={{ display: 'flex', flexDirection: 'column', gap: '0.3rem', fontSize: '0.8rem', color: '#cbd5e1' }}>
-            <span>Hosted No-Logs LLM API URL (optional override)</span>
+            <span>Hosted No-Logs LLM API Pass-Through URL (optional)</span>
             <input
               type="text"
               value={hostedLlmApiUrl}
               onChange={(e) => setHostedLlmApiUrl(e.target.value)}
-              placeholder="<backend>/v1/chat/completions"
+              placeholder="<server>/v1/chat/completions"
               disabled={hiveStatus.connected}
             />
           </label>
           <label style={{ display: 'flex', flexDirection: 'column', gap: '0.3rem', fontSize: '0.8rem', color: '#cbd5e1' }}>
-            <span>Hosted Hive Mind MCP URL (optional override)</span>
+            <span>Hosted Hive Mind MCP URL (optional)</span>
             <input
               type="text"
               value={hostedMcpUrl}
               onChange={(e) => setHostedMcpUrl(e.target.value)}
-              placeholder="<backend>/mcp"
+              placeholder="<server>/mcp"
               disabled={hiveStatus.connected}
             />
           </label>
           <label style={{ display: 'flex', flexDirection: 'column', gap: '0.3rem', fontSize: '0.8rem', color: '#cbd5e1' }}>
-            <span>Hosted FIFO Queue Endpoint (optional override)</span>
+            <span>Hosted FIFO Queue Endpoint (optional)</span>
             <input
               type="text"
               value={hostedFifoQueueUrl}
               onChange={(e) => setHostedFifoQueueUrl(e.target.value)}
-              placeholder="<backend>/api/hive/fifo/enqueue"
+              placeholder="<server>/api/hive/fifo/enqueue"
               disabled={hiveStatus.connected}
             />
           </label>
@@ -151,9 +251,9 @@ export const HiveBridgePanel: React.FC<Props> = ({
 
         <div style={{ display: 'flex', gap: '0.55rem', flexWrap: 'wrap' }}>
           {!hiveStatus.connected ? (
-            <button type="submit" className="btn btn-lime" disabled={connecting || !backendUrl.trim() || !authToken.trim()}>
-              <Link2 size={14} />
-              <span>{connecting ? 'Connecting & Discovering MCP...' : 'Activate Paid Plan & Connect'}</span>
+            <button type="submit" className="btn btn-lime" disabled={!canConnect}>
+              <Lock size={14} />
+              <span>{connecting ? 'Establishing ML-KEM-768 Tunnel...' : 'Establish Post-Quantum Paid Bridge'}</span>
             </button>
           ) : (
             <>
@@ -167,7 +267,7 @@ export const HiveBridgePanel: React.FC<Props> = ({
               </button>
               <button type="button" className="btn btn-danger" onClick={onDisconnect}>
                 <Unlink size={14} />
-                <span>Disconnect (Return Offline)</span>
+                <span>Disconnect &amp; Wipe PQ Keys</span>
               </button>
             </>
           )}
