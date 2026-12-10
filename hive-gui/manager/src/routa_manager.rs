@@ -817,19 +817,20 @@ pub fn discover_routa_binary(custom_path: &str) -> (Option<PathBuf>, bool) {
 pub fn discover_routa_static_dir(resource_dir: Option<&PathBuf>) -> Option<PathBuf> {
     if let Some(res) = resource_dir {
         let bundled = res.join("routa-frontend");
-        if bundled.is_dir() {
+        if bundled.join("index.html").is_file() {
             return Some(bundled);
         }
     }
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
-            // Standard Linux .deb resource directory: /usr/lib/nefertiti-hive-gui/routa-frontend
+            // Standard Linux .deb & Windows/macOS resource directories
             for candidate in [
+                dir.join("routa-frontend"),
                 dir.join("../lib/nefertiti-hive-gui/routa-frontend"),
                 dir.join("../lib/Nefertiti Hive GUI/routa-frontend"),
                 dir.join("../../resources/routa-frontend"),
             ] {
-                if candidate.is_dir() {
+                if candidate.join("index.html").is_file() {
                     return Some(candidate);
                 }
             }
