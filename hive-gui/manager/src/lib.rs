@@ -12,11 +12,12 @@ pub mod routa_manager;
 
 use commands::{
     activate_free_14_day_trial, chat_clear_history, chat_get_history, chat_send_message,
-    clear_packet_buffer, connect_hive, delegate_remediation_to_hive, disconnect_hive, dismiss_trial_offer, establish_pq_tunnel,
-    export_audit_json, export_packets_csv, export_packets_json, fetch_hive_overview,
-    get_hive_status, get_hosted_mcp_capabilities, get_network_snapshot, get_packet_status,
-    get_packets, get_settings, get_system_resources, kanban_commit_goal, kanban_create_card,
-    kanban_delegate_next_backlog_fifo, kanban_delete_card, kanban_get_board, kanban_move_card,
+    clear_packet_buffer, connect_hive, delegate_remediation_to_hive, disconnect_hive,
+    dismiss_trial_offer, establish_pq_tunnel, export_audit_json, export_packets_csv,
+    export_packets_json, fetch_hive_overview, get_hive_status, get_hosted_mcp_capabilities,
+    get_network_snapshot, get_packet_status, get_packets, get_settings, get_system_resources,
+    kanban_commit_goal, kanban_create_card, kanban_delegate_next_backlog_fifo, kanban_delete_card,
+    kanban_get_board, kanban_move_card, kanban_poll_cloud_jobs, poll_active_cloud_jobs_inner,
     routa_start_or_connect, routa_status, routa_stop, run_posture_scan, set_packet_capture_paused,
     sync_hosted_mcp, update_settings, vault_clear_subscription_key, vault_delete,
     vault_get_subscription_key_status, vault_list, vault_lock, vault_reveal,
@@ -33,6 +34,7 @@ pub fn run() {
     let bg_state = Arc::clone(&shared_state);
     let routa_boot_state = Arc::clone(&shared_state);
     let res_state = Arc::clone(&shared_state);
+    let cloud_poll_state = Arc::clone(&shared_state);
 
     tauri::Builder::default()
         .manage(shared_state)
@@ -82,6 +84,19 @@ pub fn run() {
                     }
                 }
             });
+
+            // 5. Periodic 4s Cloud Task poller (auto-fetches finished cloud results & moves cards to Done)
+            let cloud_handle = app.handle().clone();
+            tauri::async_runtime::spawn(async move {
+                let mut interval = tokio::time::interval(std::time::Duration::from_secs(4));
+                loop {
+                    interval.tick().await;
+                    let updates = poll_active_cloud_jobs_inner(&cloud_poll_state).await;
+                    for upd in updates {
+                        let _ = cloud_handle.emit("kanban:cloud_job_updated", &upd);
+                    }
+                }
+            });
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -119,6 +134,7 @@ pub fn run() {
             kanban_delete_card,
             kanban_commit_goal,
             kanban_delegate_next_backlog_fifo,
+            kanban_poll_cloud_jobs,
             // Offline Chat & Goal Confirmation
             chat_get_history,
             chat_send_message,

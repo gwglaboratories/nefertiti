@@ -378,6 +378,17 @@ pub struct FifoDispatchResult {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CloudJobUpdate {
+    pub job_id: String,
+    pub card_id: String,
+    pub card_title: String,
+    pub status: String, // "queued" | "running" | "completed" | "failed" | "paused" | "not_found"
+    pub response: Option<String>,
+    pub error: Option<String>,
+    pub user_data_purged: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HiveConnectionStatus {
     pub connected: bool,
     pub local_only_mode: bool,

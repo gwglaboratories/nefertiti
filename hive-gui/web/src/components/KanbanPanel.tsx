@@ -1,12 +1,17 @@
 import React, { useCallback, useEffect, useState } from 'react';
+import ReactMarkdown from 'react-markdown';
+import remarkGfm from 'remark-gfm';
 import {
   ArrowLeft,
   ArrowRight,
   CloudUpload,
+  FileText,
   Kanban,
+  Loader2,
   Plus,
   RefreshCw,
   Trash2,
+  X,
 } from 'lucide-react';
 import { isTauriRuntime, SecurityBridge } from '../services/tauri';
 import type {
@@ -31,11 +36,19 @@ export const KanbanPanel: React.FC<Props> = ({ hiveStatus, onNavigate }) => {
   const [newCol, setNewCol] = useState('backlog');
   const [notice, setNotice] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [viewingCard, setViewingCard] = useState<KanbanCard | null>(null);
 
-  const loadBoard = useCallback(async () => {
+  const loadBoard = useCallback(async (alsoPollCloud = false) => {
     if (!isTauriRuntime()) return;
     setLoading(true);
     try {
+      if (alsoPollCloud) {
+        const updates = await SecurityBridge.kanbanPollCloudJobs().catch(() => []);
+        const done = updates.find((u) => u.status === 'completed');
+        if (done) {
+          setNotice(`Cloud task finished: "${done.card_title}" — moved to Done.`);
+        }
+      }
       const snap = await SecurityBridge.kanbanGetBoard();
       setBoard(snap);
     } catch (e: unknown) {
@@ -46,7 +59,34 @@ export const KanbanPanel: React.FC<Props> = ({ hiveStatus, onNavigate }) => {
   }, []);
 
   useEffect(() => {
-    loadBoard();
+    loadBoard(true);
+  }, [loadBoard]);
+
+  useEffect(() => {
+    if (!isTauriRuntime()) return;
+    let active = true;
+    let unlisten: (() => void) | null = null;
+    SecurityBridge.onCloudJobUpdated((upd) => {
+      if (!active) return;
+      if (upd.status === 'completed') {
+        setNotice(`Cloud task finished: "${upd.card_title}" — moved to Done.`);
+      } else if (upd.status === 'failed' || upd.status === 'paused') {
+        setError(`Cloud task needs attention ("${upd.card_title}"): ${upd.error ?? 'Stopped before completion.'}`);
+      }
+      loadBoard(false);
+    })
+      .then((fn) => {
+        if (active) {
+          unlisten = fn;
+        } else {
+          fn();
+        }
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+      if (unlisten) unlisten();
+    };
   }, [loadBoard]);
 
   const handleCreateCard = async (e: React.FormEvent) => {
@@ -154,7 +194,7 @@ export const KanbanPanel: React.FC<Props> = ({ hiveStatus, onNavigate }) => {
               <span>{viewMode === 'routa_ui' ? 'Simple Board View' : 'Advanced Board View'}</span>
             </button>
           )}
-          <button className="btn" onClick={loadBoard} disabled={loading}>
+          <button className="btn" onClick={() => loadBoard(true)} disabled={loading}>
             <RefreshCw size={14} />
             <span>Refresh</span>
           </button>
@@ -339,9 +379,43 @@ export const KanbanPanel: React.FC<Props> = ({ hiveStatus, onNavigate }) => {
                         {card.description.length > 140 ? '...' : ''}
                       </div>
                     )}
+                    {card.fifo_job_id && card.column_id === 'dev' && (
+                      <div
+                        className="pill"
+                        style={{
+                          alignSelf: 'flex-start',
+                          background: 'rgba(56,189,248,0.16)',
+                          border: '1px solid rgba(56,189,248,0.4)',
+                          color: '#38bdf8',
+                          fontSize: '0.68rem',
+                        }}
+                      >
+                        <Loader2 size={11} style={{ animation: 'spin 1.2s linear infinite' }} />
+                        <span>Running in Cloud...</span>
+                      </div>
+                    )}
                     {card.comment && (
-                      <div style={{ fontSize: '0.72rem', color: '#38bdf8', fontStyle: 'italic' }}>
-                        {card.comment}
+                      <div style={{ display: 'flex', flexDirection: 'column', gap: '0.35rem' }}>
+                        <div style={{ fontSize: '0.73rem', color: '#93c5fd', lineHeight: 1.4 }}>
+                          {card.comment.slice(0, 140)}
+                          {card.comment.length > 140 ? '...' : ''}
+                        </div>
+                        {(card.column_id === 'done' || card.column_id === 'review' || card.comment.length > 120) && (
+                          <button
+                            className="btn"
+                            style={{
+                              alignSelf: 'flex-start',
+                              padding: '0.24rem 0.55rem',
+                              fontSize: '0.72rem',
+                              borderColor: 'rgba(56,189,248,0.4)',
+                              color: '#38bdf8',
+                            }}
+                            onClick={() => setViewingCard(card)}
+                          >
+                            <FileText size={12} />
+                            <span>View Cloud Result</span>
+                          </button>
+                        )}
                       </div>
                     )}
                     {card.labels.length > 0 && (
@@ -395,6 +469,73 @@ export const KanbanPanel: React.FC<Props> = ({ hiveStatus, onNavigate }) => {
         })}
       </div>
         </>
+      )}
+
+      {/* Cloud Task Result Modal (Markdown Rendered) */}
+      {viewingCard && (
+        <div
+          onClick={() => setViewingCard(null)}
+          style={{
+            position: 'fixed',
+            inset: 0,
+            zIndex: 60,
+            background: 'rgba(3, 6, 14, 0.78)',
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'center',
+            padding: '1.25rem',
+          }}
+        >
+          <div
+            className="card"
+            onClick={(e) => e.stopPropagation()}
+            style={{
+              width: '100%',
+              maxWidth: '760px',
+              maxHeight: '82vh',
+              display: 'flex',
+              flexDirection: 'column',
+              gap: '0.75rem',
+              background: '#0f1422',
+              border: '1px solid rgba(56,189,248,0.42)',
+            }}
+          >
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: '0.75rem' }}>
+              <div>
+                <div style={{ fontSize: '0.72rem', color: '#38bdf8', fontWeight: 700, textTransform: 'uppercase', letterSpacing: '0.04em' }}>
+                  Cloud Task Result
+                </div>
+                <h2 style={{ margin: '0.15rem 0 0', fontSize: '1.05rem', color: '#f8fafc' }}>
+                  {viewingCard.title}
+                </h2>
+              </div>
+              <button className="btn" style={{ padding: '0.35rem 0.5rem' }} onClick={() => setViewingCard(null)}>
+                <X size={15} />
+              </button>
+            </div>
+            <div
+              className="packet-scroll chat-markdown"
+              style={{
+                flex: 1,
+                padding: '0.9rem 1rem',
+                borderRadius: '0.65rem',
+                background: '#080b13',
+                border: '1px solid rgba(148,163,184,0.16)',
+              }}
+            >
+              <ReactMarkdown
+                remarkPlugins={[remarkGfm]}
+                components={{
+                  a: ({ ...props }) => (
+                    <a {...props} target="_blank" rel="noopener noreferrer" />
+                  ),
+                }}
+              >
+                {viewingCard.comment ?? ''}
+              </ReactMarkdown>
+            </div>
+          </div>
+        </div>
       )}
     </div>
   );

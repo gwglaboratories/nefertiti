@@ -1,11 +1,12 @@
 use crate::chat_router::route_chat_message;
 use crate::hive_bridge::{
     delegate_finding_to_hive, dispatch_card_to_fifo_queue, fetch_overview_from_hive, mark_synced,
-    request_anonymous_trial_key, sync_hosted_mcp_capabilities, HiveBridgeState,
+    poll_fifo_job_status, request_anonymous_trial_key, sync_hosted_mcp_capabilities,
+    HiveBridgeState,
 };
 use crate::local_vault::LocalVault;
 use crate::models::{
-    AppSettings, ChatMessage, ChatReply, DelegateResult, FifoDispatchResult,
+    AppSettings, ChatMessage, ChatReply, CloudJobUpdate, DelegateResult, FifoDispatchResult,
     GoalConfirmationRequest, HiveConnectionStatus, HostedMcpCapabilities, KanbanBoardSnapshot,
     KanbanCard, LocalFinding, NetworkSnapshot, PacketBatchResponse, PacketCaptureStatus,
     PostureReport, PqTunnelStatus, RoutaStatus, SubscriptionKeyStatus, SystemResourceMetrics,
@@ -18,11 +19,18 @@ use crate::resource_monitor::ResourceMonitor;
 use crate::routa_manager::LocalRoutaManager;
 use chrono::Utc;
 use serde_json::{json, Value};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use tauri::State;
 use tokio::sync::RwLock;
 use uuid::Uuid;
+
+#[derive(Debug, Clone)]
+pub struct ActiveCloudJob {
+    pub job_id: String,
+    pub card_id: String,
+    pub card_title: String,
+}
 
 pub struct ManagerState {
     pub settings: RwLock<AppSettings>,
@@ -35,6 +43,8 @@ pub struct ManagerState {
     pub resource_monitor: RwLock<ResourceMonitor>,
     pub chat_history: RwLock<Vec<ChatMessage>>,
     pub committed_goal_ids: RwLock<HashSet<String>>,
+    pub active_cloud_jobs: RwLock<HashMap<String, ActiveCloudJob>>,
+    pub cloud_job_results: RwLock<HashMap<String, String>>,
     pub http_client: reqwest::Client,
 }
 
@@ -62,6 +72,8 @@ impl ManagerState {
             resource_monitor: RwLock::new(ResourceMonitor::new()),
             chat_history: RwLock::new(Vec::new()),
             committed_goal_ids: RwLock::new(HashSet::new()),
+            active_cloud_jobs: RwLock::new(HashMap::new()),
+            cloud_job_results: RwLock::new(HashMap::new()),
             http_client: reqwest::Client::new(),
         }
     }
@@ -299,8 +311,25 @@ pub async fn routa_stop(state: State<'_, SharedManagerState>) -> Result<RoutaSta
 pub async fn kanban_get_board(
     state: State<'_, SharedManagerState>,
 ) -> Result<KanbanBoardSnapshot, String> {
-    let mut guard = state.routa.write().await;
-    Ok(guard.get_board_snapshot(&state.http_client).await)
+    let mut snap = {
+        let mut guard = state.routa.write().await;
+        guard.get_board_snapshot(&state.http_client).await
+    };
+
+    // Overlay active cloud jobs & full cloud results so both local Routa and offline store
+    // reflect live cloud execution state and full Markdown deliverables.
+    let active_jobs = state.active_cloud_jobs.read().await;
+    let saved_results = state.cloud_job_results.read().await;
+    for card in &mut snap.cards {
+        if let Some(job) = active_jobs.values().find(|j| j.card_id == card.id) {
+            card.fifo_job_id = Some(job.job_id.clone());
+        }
+        if let Some(full_result) = saved_results.get(&card.id) {
+            card.comment = Some(full_result.clone());
+        }
+    }
+
+    Ok(snap)
 }
 
 #[tauri::command]
@@ -449,7 +478,140 @@ pub async fn kanban_delegate_next_backlog_fifo(
             .await;
     }
 
+    if let Some(ref job_id) = result.fifo_job_id {
+        state.active_cloud_jobs.write().await.insert(
+            job_id.clone(),
+            ActiveCloudJob {
+                job_id: job_id.clone(),
+                card_id: next_card.id.clone(),
+                card_title: next_card.title.clone(),
+            },
+        );
+    }
+
     Ok(result)
+}
+
+/// Polls all currently running cloud tasks against `/api/pq/fifo/status`, fetches encrypted
+/// finished results (which are immediately purged from server RAM), saves them onto each card,
+/// and moves finished cards from In Progress (`dev`) -> Done (`done`) (or `review` on error).
+pub async fn poll_active_cloud_jobs_inner(state: &SharedManagerState) -> Vec<CloudJobUpdate> {
+    let jobs: Vec<ActiveCloudJob> = {
+        let map = state.active_cloud_jobs.read().await;
+        if map.is_empty() {
+            return Vec::new();
+        }
+        map.values().cloned().collect()
+    };
+
+    let (connected, paid, status_url, token, auth_mode, pq_session) = {
+        let guard = state.hive.read().await;
+        (
+            guard.connected,
+            guard.paid_plan_enabled,
+            guard.effective_fifo_status_url(),
+            guard.auth_token.clone(),
+            guard.auth_mode.clone(),
+            guard.pq.active_session(),
+        )
+    };
+
+    if !connected || !paid {
+        return Vec::new();
+    }
+    let Some(tok) = token else {
+        return Vec::new();
+    };
+
+    let mut updates = Vec::new();
+    for job in jobs {
+        match poll_fifo_job_status(
+            &state.http_client,
+            &status_url,
+            &tok,
+            &auth_mode,
+            pq_session.as_ref(),
+            &job.job_id,
+            &job.card_id,
+            &job.card_title,
+        )
+        .await
+        {
+            Ok(upd) => match upd.status.as_str() {
+                "completed" => {
+                    let result_text = upd
+                        .response
+                        .clone()
+                        .filter(|s| !s.trim().is_empty())
+                        .unwrap_or_else(|| "Completed in Nefertiti Cloud.".to_string());
+                    state
+                        .cloud_job_results
+                        .write()
+                        .await
+                        .insert(job.card_id.clone(), result_text.clone());
+                    {
+                        let mut routa = state.routa.write().await;
+                        let _ = routa
+                            .move_card(
+                                &state.http_client,
+                                &job.card_id,
+                                "done",
+                                Some(result_text),
+                                Some(job.job_id.clone()),
+                            )
+                            .await;
+                    }
+                    state.active_cloud_jobs.write().await.remove(&job.job_id);
+                    updates.push(upd);
+                }
+                "failed" | "paused" => {
+                    let err_msg = upd
+                        .error
+                        .clone()
+                        .filter(|s| !s.trim().is_empty())
+                        .unwrap_or_else(|| "Cloud task stopped before completion.".to_string());
+                    let display = format!("Cloud task needs attention: {}", err_msg);
+                    state
+                        .cloud_job_results
+                        .write()
+                        .await
+                        .insert(job.card_id.clone(), display.clone());
+                    {
+                        let mut routa = state.routa.write().await;
+                        let _ = routa
+                            .move_card(
+                                &state.http_client,
+                                &job.card_id,
+                                "review",
+                                Some(display),
+                                Some(job.job_id.clone()),
+                            )
+                            .await;
+                    }
+                    state.active_cloud_jobs.write().await.remove(&job.job_id);
+                    updates.push(upd);
+                }
+                "not_found" => {
+                    state.active_cloud_jobs.write().await.remove(&job.job_id);
+                    updates.push(upd);
+                }
+                _ => {
+                    // Still queued or running — keep polling
+                }
+            },
+            Err(_) => {
+                // Transient network hiccup — keep job active and retry on next cycle
+            }
+        }
+    }
+    updates
+}
+
+#[tauri::command]
+pub async fn kanban_poll_cloud_jobs(
+    state: State<'_, SharedManagerState>,
+) -> Result<Vec<CloudJobUpdate>, String> {
+    Ok(poll_active_cloud_jobs_inner(state.inner()).await)
 }
 
 // ============================================================

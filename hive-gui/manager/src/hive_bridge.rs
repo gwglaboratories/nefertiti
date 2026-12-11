@@ -6,8 +6,8 @@
 //! (using their anonymous Product Key from the pre-built Local Vault container, or a Bearer token).
 
 use crate::models::{
-    DelegateResult, FifoDispatchResult, HiveConnectionStatus, HostedMcpCapabilities, KanbanCard,
-    LocalFinding, McpToolInfo,
+    CloudJobUpdate, DelegateResult, FifoDispatchResult, HiveConnectionStatus,
+    HostedMcpCapabilities, KanbanCard, LocalFinding, McpToolInfo,
 };
 use crate::pq_bridge::{decrypt_pq_response, encrypt_pq_envelope, PqBridgeState, PqSession};
 use chrono::Utc;
@@ -85,6 +85,18 @@ impl HiveBridgeState {
         } else {
             format!(
                 "{}/api/pq/fifo/enqueue",
+                self.backend_url.trim_end_matches('/')
+            )
+        }
+    }
+
+    pub fn effective_fifo_status_url(&self) -> String {
+        let enqueue = self.effective_fifo_url();
+        if let Some(prefix) = enqueue.strip_suffix("/enqueue") {
+            format!("{}/status", prefix)
+        } else {
+            format!(
+                "{}/api/pq/fifo/status",
                 self.backend_url.trim_end_matches('/')
             )
         }
@@ -402,9 +414,8 @@ pub async fn dispatch_card_to_fifo_queue(
                         .and_then(|x| x.as_u64())
                         .map(|n| n as usize),
                     summary: format!(
-                        "Card '{}' enqueued onto Hosted Hive Mind FIFO Queue{} (ephemeral purge enabled).",
-                        card.title,
-                        if pq_session.is_some() { " via ML-KEM-768 PQ Tunnel" } else { " via MCP" }
+                        "Sent '{}' to Nefertiti Cloud — running privately now (results will appear here when finished).",
+                        card.title
                     ),
                 });
             }
@@ -461,10 +472,89 @@ pub async fn dispatch_card_to_fifo_queue(
             .and_then(|x| x.as_u64())
             .map(|n| n as usize),
         summary: format!(
-            "Card '{}' enqueued onto Hosted Hive Mind FIFO Queue{}.",
-            card.title,
-            if pq_session.is_some() { " via ML-KEM-768 PQ Tunnel" } else { "" }
+            "Sent '{}' to Nefertiti Cloud — running privately now (results will appear here when finished).",
+            card.title
         ),
+    })
+}
+
+/// Polls `/api/pq/fifo/status` over the encrypted Post-Quantum tunnel for a running cloud task.
+/// Once the task finishes (`completed` / `failed` / `paused`), the server returns the encrypted
+/// result once and immediately purges it from server memory.
+pub async fn poll_fifo_job_status(
+    client: &reqwest::Client,
+    status_url: &str,
+    auth_token: &str,
+    auth_mode: &str,
+    pq_session: Option<&PqSession>,
+    job_id: &str,
+    card_id: &str,
+    card_title: &str,
+) -> Result<CloudJobUpdate, String> {
+    let plain_payload = json!({ "job_id": job_id });
+    let wire_payload = match pq_session {
+        Some(sess) => encrypt_pq_envelope(sess, &plain_payload)?,
+        None => plain_payload,
+    };
+
+    let resp = attach_auth_headers(client.post(status_url), auth_token, auth_mode, pq_session)
+        .json(&wire_payload)
+        .timeout(Duration::from_secs(20))
+        .send()
+        .await
+        .map_err(|e| format!("Could not check cloud task status: {}", e))?;
+
+    let status_code = resp.status();
+    if status_code == reqwest::StatusCode::NOT_FOUND {
+        return Ok(CloudJobUpdate {
+            job_id: job_id.to_string(),
+            card_id: card_id.to_string(),
+            card_title: card_title.to_string(),
+            status: "not_found".to_string(),
+            response: None,
+            error: Some("Cloud task result already collected or expired.".to_string()),
+            user_data_purged: true,
+        });
+    }
+
+    let text = resp.text().await.unwrap_or_default();
+    if !status_code.is_success() {
+        return Err(unwrap_error_body(status_code.as_u16(), &text));
+    }
+
+    let raw_body: Value = serde_json::from_str(&text)
+        .map_err(|e| format!("Invalid cloud task status response: {}", e))?;
+    let body = match pq_session {
+        Some(sess) => decrypt_pq_response(sess, &raw_body)?,
+        None => raw_body,
+    };
+
+    let job_status = body
+        .get("status")
+        .and_then(|v| v.as_str())
+        .unwrap_or("running")
+        .to_string();
+    let response = body
+        .get("response")
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string());
+    let error = body
+        .get("error")
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string());
+    let purged = body
+        .get("user_data_purged")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+
+    Ok(CloudJobUpdate {
+        job_id: job_id.to_string(),
+        card_id: card_id.to_string(),
+        card_title: card_title.to_string(),
+        status: job_status,
+        response,
+        error,
+        user_data_purged: purged,
     })
 }
 

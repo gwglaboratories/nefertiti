@@ -270,6 +270,16 @@ export interface FifoDispatchResult {
   summary: string;
 }
 
+export interface CloudJobUpdate {
+  job_id: string;
+  card_id: string;
+  card_title: string;
+  status: string;
+  response: string | null;
+  error: string | null;
+  user_data_purged: boolean;
+}
+
 export interface HiveConnectionStatus {
   connected: boolean;
   local_only_mode: boolean;

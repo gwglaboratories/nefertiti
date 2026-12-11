@@ -1,4 +1,6 @@
 import React, { useEffect, useRef, useState } from 'react';
+import ReactMarkdown from 'react-markdown';
+import remarkGfm from 'remark-gfm';
 import {
   CheckCircle2,
   KeyRound,
@@ -200,9 +202,24 @@ export const ChatPanel: React.FC<Props> = ({
                   <span>{new Date(m.timestamp).toLocaleTimeString()}</span>
                 </div>
 
-                <div style={{ whiteSpace: 'pre-wrap', fontSize: '0.86rem', lineHeight: 1.52, color: '#f1f5f9' }}>
-                  {m.content}
-                </div>
+                {isUser ? (
+                  <div style={{ whiteSpace: 'pre-wrap', fontSize: '0.86rem', lineHeight: 1.52, color: '#f1f5f9' }}>
+                    {m.content}
+                  </div>
+                ) : (
+                  <div className="chat-markdown">
+                    <ReactMarkdown
+                      remarkPlugins={[remarkGfm]}
+                      components={{
+                        a: ({ ...props }) => (
+                          <a {...props} target="_blank" rel="noopener noreferrer" />
+                        ),
+                      }}
+                    >
+                      {m.content}
+                    </ReactMarkdown>
+                  </div>
+                )}
 
                 {/* Queen Goal Confirmation Card */}
                 {proposal && (

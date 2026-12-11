@@ -4,6 +4,7 @@ import type {
   AppSettings,
   ChatMessage,
   ChatReply,
+  CloudJobUpdate,
   DelegateResult,
   FifoDispatchResult,
   GoalConfirmationRequest,
@@ -148,6 +149,9 @@ export const SecurityBridge = {
   async kanbanDelegateNextBacklogFifo(): Promise<FifoDispatchResult> {
     return invoke<FifoDispatchResult>('kanban_delegate_next_backlog_fifo');
   },
+  async kanbanPollCloudJobs(): Promise<CloudJobUpdate[]> {
+    return invoke<CloudJobUpdate[]>('kanban_poll_cloud_jobs');
+  },
 
   // Chat & Queen Goal Confirmation
   async chatGetHistory(): Promise<ChatMessage[]> {
@@ -226,5 +230,11 @@ export const SecurityBridge = {
       return () => {};
     }
     return listen<SystemResourceMetrics>('system:trial_offer_triggered', (event) => cb(event.payload));
+  },
+  async onCloudJobUpdated(cb: (update: CloudJobUpdate) => void): Promise<UnlistenFn> {
+    if (!isTauriRuntime()) {
+      return () => {};
+    }
+    return listen<CloudJobUpdate>('kanban:cloud_job_updated', (event) => cb(event.payload));
   },
 };
