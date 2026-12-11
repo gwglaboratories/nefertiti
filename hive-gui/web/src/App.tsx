@@ -94,6 +94,7 @@ export const App: React.FC = () => {
   const [delegatingId, setDelegatingId] = useState<string | null>(null);
   const [banner, setBanner] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [unreadChatResults, setUnreadChatResults] = useState(0);
 
   const runScan = useCallback(async () => {
     if (!isTauriRuntime()) return;
@@ -177,6 +178,13 @@ export const App: React.FC = () => {
           setTrialModalMetrics((curr) => curr ?? m);
         })
       );
+      unlisteners.push(
+        await SecurityBridge.onCloudJobUpdated((upd) => {
+          if (upd.status === 'completed' || upd.status === 'failed' || upd.status === 'paused') {
+            setUnreadChatResults((prev) => prev + 1);
+          }
+        })
+      );
     })();
 
     const pollNet = window.setInterval(refreshNetwork, 2000);
@@ -185,6 +193,12 @@ export const App: React.FC = () => {
       unlisteners.forEach((fn) => fn());
     };
   }, [runScan, refreshNetwork]);
+
+  useEffect(() => {
+    if (tab === 'chat' && unreadChatResults > 0) {
+      setUnreadChatResults(0);
+    }
+  }, [tab, unreadChatResults]);
 
   const handleConnectHive = async (params: {
     backendUrl: string;
@@ -404,7 +418,21 @@ export const App: React.FC = () => {
           </button>
           <button className={`nav-item ${tab === 'chat' ? 'active' : ''}`} onClick={() => setTab('chat')}>
             <MessageSquare size={16} />
-            <span>Chat</span>
+            <span style={{ flex: 1 }}>Chat</span>
+            {unreadChatResults > 0 && tab !== 'chat' && (
+              <span
+                className="pill"
+                style={{
+                  fontSize: '0.68rem',
+                  padding: '0.08rem 0.42rem',
+                  background: 'rgba(192,253,18,0.2)',
+                  border: '1px solid rgba(192,253,18,0.55)',
+                  color: '#c0fd12',
+                }}
+              >
+                {unreadChatResults}
+              </span>
+            )}
           </button>
           <button className={`nav-item ${tab === 'kanban' ? 'active' : ''}`} onClick={() => setTab('kanban')}>
             <Kanban size={16} />

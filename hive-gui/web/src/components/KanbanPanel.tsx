@@ -251,8 +251,31 @@ export const KanbanPanel: React.FC<Props> = ({ hiveStatus, onNavigate }) => {
         </div>
       )}
       {notice && (
-        <div style={{ padding: '0.6rem 0.85rem', borderRadius: '0.6rem', background: 'rgba(16,185,129,0.14)', border: '1px solid rgba(16,185,129,0.4)', color: '#6ee7b7', fontSize: '0.8rem' }}>
-          {notice}
+        <div
+          style={{
+            padding: '0.6rem 0.85rem',
+            borderRadius: '0.6rem',
+            background: 'rgba(16,185,129,0.14)',
+            border: '1px solid rgba(16,185,129,0.4)',
+            color: '#6ee7b7',
+            fontSize: '0.8rem',
+            display: 'flex',
+            justifyContent: 'space-between',
+            alignItems: 'center',
+            gap: '0.75rem',
+            flexWrap: 'wrap',
+          }}
+        >
+          <span>{notice}</span>
+          {notice.includes('moved to Done') && (
+            <button
+              className="btn btn-lime"
+              style={{ padding: '0.28rem 0.65rem', fontSize: '0.74rem' }}
+              onClick={() => onNavigate('chat')}
+            >
+              <span>View in Chat</span>
+            </button>
+          )}
         </div>
       )}
 

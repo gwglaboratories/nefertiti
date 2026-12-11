@@ -42,9 +42,35 @@ export const ChatPanel: React.FC<Props> = ({
 
   useEffect(() => {
     if (!isTauriRuntime()) return;
-    SecurityBridge.chatGetHistory()
-      .then(setMessages)
+    let active = true;
+    let unlisten: (() => void) | null = null;
+
+    const refreshHistory = () => {
+      SecurityBridge.chatGetHistory()
+        .then((hist) => {
+          if (active) setMessages(hist);
+        })
+        .catch(() => {});
+    };
+
+    refreshHistory();
+
+    SecurityBridge.onCloudJobUpdated(() => {
+      if (active) refreshHistory();
+    })
+      .then((fn) => {
+        if (active) {
+          unlisten = fn;
+        } else {
+          fn();
+        }
+      })
       .catch(() => {});
+
+    return () => {
+      active = false;
+      if (unlisten) unlisten();
+    };
   }, []);
 
   useEffect(() => {
@@ -196,8 +222,34 @@ export const ChatPanel: React.FC<Props> = ({
                     marginBottom: '0.35rem',
                   }}
                 >
-                  <strong style={{ color: isUser ? '#c0fd12' : '#38bdf8' }}>
-                    {isUser ? 'You' : 'NefertitiAI'}
+                  <strong style={{ color: isUser ? '#c0fd12' : '#38bdf8', display: 'flex', alignItems: 'center', gap: '0.45rem' }}>
+                    <span>{isUser ? 'You' : 'NefertitiAI'}</span>
+                    {m.route === 'cloud_task_result' && (
+                      <span
+                        className="pill"
+                        style={{
+                          fontSize: '0.64rem',
+                          background: 'rgba(52,211,153,0.16)',
+                          border: '1px solid rgba(52,211,153,0.4)',
+                          color: '#6ee7b7',
+                        }}
+                      >
+                        Cloud Task Result
+                      </span>
+                    )}
+                    {m.route === 'cloud_task_error' && (
+                      <span
+                        className="pill"
+                        style={{
+                          fontSize: '0.64rem',
+                          background: 'rgba(251,191,36,0.16)',
+                          border: '1px solid rgba(251,191,36,0.4)',
+                          color: '#fde68a',
+                        }}
+                      >
+                        Cloud Task Update
+                      </span>
+                    )}
                   </strong>
                   <span>{new Date(m.timestamp).toLocaleTimeString()}</span>
                 </div>

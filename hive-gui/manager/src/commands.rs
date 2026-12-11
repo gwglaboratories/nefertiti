@@ -556,11 +556,22 @@ pub async fn poll_active_cloud_jobs_inner(state: &SharedManagerState) -> Vec<Clo
                                 &state.http_client,
                                 &job.card_id,
                                 "done",
-                                Some(result_text),
+                                Some(result_text.clone()),
                                 Some(job.job_id.clone()),
                             )
                             .await;
                     }
+                    state.chat_history.write().await.push(ChatMessage {
+                        id: Uuid::new_v4().to_string(),
+                        role: "assistant".to_string(),
+                        content: format!(
+                            "### Cloud Task Completed: {}\n\n{}",
+                            job.card_title, result_text
+                        ),
+                        timestamp: Utc::now().to_rfc3339(),
+                        route: "cloud_task_result".to_string(),
+                        goal_proposal: None,
+                    });
                     state.active_cloud_jobs.write().await.remove(&job.job_id);
                     updates.push(upd);
                 }
@@ -588,6 +599,17 @@ pub async fn poll_active_cloud_jobs_inner(state: &SharedManagerState) -> Vec<Clo
                             )
                             .await;
                     }
+                    state.chat_history.write().await.push(ChatMessage {
+                        id: Uuid::new_v4().to_string(),
+                        role: "assistant".to_string(),
+                        content: format!(
+                            "### Cloud Task Needs Attention: {}\n\n{}",
+                            job.card_title, err_msg
+                        ),
+                        timestamp: Utc::now().to_rfc3339(),
+                        route: "cloud_task_error".to_string(),
+                        goal_proposal: None,
+                    });
                     state.active_cloud_jobs.write().await.remove(&job.job_id);
                     updates.push(upd);
                 }
