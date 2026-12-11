@@ -75,12 +75,12 @@ export const HiveBridgePanel: React.FC<Props> = ({
             />
           </label>
           <label style={{ display: 'flex', flexDirection: 'column', gap: '0.3rem', fontSize: '0.8rem', color: '#94a3b8' }}>
-            <span>Bearer JWT Token (RAM only — never written to disk)</span>
+            <span>Access Token (kept in memory only — never saved to disk)</span>
             <input
               type="password"
               value={authToken}
               onChange={(e) => setAuthToken(e.target.value)}
-              placeholder="Paste session JWT token"
+              placeholder="Paste access token"
             />
           </label>
         </div>

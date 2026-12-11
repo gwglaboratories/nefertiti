@@ -89,14 +89,14 @@ export const HiveBridgePanel: React.FC<Props> = ({
       <div>
         <h1 style={{ margin: 0, fontSize: '1.35rem', display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
           <Link2 size={21} color="#c0fd12" />
-          <span>Paid Plan &amp; Post-Quantum Encrypted Bridge</span>
+          <span>Cloud Plan</span>
         </h1>
         <p style={{ margin: '0.2rem 0 0', color: '#94a3b8', fontSize: '0.83rem' }}>
-          Offline by default. Connecting a Paid Plan establishes an <strong>ML-KEM-768 (FIPS 203) + AES-256-GCM</strong> tunnel between your PC and Nefertiti servers for ephemeral Hosted Hive Mind execution &amp; API pass-through — purging 100% of user data post-processing.
+          Offline by default. Connect a Cloud Plan for faster private AI chat and cloud task processing — protected with quantum-safe encryption, and your data is deleted immediately after processing.
         </p>
       </div>
 
-      {/* Post-Quantum Tunnel Status Card */}
+      {/* Encryption Status Card */}
       <div
         className="card"
         style={{
@@ -114,25 +114,25 @@ export const HiveBridgePanel: React.FC<Props> = ({
           <div>
             <div style={{ fontWeight: 800, fontSize: '0.9rem', color: pq.active ? '#6ee7b7' : '#f8fafc' }}>
               {pq.active
-                ? `Post-Quantum Tunnel Active — ${pq.algorithm}`
-                : `Post-Quantum Bridge Standby (${pq.algorithm})`}
+                ? 'Quantum-Safe Encryption Active'
+                : 'Offline — No Cloud Connection'}
             </div>
             <div style={{ fontSize: '0.78rem', color: '#cbd5e1', marginTop: '0.15rem' }}>
               {pq.active
-                ? `Session ${pq.session_id_prefix}… · Ephemeral user-data purge enforced · Only sanitized new tools/agents retained server-side`
-                : 'No outbound traffic until you connect using your Vault Product Key.'}
+                ? 'Your messages and tasks are encrypted end-to-end and deleted from the server right after processing.'
+                : 'Nothing leaves your computer until you connect a product key or start a free 14-day trial.'}
             </div>
           </div>
         </div>
         {hiveStatus.connected && (
           <button type="button" className="btn" onClick={onRekeyPq}>
             <RefreshCw size={14} />
-            <span>Re-Key ML-KEM-768</span>
+            <span>Refresh Encryption Key</span>
           </button>
         )}
       </div>
 
-      {/* Vault Subscription Product Key Auto-Auth Status */}
+      {/* Vault Subscription Key Auto-Auth Status */}
       <div
         className="card"
         style={{
@@ -147,25 +147,25 @@ export const HiveBridgePanel: React.FC<Props> = ({
         <div style={{ display: 'flex', alignItems: 'center', gap: '0.55rem', fontSize: '0.82rem' }}>
           <KeyRound size={16} color={subKeyStatus?.configured ? '#c0fd12' : '#fbbf24'} />
           <div>
-            <strong>Local Vault Subscription Key Container: </strong>
+            <strong>Saved Subscription Key: </strong>
             {subKeyStatus?.configured ? (
               <span style={{ color: '#6ee7b7' }}>
-                Ready ({subKeyStatus.plan_tier} · {subKeyStatus.key_preview}) — click Connect below with blank key field to authenticate automatically.
+                Ready ({subKeyStatus.plan_tier} · {subKeyStatus.key_preview}) — click Connect below.
               </span>
             ) : subKeyStatus?.vault_unlocked ? (
               <span style={{ color: '#fbbf24' }}>
-                Vault unlocked, no Product Key stored yet. Paste one below or save it in Local Vault.
+                No key saved yet. Paste a key below or start a free 14-day trial.
               </span>
             ) : (
               <span style={{ color: '#94a3b8' }}>
-                Vault is locked — unlock Local Vault to auto-load your Product Key, or paste a key below.
+                Password Vault is locked — unlock it to use your saved key, or paste a key below.
               </span>
             )}
           </div>
         </div>
         <button type="button" className="btn" style={{ padding: '0.35rem 0.7rem', fontSize: '0.77rem' }} onClick={() => onNavigate('vault')}>
           <KeyRound size={13} />
-          <span>Open Local Vault</span>
+          <span>Open Password Vault</span>
         </button>
       </div>
 
@@ -180,20 +180,18 @@ export const HiveBridgePanel: React.FC<Props> = ({
               color: hiveStatus.connected ? '#6ee7b7' : '#cbd5e1',
             }}
           >
-            {hiveStatus.connected
-              ? `● PAID PLAN ACTIVE (${hiveStatus.auth_mode === 'vault_product_key' ? 'VAULT PRODUCT KEY' : 'BEARER'})`
-              : '● OFFLINE BY DEFAULT (LOCAL-ONLY)'}
+            {hiveStatus.connected ? '● CLOUD PLAN CONNECTED' : '● OFFLINE MODE'}
           </span>
           {hiveStatus.last_sync && (
             <span style={{ fontSize: '0.78rem', color: '#94a3b8' }}>
-              Last sync: {new Date(hiveStatus.last_sync).toLocaleTimeString()}
+              Last synced: {new Date(hiveStatus.last_sync).toLocaleTimeString()}
             </span>
           )}
         </div>
 
         <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(260px, 1fr))', gap: '0.75rem' }}>
           <label style={{ display: 'flex', flexDirection: 'column', gap: '0.3rem', fontSize: '0.8rem', color: '#cbd5e1' }}>
-            <span>Hosted Nefertiti Server URL</span>
+            <span>Nefertiti Server Address</span>
             <input
               type="text"
               value={backendUrl}
@@ -204,8 +202,8 @@ export const HiveBridgePanel: React.FC<Props> = ({
           </label>
           <label style={{ display: 'flex', flexDirection: 'column', gap: '0.3rem', fontSize: '0.8rem', color: '#cbd5e1' }}>
             <span>
-              Product Key / Token{' '}
-              {subKeyStatus?.configured ? '(optional — using Vault key automatically)' : '(saved in RAM / Vault)'}
+              Product Key{' '}
+              {subKeyStatus?.configured ? '(optional — using saved Vault key)' : '(paste your subscription or trial key)'}
             </span>
             <input
               type="password"
@@ -214,107 +212,113 @@ export const HiveBridgePanel: React.FC<Props> = ({
               placeholder={
                 subKeyStatus?.configured
                   ? `Leave blank to use ${subKeyStatus.key_preview}`
-                  : 'NFRT-PRO-... or Bearer token'
+                  : 'NFRT-...'
               }
               disabled={hiveStatus.connected}
             />
           </label>
-          <label style={{ display: 'flex', flexDirection: 'column', gap: '0.3rem', fontSize: '0.8rem', color: '#cbd5e1' }}>
-            <span>Hosted No-Logs LLM API Pass-Through URL (optional)</span>
-            <input
-              type="text"
-              value={hostedLlmApiUrl}
-              onChange={(e) => setHostedLlmApiUrl(e.target.value)}
-              placeholder="<server>/api/pq/chat"
-              disabled={hiveStatus.connected}
-            />
-          </label>
-          <label style={{ display: 'flex', flexDirection: 'column', gap: '0.3rem', fontSize: '0.8rem', color: '#cbd5e1' }}>
-            <span>Hosted Hive Mind MCP URL (optional)</span>
-            <input
-              type="text"
-              value={hostedMcpUrl}
-              onChange={(e) => setHostedMcpUrl(e.target.value)}
-              placeholder="<server>/api/pq/mcp"
-              disabled={hiveStatus.connected}
-            />
-          </label>
-          <label style={{ display: 'flex', flexDirection: 'column', gap: '0.3rem', fontSize: '0.8rem', color: '#cbd5e1' }}>
-            <span>Hosted FIFO Queue Endpoint (optional)</span>
-            <input
-              type="text"
-              value={hostedFifoQueueUrl}
-              onChange={(e) => setHostedFifoQueueUrl(e.target.value)}
-              placeholder="<server>/api/pq/fifo/enqueue"
-              disabled={hiveStatus.connected}
-            />
-          </label>
         </div>
+
+        <details style={{ fontSize: '0.78rem', color: '#94a3b8' }}>
+          <summary style={{ cursor: 'pointer', userSelect: 'none' }}>Advanced Custom Server Paths (Optional)</summary>
+          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(240px, 1fr))', gap: '0.65rem', marginTop: '0.65rem' }}>
+            <label style={{ display: 'flex', flexDirection: 'column', gap: '0.25rem' }}>
+              <span>Custom Chat URL</span>
+              <input
+                type="text"
+                value={hostedLlmApiUrl}
+                onChange={(e) => setHostedLlmApiUrl(e.target.value)}
+                placeholder="<server>/api/pq/chat"
+                disabled={hiveStatus.connected}
+              />
+            </label>
+            <label style={{ display: 'flex', flexDirection: 'column', gap: '0.25rem' }}>
+              <span>Custom Capabilities URL</span>
+              <input
+                type="text"
+                value={hostedMcpUrl}
+                onChange={(e) => setHostedMcpUrl(e.target.value)}
+                placeholder="<server>/api/pq/mcp"
+                disabled={hiveStatus.connected}
+              />
+            </label>
+            <label style={{ display: 'flex', flexDirection: 'column', gap: '0.25rem' }}>
+              <span>Custom Task Queue URL</span>
+              <input
+                type="text"
+                value={hostedFifoQueueUrl}
+                onChange={(e) => setHostedFifoQueueUrl(e.target.value)}
+                placeholder="<server>/api/pq/fifo/enqueue"
+                disabled={hiveStatus.connected}
+              />
+            </label>
+          </div>
+        </details>
 
         <div style={{ display: 'flex', gap: '0.55rem', flexWrap: 'wrap' }}>
           {!hiveStatus.connected ? (
             <>
               <button type="submit" className="btn btn-lime" disabled={!canConnect}>
                 <Lock size={14} />
-                <span>{connecting ? 'Establishing ML-KEM-768 Tunnel...' : 'Establish Post-Quantum Paid Bridge'}</span>
+                <span>{connecting ? 'Connecting...' : 'Connect Cloud Plan'}</span>
               </button>
               <button type="button" className="btn" disabled={connecting} onClick={onActivateTrial}>
                 <KeyRound size={14} color="#c0fd12" />
-                <span>Start Anonymous 14-Day Free Trial</span>
+                <span>Start Free 14-Day Trial (No Card)</span>
               </button>
             </>
           ) : (
             <>
               <button type="button" className="btn btn-lime" onClick={onSyncMcp}>
                 <Cpu size={14} />
-                <span>Sync Hosted MCP Capabilities</span>
+                <span>Refresh Cloud Features</span>
               </button>
               <button type="button" className="btn" onClick={onRefreshOverview}>
                 <RefreshCw size={14} />
-                <span>Refresh Hive Telemetry</span>
+                <span>Refresh Status</span>
               </button>
               <button type="button" className="btn btn-danger" onClick={onDisconnect}>
                 <Unlink size={14} />
-                <span>Disconnect &amp; Wipe PQ Keys</span>
+                <span>Disconnect (Go Offline)</span>
               </button>
             </>
           )}
         </div>
       </form>
 
-      {/* Hosted Hive Mind MCP Capabilities */}
+      {/* Available Cloud Capabilities */}
       {hiveStatus.connected && (
         <div className="card">
           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '0.65rem' }}>
             <h2 style={{ margin: 0, fontSize: '0.96rem', display: 'flex', alignItems: 'center', gap: '0.45rem' }}>
               <Cpu size={16} color="#38bdf8" />
-              <span>Hosted Hive Mind MCP Capability Context (For Local Routa)</span>
+              <span>Available Cloud Features</span>
             </h2>
             <span className="pill" style={{ background: mcpCaps?.connected ? 'rgba(52,211,153,0.16)' : 'rgba(251,191,36,0.16)', color: mcpCaps?.connected ? '#6ee7b7' : '#fbbf24' }}>
-              {mcpCaps?.connected ? `${mcpCaps.tools.length} Tools Discovered` : 'MCP Offline / Pending'}
+              {mcpCaps?.connected ? `${mcpCaps.tools.length} Ready` : 'Connecting'}
             </span>
           </div>
           {mcpCaps?.error && (
             <div style={{ fontSize: '0.8rem', color: '#fde68a', marginBottom: '0.5rem' }}>
-              MCP note: {mcpCaps.error}
+              Note: {mcpCaps.error}
             </div>
           )}
           {mcpCaps && mcpCaps.tools.length > 0 ? (
             <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))', gap: '0.55rem' }}>
               {mcpCaps.tools.map((t) => (
                 <div key={t.name} style={{ padding: '0.6rem', borderRadius: '0.55rem', background: '#0b101b', border: '1px solid rgba(148,163,184,0.16)' }}>
-                  <div style={{ fontFamily: 'ui-monospace, monospace', fontWeight: 700, fontSize: '0.78rem', color: '#c0fd12' }}>
-                    {t.name}
+                  <div style={{ fontWeight: 700, fontSize: '0.8rem', color: '#c0fd12' }}>
+                    {t.name.replace(/_/g, ' ')}
                   </div>
                   <div style={{ fontSize: '0.74rem', color: '#94a3b8', marginTop: '0.2rem' }}>
-                    {t.description || 'Hosted Hive Mind MCP tool'}
+                    {t.description || 'Cloud assistant capability'}
                   </div>
                 </div>
               ))}
             </div>
           ) : (
             <div style={{ fontSize: '0.8rem', color: '#94a3b8' }}>
-              No MCP tools reported yet. Click <strong>Sync Hosted MCP Capabilities</strong> once your Hosted Hive Mind MCP endpoint is online.
+              Click <strong>Refresh Cloud Features</strong> to check available cloud tools.
             </div>
           )}
         </div>

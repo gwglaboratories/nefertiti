@@ -18,6 +18,7 @@ use crate::resource_monitor::ResourceMonitor;
 use crate::routa_manager::LocalRoutaManager;
 use chrono::Utc;
 use serde_json::{json, Value};
+use std::collections::HashSet;
 use std::sync::Arc;
 use tauri::State;
 use tokio::sync::RwLock;
@@ -33,6 +34,7 @@ pub struct ManagerState {
     pub routa: RwLock<LocalRoutaManager>,
     pub resource_monitor: RwLock<ResourceMonitor>,
     pub chat_history: RwLock<Vec<ChatMessage>>,
+    pub committed_goal_ids: RwLock<HashSet<String>>,
     pub http_client: reqwest::Client,
 }
 
@@ -59,6 +61,7 @@ impl ManagerState {
             routa: RwLock::new(routa),
             resource_monitor: RwLock::new(ResourceMonitor::new()),
             chat_history: RwLock::new(Vec::new()),
+            committed_goal_ids: RwLock::new(HashSet::new()),
             http_client: reqwest::Client::new(),
         }
     }
@@ -341,8 +344,44 @@ pub async fn kanban_commit_goal(
     state: State<'_, SharedManagerState>,
     goal: GoalConfirmationRequest,
 ) -> Result<Vec<KanbanCard>, String> {
-    let mut guard = state.routa.write().await;
-    guard.commit_confirmed_goal(&state.http_client, &goal).await
+    // Prevent duplicate task creation if clicked twice or after switching tabs
+    {
+        let mut committed = state.committed_goal_ids.write().await;
+        if !committed.insert(goal.goal_id.clone()) {
+            return Err("This task plan was already added to your Task Board.".to_string());
+        }
+    }
+
+    let created = {
+        let mut guard = state.routa.write().await;
+        guard.commit_confirmed_goal(&state.http_client, &goal).await
+    };
+
+    match created {
+        Ok(cards) => {
+            // Clear the pending proposal on the stored chat message so switching tabs never re-shows it
+            let mut hist = state.chat_history.write().await;
+            for m in hist.iter_mut() {
+                if m.goal_proposal
+                    .as_ref()
+                    .map(|p| p.goal_id == goal.goal_id)
+                    .unwrap_or(false)
+                {
+                    m.goal_proposal = None;
+                    m.content = format!(
+                        "Added {} tasks to your Task Board ({}).",
+                        cards.len(),
+                        goal.goal_summary
+                    );
+                }
+            }
+            Ok(cards)
+        }
+        Err(e) => {
+            state.committed_goal_ids.write().await.remove(&goal.goal_id);
+            Err(e)
+        }
+    }
 }
 
 /// Pops the next card in the local Kanban Backlog (FIFO order) and dispatches it
@@ -605,13 +644,20 @@ pub async fn connect_hive(
     )
     .await;
 
-    // Succeed if Post-Quantum ML-KEM-768 handshake, MCP, or Security Overview succeeded
-    if pq_res.is_err() && overview_ok.is_err() && !mcp_caps.connected {
-        let err = pq_res
-            .err()
+    // Require actual credential verification via MCP or Security Overview —
+    // never mark Paid Plan as connected if the server rejected the Product Key (e.g. HTTP 401).
+    if !mcp_caps.connected && overview_ok.is_err() {
+        let raw_err = mcp_caps
+            .error
+            .clone()
             .or_else(|| overview_ok.err())
-            .or_else(|| mcp_caps.error.clone())
-            .unwrap_or_else(|| "Unable to reach Hosted Hive Mind.".to_string());
+            .or_else(|| pq_res.err())
+            .unwrap_or_else(|| "Could not connect to Nefertiti Cloud.".to_string());
+        let friendly_err = if raw_err.contains("401") || raw_err.to_ascii_lowercase().contains("invalid") || raw_err.to_ascii_lowercase().contains("expired") {
+            "Your product key wasn't recognized or has expired. Double-check your key in Password Vault, or click \"Start 14-Day Free Trial\".".to_string()
+        } else {
+            format!("Could not connect to Nefertiti Cloud ({}).", raw_err)
+        };
         let mut guard = state.hive.write().await;
         guard.connected = false;
         guard.local_only_mode = true;
@@ -620,8 +666,8 @@ pub async fn connect_hive(
         guard.auth_token = None;
         guard.auth_mode = "none".to_string();
         guard.pq.clear();
-        guard.last_error = Some(err.clone());
-        return Err(err);
+        guard.last_error = Some(friendly_err.clone());
+        return Err(friendly_err);
     }
 
     let mut guard = state.hive.write().await;

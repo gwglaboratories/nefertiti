@@ -69,10 +69,10 @@ export const TrialOfferModal: React.FC<Props> = ({
             </div>
             <div>
               <div style={{ fontWeight: 800, fontSize: '1.02rem', color: '#f8fafc' }}>
-                High Local Load Detected ({triggerLabel})
+                Your Computer Is Working Hard ({triggerLabel})
               </div>
               <div style={{ fontSize: '0.78rem', color: '#fbbf24' }}>
-                Try a Free 14-Day Paid Plan Trial — No Credit Card, No Personal Info
+                Try Nefertiti Cloud Free for 14 Days — No Credit Card, No Personal Info
               </div>
             </div>
           </div>
@@ -87,9 +87,8 @@ export const TrialOfferModal: React.FC<Props> = ({
         </div>
 
         <p style={{ margin: 0, fontSize: '0.84rem', lineHeight: 1.55, color: '#cbd5e1' }}>
-          Your PC reached <strong>{triggerLabel}</strong> utilization running local workloads. You can
-          offload heavy Hive Mind processing ephemerally to Nefertiti servers over our{' '}
-          <strong>Post-Quantum ML-KEM-768 Encrypted Bridge</strong> for <strong>14 days free</strong>:
+          Your PC reached <strong>{triggerLabel}</strong> usage. You can speed things up by running
+          heavy AI work on Nefertiti&apos;s private servers for <strong>14 days free</strong>:
         </p>
 
         <div
@@ -107,15 +106,15 @@ export const TrialOfferModal: React.FC<Props> = ({
         >
           <div style={{ display: 'flex', alignItems: 'center', gap: '0.4rem' }}>
             <ShieldCheck size={14} color="#34d399" />
-            <span><strong>Zero credit card &amp; zero personal info</strong> — authenticated only via a local Vault product key</span>
+            <span><strong>No credit card &amp; no personal info</strong> — uses an anonymous key stored in your Password Vault</span>
           </div>
           <div style={{ display: 'flex', alignItems: 'center', gap: '0.4rem' }}>
             <ShieldCheck size={14} color="#34d399" />
-            <span><strong>ML-KEM-768 Post-Quantum Encryption</strong> between your PC and Nefertiti servers</span>
+            <span><strong>Quantum-safe encryption</strong> protects everything sent between your computer and Nefertiti</span>
           </div>
           <div style={{ display: 'flex', alignItems: 'center', gap: '0.4rem' }}>
             <ShieldCheck size={14} color="#34d399" />
-            <span><strong>Ephemeral execution</strong> — 100% of user data is purged immediately post-processing</span>
+            <span><strong>Nothing kept on our servers</strong> — all of your data is deleted right after processing</span>
           </div>
         </div>
 

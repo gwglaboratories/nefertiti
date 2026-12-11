@@ -60,18 +60,18 @@ export const OverviewPanel: React.FC<Props> = ({
         <div>
           <h1 style={{ margin: 0, fontSize: '1.45rem', display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
             <Shield size={22} color="#c0fd12" />
-            <span>Local Security Posture Overview</span>
+            <span>Security Overview</span>
           </h1>
           <p style={{ margin: '0.25rem 0 0', color: '#94a3b8', fontSize: '0.86rem' }}>
             {posture
-              ? `Host: ${posture.hostname} (${posture.os}) · Last scanned ${new Date(posture.scanned_at).toLocaleTimeString()}`
-              : 'Running native Rust local vulnerability & outbound connection inspection...'}
+              ? `Computer: ${posture.hostname} (${posture.os}) · Last checked ${new Date(posture.scanned_at).toLocaleTimeString()}`
+              : 'Checking your computer security and network connections...'}
           </p>
         </div>
 
         <button className="btn btn-lime" onClick={onScan} disabled={scanning}>
           <RefreshCw size={15} />
-          <span>{scanning ? 'Scanning Local System...' : 'Run Local Posture Scan'}</span>
+          <span>{scanning ? 'Checking Security...' : 'Run Security Check'}</span>
         </button>
       </div>
 
@@ -99,19 +99,19 @@ export const OverviewPanel: React.FC<Props> = ({
           <div>
             <div style={{ fontWeight: 700, fontSize: '0.92rem' }}>
               {hiveStatus.local_only_mode
-                ? 'Local-Only Mode Active — Zero Outbound Telemetry from Security GUI'
-                : `Connected to Hive Bridge (${hiveStatus.backend_url})`}
+                ? 'Offline Mode — Everything Stays on Your Computer'
+                : `Connected to Nefertiti Cloud (${hiveStatus.backend_url})`}
             </div>
             <div style={{ fontSize: '0.8rem', color: '#cbd5e1', marginTop: '0.15rem' }}>
               {nefertitiExternal === 0
-                ? 'No untrusted external outbound connections detected from local Nefertiti processes.'
-                : `${nefertitiExternal} external outbound socket(s) observed from Nefertiti processes — inspect in Network Monitor.`}
+                ? 'No unexpected outside internet connections detected from Nefertiti.'
+                : `${nefertitiExternal} outside connection(s) detected — review in Network Monitor.`}
             </div>
           </div>
         </div>
         <button className="btn" onClick={() => onNavigate('network')}>
           <Globe size={14} />
-          <span>Inspect Live Traffic</span>
+          <span>View Network Monitor</span>
         </button>
       </div>
 
@@ -125,19 +125,19 @@ export const OverviewPanel: React.FC<Props> = ({
       >
         <div className="card">
           <div style={{ fontSize: '0.74rem', color: '#94a3b8', textTransform: 'uppercase' }}>
-            Local Posture Score
+            Security Score
           </div>
           <div style={{ fontSize: '1.8rem', fontWeight: 800, color: scoreColor, marginTop: '0.35rem' }}>
             {score}/100
           </div>
           <div style={{ fontSize: '0.78rem', color: '#94a3b8', marginTop: '0.2rem' }}>
-            {posture?.checked_paths ?? 0} paths · {posture?.checked_certs ?? 0} certs inspected
+            {posture?.checked_paths ?? 0} folders · {posture?.checked_certs ?? 0} certificates checked
           </div>
         </div>
 
         <div className="card">
           <div style={{ fontSize: '0.74rem', color: '#94a3b8', textTransform: 'uppercase' }}>
-            OS Firewall
+            Firewall
           </div>
           <div
             style={{
@@ -153,33 +153,32 @@ export const OverviewPanel: React.FC<Props> = ({
             }}
           >
             {posture?.firewall.enabled === true
-              ? 'ENABLED'
+              ? 'ON'
               : posture?.firewall.enabled === false
-              ? 'DISABLED'
-              : 'UNVERIFIED'}
+              ? 'OFF'
+              : 'NOT CHECKED'}
           </div>
           <div style={{ fontSize: '0.78rem', color: '#94a3b8', marginTop: '0.25rem' }}>
-            {posture?.firewall.engine || 'Detecting'} — {posture?.firewall.detail || 'Pending scan'}
+            {posture?.firewall.engine || 'Checking'} — {posture?.firewall.detail || 'Pending'}
           </div>
         </div>
 
         <div className="card" style={{ cursor: 'pointer' }} onClick={() => onNavigate('network')}>
           <div style={{ fontSize: '0.74rem', color: '#94a3b8', textTransform: 'uppercase' }}>
-            Auditable Packet Buffer
+            Captured Network Activity
           </div>
           <div style={{ fontSize: '1.5rem', fontWeight: 800, marginTop: '0.35rem', color: '#38bdf8' }}>
             {(packetStatus?.buffered_count ?? 0).toLocaleString()}
           </div>
           <div style={{ fontSize: '0.78rem', color: '#94a3b8', marginTop: '0.2rem' }}>
-            {packetStatus?.mode === 'RAW_PACKET' ? 'Raw AF_PACKET' : 'Socket fallback'} ·{' '}
-            {(packetStatus?.external_packets ?? 0).toLocaleString()} external ·{' '}
-            {network?.total_connections ?? 0} sockets
+            {packetStatus?.mode === 'RAW_PACKET' ? 'Full Traffic Capture' : 'Basic Connection View'} ·{' '}
+            {(packetStatus?.external_packets ?? 0).toLocaleString()} outside
           </div>
         </div>
 
         <div className="card" style={{ cursor: 'pointer' }} onClick={() => onNavigate('findings')}>
           <div style={{ fontSize: '0.74rem', color: '#94a3b8', textTransform: 'uppercase' }}>
-            Open Findings
+            Security Alerts
           </div>
           <div
             style={{
@@ -274,7 +273,7 @@ export const OverviewPanel: React.FC<Props> = ({
             <div>
               <div style={{ fontWeight: 700, fontSize: '0.9rem' }}>Optional Hive Remediation Bridge Disconnected</div>
               <div style={{ fontSize: '0.8rem', color: '#94a3b8' }}>
-                Stay 100% local, or connect your Nefertiti Hive instance to delegate fixes through Vault &amp; Routa.
+                Stay 100% offline, or connect your Nefertiti Cloud account to fix security alerts automatically.
               </div>
             </div>
           </div>

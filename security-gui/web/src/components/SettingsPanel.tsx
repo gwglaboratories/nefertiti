@@ -54,7 +54,7 @@ export const SettingsPanel: React.FC<Props> = ({ settings, onSave }) => {
 
       <form className="card" onSubmit={handleSubmit} style={{ display: 'flex', flexDirection: 'column', gap: '0.9rem', maxWidth: '720px' }}>
         <label style={{ display: 'flex', flexDirection: 'column', gap: '0.3rem', fontSize: '0.82rem', color: '#94a3b8' }}>
-          <span>Background Local Posture Scan Interval (seconds, min 15s)</span>
+          <span>Security Check Interval (seconds, min 15s)</span>
           <input
             type="number"
             min={15}

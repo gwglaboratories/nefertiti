@@ -76,6 +76,8 @@ export const ChatPanel: React.FC<Props> = ({
     try {
       const cards = await SecurityBridge.kanbanCommitGoal(proposal);
       setCommittedGoals((prev) => ({ ...prev, [proposal.goal_id]: cards.length }));
+      const updated = await SecurityBridge.chatGetHistory();
+      setMessages(updated);
       onGoalCommitted(cards.length);
     } catch (e: unknown) {
       setError(e instanceof Error ? e.message : String(e));
@@ -99,7 +101,7 @@ export const ChatPanel: React.FC<Props> = ({
         <div>
           <h1 style={{ margin: 0, fontSize: '1.35rem', display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
             <MessageSquare size={21} color="#c0fd12" />
-            <span>Nefertiti Chat &amp; Goal Router</span>
+            <span>Chat</span>
             <span
               className="pill"
               style={{
@@ -109,14 +111,14 @@ export const ChatPanel: React.FC<Props> = ({
               }}
             >
               {isPaid
-                ? `● PAID NO-LOGS API (${settings.hosted_llm_model})`
-                : `● OFFLINE LOCAL LLM (${settings.local_llm_model})`}
+                ? '● PRIVATE CLOUD AI'
+                : `● OFFLINE AI (${settings.local_llm_model})`}
             </span>
           </h1>
           <p style={{ margin: '0.2rem 0 0', color: '#94a3b8', fontSize: '0.82rem' }}>
             {isPaid
-              ? 'Routing chat to Hosted No-Logs LLM API · Multi-step goals decompose into your local Routa Kanban Backlog'
-              : `100% offline default (${settings.local_llm_url}) · Multi-step goals trigger Queen Goal Confirmation -> Local Vault -> Routa Kanban`}
+              ? 'Encrypted private cloud AI — your messages are deleted right after answering'
+              : 'Runs privately on your computer with zero internet connection'}
           </p>
         </div>
 
@@ -157,12 +159,11 @@ export const ChatPanel: React.FC<Props> = ({
           <div style={{ margin: 'auto', textAlign: 'center', maxWidth: '520px', color: '#94a3b8' }}>
             <Sparkles size={28} color="#c0fd12" style={{ marginBottom: '0.5rem' }} />
             <div style={{ fontWeight: 700, fontSize: '1rem', color: '#f8fafc', marginBottom: '0.35rem' }}>
-              Offline-First AI Chat &amp; Hive Goal Planner
+              Private AI Chat &amp; Task Planner
             </div>
             <p style={{ fontSize: '0.84rem', lineHeight: 1.5, margin: 0 }}>
-              Ask everyday questions directly against your local LLM, or describe a multi-step goal
-              (or click <strong>Plan as Hive Goal</strong>) to confirm steps with Queen, verify
-              credentials in your Local Vault, and create cards on your local Routa Kanban board.
+              Ask everyday questions directly, or describe a larger project (or click{' '}
+              <strong>Plan as Tasks</strong>) to break it down into clear steps on your Task Board.
             </p>
           </div>
         ) : (
@@ -215,7 +216,7 @@ export const ChatPanel: React.FC<Props> = ({
                     }}
                   >
                     <div style={{ fontWeight: 700, fontSize: '0.84rem', color: '#d8b4fe', marginBottom: '0.45rem' }}>
-                      Queen Goal Confirmation — Proposed Routa Backlog Cards
+                      Confirm Your Task Plan
                     </div>
 
                     <ol style={{ margin: '0 0 0.65rem 1.2rem', padding: 0, fontSize: '0.8rem', color: '#cbd5e1', display: 'flex', flexDirection: 'column', gap: '0.35rem' }}>
@@ -253,7 +254,7 @@ export const ChatPanel: React.FC<Props> = ({
                           onClick={() => onNavigate('vault')}
                         >
                           <KeyRound size={12} />
-                          <span>Open Local Vault</span>
+                          <span>Open Password Vault</span>
                         </button>
                       </div>
                     )}
@@ -262,11 +263,11 @@ export const ChatPanel: React.FC<Props> = ({
                       <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '0.5rem', flexWrap: 'wrap' }}>
                         <span style={{ color: '#6ee7b7', fontSize: '0.8rem', display: 'flex', alignItems: 'center', gap: '0.35rem' }}>
                           <CheckCircle2 size={15} />
-                          Added {committedCount} cards to local Routa Kanban Backlog.
+                          Added {committedCount} tasks to your Task Board.
                         </span>
                         <button className="btn btn-lime" style={{ padding: '0.35rem 0.7rem', fontSize: '0.76rem' }} onClick={() => onNavigate('kanban')}>
                           <Kanban size={13} />
-                          <span>View Kanban Board</span>
+                          <span>Open Task Board</span>
                         </button>
                       </div>
                     ) : (
@@ -278,8 +279,8 @@ export const ChatPanel: React.FC<Props> = ({
                         <Kanban size={14} />
                         <span>
                           {committingId === proposal.goal_id
-                            ? 'Creating Routa Backlog Cards...'
-                            : 'Confirm Goal & Add to Kanban Backlog'}
+                            ? 'Adding Tasks...'
+                            : 'Add Steps to Task Board'}
                         </span>
                       </button>
                     )}
@@ -304,13 +305,13 @@ export const ChatPanel: React.FC<Props> = ({
               send(false);
             }
           }}
-          placeholder="Ask Nefertiti locally, or type a multi-step goal to delegate to Routa Kanban..."
+          placeholder="Type a message, or describe a project to turn into tasks..."
           style={{ flex: '1 1 320px' }}
           disabled={sending}
         />
-        <button className="btn" onClick={() => send(true)} disabled={sending || !input.trim()} title="Decompose into Queen Goal Confirmation & Routa Kanban cards">
+        <button className="btn" onClick={() => send(true)} disabled={sending || !input.trim()} title="Break this request into tasks on your Task Board">
           <Sparkles size={14} color="#c0fd12" />
-          <span>Plan as Hive Goal</span>
+          <span>Plan as Tasks</span>
         </button>
         <button className="btn btn-lime" onClick={() => send(false)} disabled={sending || !input.trim()}>
           <Send size={14} />

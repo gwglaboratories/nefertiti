@@ -62,12 +62,12 @@ export const OverviewPanel: React.FC<Props> = ({
         <div>
           <h1 style={{ margin: 0, fontSize: '1.45rem', display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
             <Shield size={22} color="#c0fd12" />
-            <span>Nefertiti Hive GUI — Overview</span>
+            <span>Overview</span>
           </h1>
           <p style={{ margin: '0.25rem 0 0', color: '#94a3b8', fontSize: '0.85rem' }}>
             {posture
-              ? `Host: ${posture.hostname} (${posture.os}) · Last scanned ${new Date(posture.scanned_at).toLocaleTimeString()}`
-              : 'Running native Rust local vulnerability, packet capture & Routa inspection...'}
+              ? `Computer: ${posture.hostname} (${posture.os}) · Last checked ${new Date(posture.scanned_at).toLocaleTimeString()}`
+              : 'Checking your computer security, network activity, and task board...'}
           </p>
         </div>
 
@@ -78,16 +78,16 @@ export const OverviewPanel: React.FC<Props> = ({
           </button>
           <button className="btn" onClick={() => onNavigate('kanban')}>
             <Kanban size={14} />
-            <span>Open Kanban</span>
+            <span>Open Task Board</span>
           </button>
           <button className="btn btn-lime" onClick={onScan} disabled={scanning}>
             <RefreshCw size={15} />
-            <span>{scanning ? 'Scanning Local System...' : 'Run Posture Scan'}</span>
+            <span>{scanning ? 'Checking Security...' : 'Run Security Check'}</span>
           </button>
         </div>
       </div>
 
-      {/* Offline-by-Default / Paid Plan Status Banner */}
+      {/* Offline-by-Default / Cloud Plan Status Banner */}
       <div
         className="card"
         style={{
@@ -111,19 +111,19 @@ export const OverviewPanel: React.FC<Props> = ({
           <div>
             <div style={{ fontWeight: 700, fontSize: '0.92rem' }}>
               {hiveStatus.local_only_mode
-                ? 'Offline by Default — Local LLM, Local Routa, Local Vault & Zero Outbound Telemetry'
-                : `Paid Plan Active — Connected to Hosted Hive Mind (${hiveStatus.backend_url})`}
+                ? 'Offline Mode — Everything Stays on Your Computer'
+                : 'Cloud Plan Active — Quantum-Safe Encrypted Connection'}
             </div>
             <div style={{ fontSize: '0.8rem', color: '#cbd5e1', marginTop: '0.15rem' }}>
               {nefertitiExternal === 0
-                ? 'No untrusted external outbound connections detected from local Nefertiti processes.'
-                : `${nefertitiExternal} external outbound socket(s) observed from Nefertiti processes — audit in Network Monitor.`}
+                ? 'No unexpected outside internet connections detected from Nefertiti.'
+                : `${nefertitiExternal} outside connection(s) detected — review in Network Monitor.`}
             </div>
           </div>
         </div>
         <button className="btn" onClick={() => onNavigate('network')}>
           <Globe size={14} />
-          <span>Audit Network Packets</span>
+          <span>View Network Monitor</span>
         </button>
       </div>
 
@@ -131,47 +131,45 @@ export const OverviewPanel: React.FC<Props> = ({
       <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(210px, 1fr))', gap: '0.9rem' }}>
         <div className="card">
           <div style={{ fontSize: '0.73rem', color: '#94a3b8', textTransform: 'uppercase' }}>
-            Local Posture Score
+            Security Score
           </div>
           <div style={{ fontSize: '1.75rem', fontWeight: 800, color: scoreColor, marginTop: '0.3rem' }}>
             {score}/100
           </div>
           <div style={{ fontSize: '0.77rem', color: '#94a3b8', marginTop: '0.2rem' }}>
-            Firewall: {posture?.firewall.enabled === true ? 'ENABLED' : posture?.firewall.enabled === false ? 'DISABLED' : 'UNVERIFIED'} · {posture?.checked_certs ?? 0} certs
+            Firewall: {posture?.firewall.enabled === true ? 'ON' : posture?.firewall.enabled === false ? 'OFF' : 'Not checked'}
           </div>
         </div>
 
         <div className="card" style={{ cursor: 'pointer' }} onClick={() => onNavigate('network')}>
           <div style={{ fontSize: '0.73rem', color: '#94a3b8', textTransform: 'uppercase' }}>
-            Auditable Packet Buffer
+            Captured Network Activity
           </div>
           <div style={{ fontSize: '1.5rem', fontWeight: 800, marginTop: '0.35rem', color: '#38bdf8' }}>
             {(packetStatus?.buffered_count ?? 0).toLocaleString()}
           </div>
           <div style={{ fontSize: '0.77rem', color: '#94a3b8', marginTop: '0.2rem' }}>
-            {packetStatus?.mode === 'RAW_PACKET' ? 'Raw AF_PACKET' : 'Socket fallback'} · {(packetStatus?.external_packets ?? 0).toLocaleString()} external
+            {packetStatus?.mode === 'RAW_PACKET' ? 'Full Traffic Capture' : 'Basic Connection View'} · {(packetStatus?.external_packets ?? 0).toLocaleString()} outside
           </div>
         </div>
 
         <div className="card" style={{ cursor: 'pointer' }} onClick={() => onNavigate('kanban')}>
           <div style={{ fontSize: '0.73rem', color: '#94a3b8', textTransform: 'uppercase' }}>
-            Local Routa Kanban
+            Task Board
           </div>
           <div style={{ fontSize: '1.25rem', fontWeight: 800, marginTop: '0.45rem', color: '#c0fd12' }}>
-            {routaStatus?.mode === 'routa_sidecar'
-              ? 'SIDECAR LIVE'
-              : routaStatus?.mode === 'routa_existing'
-              ? 'LOCAL ROUTA'
-              : 'OFFLINE STORE'}
+            {routaStatus?.mode === 'routa_sidecar' || routaStatus?.mode === 'routa_existing'
+              ? 'READY'
+              : 'OFFLINE READY'}
           </div>
           <div style={{ fontSize: '0.77rem', color: '#94a3b8', marginTop: '0.25rem' }}>
-            {routaStatus?.api_url ?? '127.0.0.1:3210'}
+            Running privately on this PC
           </div>
         </div>
 
         <div className="card" style={{ cursor: 'pointer' }} onClick={() => onNavigate('vault')}>
           <div style={{ fontSize: '0.73rem', color: '#94a3b8', textTransform: 'uppercase' }}>
-            Local Encrypted Vault
+            Password Vault
           </div>
           <div
             style={{
@@ -184,18 +182,18 @@ export const OverviewPanel: React.FC<Props> = ({
             {vaultStatus?.unlocked
               ? `UNLOCKED (${vaultStatus.entry_count})`
               : vaultStatus?.initialized
-              ? 'LOCKED (AES-256)'
-              : 'NOT INITIALIZED'}
+              ? 'LOCKED'
+              : 'NOT SET UP'}
           </div>
           <div style={{ fontSize: '0.77rem', color: '#94a3b8', marginTop: '0.25rem', display: 'flex', alignItems: 'center', gap: '0.3rem' }}>
             <KeyRound size={12} />
-            <span>Stored 100% locally on PC</span>
+            <span>Saved only on this computer</span>
           </div>
         </div>
 
         <div className="card" style={{ cursor: 'pointer' }} onClick={() => onNavigate('findings')}>
           <div style={{ fontSize: '0.73rem', color: '#94a3b8', textTransform: 'uppercase' }}>
-            Open Findings
+            Security Alerts
           </div>
           <div
             style={{
@@ -208,42 +206,40 @@ export const OverviewPanel: React.FC<Props> = ({
             {openLocal + openHive}
           </div>
           <div style={{ fontSize: '0.77rem', color: '#94a3b8', marginTop: '0.2rem' }}>
-            {openLocal} local{hiveStatus.connected ? ` · ${openHive} Hive mesh` : ''}
+            {openLocal} on this PC{hiveStatus.connected ? ` · ${openHive} in cloud` : ''}
           </div>
         </div>
       </div>
 
-      {/* Connected Hosted Hive Mind Summary */}
+      {/* Connected Cloud Summary */}
       {hiveStatus.connected && hiveOverview && (
         <div className="card">
           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '0.75rem' }}>
             <h2 style={{ margin: 0, fontSize: '1rem', display: 'flex', alignItems: 'center', gap: '0.45rem' }}>
               <Activity size={17} color="#a855f7" />
-              <span>Hosted Hive Mind &amp; MCP Oversight</span>
+              <span>Cloud Plan Status</span>
             </h2>
             <button className="btn" onClick={() => onNavigate('hive')}>
-              Open Plan &amp; Bridge
+              Manage Cloud Plan
             </button>
           </div>
           <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(190px, 1fr))', gap: '0.75rem', fontSize: '0.84rem' }}>
             <div style={{ padding: '0.75rem', borderRadius: '0.65rem', background: '#0b101b' }}>
-              <div style={{ color: '#94a3b8', fontSize: '0.73rem' }}>HOSTED MCP</div>
+              <div style={{ color: '#94a3b8', fontSize: '0.73rem' }}>CLOUD FEATURES</div>
               <div style={{ fontWeight: 700, marginTop: '0.2rem', color: hiveStatus.mcp_connected ? '#34d399' : '#fbbf24' }}>
-                {hiveStatus.mcp_connected ? `SYNCED (${hiveStatus.mcp_tool_count} tools)` : 'NOT SYNCED'}
+                {hiveStatus.mcp_connected ? `READY (${hiveStatus.mcp_tool_count} tools)` : 'CONNECTING'}
               </div>
             </div>
             <div style={{ padding: '0.75rem', borderRadius: '0.65rem', background: '#0b101b' }}>
-              <div style={{ color: '#94a3b8', fontSize: '0.73rem' }}>QUEEN ESCALATION</div>
+              <div style={{ color: '#94a3b8', fontSize: '0.73rem' }}>CLOUD HEALTH</div>
               <div style={{ fontWeight: 700, marginTop: '0.2rem', color: hiveOverview.queen_redundancy?.hive_paused ? '#f87171' : '#34d399' }}>
-                {hiveOverview.queen_redundancy?.hive_paused
-                  ? 'HIVE PAUSED'
-                  : hiveOverview.queen_redundancy?.escalation_level || 'NORMAL'}
+                {hiveOverview.queen_redundancy?.hive_paused ? 'PAUSED' : 'HEALTHY'}
               </div>
             </div>
             <div style={{ padding: '0.75rem', borderRadius: '0.65rem', background: '#0b101b' }}>
-              <div style={{ color: '#94a3b8', fontSize: '0.73rem' }}>VAULT INTEGRITY</div>
+              <div style={{ color: '#94a3b8', fontSize: '0.73rem' }}>SECURITY STATUS</div>
               <div style={{ fontWeight: 700, marginTop: '0.2rem', color: hiveOverview.security_agent?.last_report?.vault_integrity_ok === false ? '#f87171' : '#34d399' }}>
-                {hiveOverview.security_agent?.last_report?.vault_integrity_ok === false ? 'DEGRADED' : 'VERIFIED'}
+                {hiveOverview.security_agent?.last_report?.vault_integrity_ok === false ? 'NEEDS ATTENTION' : 'PROTECTED'}
               </div>
             </div>
           </div>
@@ -255,15 +251,15 @@ export const OverviewPanel: React.FC<Props> = ({
           <div style={{ display: 'flex', alignItems: 'center', gap: '0.65rem' }}>
             <Lock size={18} color="#94a3b8" />
             <div>
-              <div style={{ fontWeight: 700, fontSize: '0.9rem' }}>Offline Mode Active — Paid Plan Cloud Bridge Disconnected</div>
+              <div style={{ fontWeight: 700, fontSize: '0.9rem' }}>Offline Mode — Cloud Plan Not Connected</div>
               <div style={{ fontSize: '0.8rem', color: '#94a3b8' }}>
-                Stay 100% offline with local LLM &amp; Routa, or activate a Paid Plan to connect Hosted No-Logs LLM API + Hosted Hive Mind MCP &amp; FIFO Queue.
+                Keep using Nefertiti completely offline for free, or connect a Cloud Plan for faster private AI chat and cloud task processing.
               </div>
             </div>
           </div>
           <button className="btn" onClick={() => onNavigate('hive')}>
             <ShieldAlert size={14} />
-            <span>Configure Paid Plan</span>
+            <span>Open Cloud Plan</span>
           </button>
         </div>
       )}

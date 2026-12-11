@@ -55,8 +55,9 @@ pub async fn route_chat_message(
         return Err("Message cannot be empty.".to_string());
     }
 
-    // 1. Queen Goal Confirmation path for complex multi-step requests
-    if force_hive_goal || should_propose_hive_goal(prompt) {
+    // 1. Task Plan confirmation path — only when user explicitly clicks "Plan as Tasks"
+    // so normal chat never gets trapped in a repeating confirmation loop.
+    if force_hive_goal {
         let proposal = build_goal_confirmation(prompt);
         let cred_note = if proposal.required_credentials.is_empty() {
             "No external credentials appear to be required.".to_string()
@@ -67,7 +68,7 @@ pub async fn route_chat_message(
             )
         };
         let reply_text = format!(
-            "Queen Goal Confirmation ready — I decomposed your request into **{} Kanban backlog cards** for local Routa.\n\n{}\n\nReview the proposed steps below and click **Confirm & Add to Kanban Backlog** (or run it directly via chat).",
+            "Here's a suggested **{}‑step plan** for your request.\n\n{}\n\nReview the steps below and click **Add Steps to Task Board** when you're ready.",
             proposal.suggested_steps.len(),
             cred_note
         );
@@ -99,7 +100,7 @@ pub async fn route_chat_message(
         let token = paid_auth_token
             .filter(|t| !t.trim().is_empty())
             .ok_or_else(|| {
-                "Paid Plan is enabled but no API/JWT token is connected. Connect in Plan & Bridge tab."
+                "Your Cloud Plan isn't connected yet. Open the Cloud Plan tab to sign in with your product key or start a 14-day free trial."
                     .to_string()
             })?;
 
@@ -198,8 +199,8 @@ pub async fn route_chat_message(
         Err(err) => {
             // Return an honest offline notice — NEVER silently leak to external cloud APIs!
             let fallback = format!(
-                "Offline Local LLM unreachable at `{}` ({}).\n\nBecause Nefertiti Hive GUI is **Offline by Default**, no external internet request was sent.\n\n- Start a local model (e.g. `ollama run {}`), **or**\n- Click **Plan as Hive Goal** to decompose your request straight into local Routa Kanban cards, **or**\n- Opt into a Paid Plan in the **Plan & Bridge** tab to use the Hosted No-Logs LLM API.",
-                local_base, err, settings.local_llm_model
+                "No local AI model is running on this computer right now ({}).\n\nBecause Nefertiti stays **Offline by Default**, nothing was sent to the internet.\n\n- Start a local model on your PC (for example, install Ollama and run `ollama run {}`), **or**\n- Click **Plan as Tasks** to turn your request into a checklist on your Task Board, **or**\n- Open the **Cloud Plan** tab to connect a Product Key or start a free 14-day trial.",
+                err, settings.local_llm_model
             );
             let msg = ChatMessage {
                 id: Uuid::new_v4().to_string(),
@@ -323,7 +324,13 @@ async fn call_openai_compatible(
     if !resp.status().is_success() {
         let code = resp.status().as_u16();
         let body = resp.text().await.unwrap_or_default();
-        return Err(format!("LLM API HTTP {}: {}", code, body));
+        if code == 401 {
+            return Err(
+                "Your product key wasn't recognized or has expired. Open Cloud Plan to check your key or start a 14-day free trial."
+                    .to_string(),
+            );
+        }
+        return Err(format!("Could not reach Private Cloud AI (HTTP {}): {}", code, body));
     }
     let raw_body: Value = resp
         .json()

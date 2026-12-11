@@ -148,7 +148,7 @@ export const App: React.FC = () => {
   useEffect(() => {
     if (!isTauriRuntime()) {
       setError(
-        'Running in standalone browser preview — launch via the Nefertiti Hive GUI Rust binary for live OS packet capture, ML-KEM-768 PQ bridge, local Routa, and encrypted Vault.'
+        'Open the Nefertiti Desktop app to use live network monitoring, encrypted cloud chat, task board, and password vault.'
       );
       return;
     }
@@ -212,8 +212,8 @@ export const App: React.FC = () => {
         if (overview) setHiveOverview(overview);
         setBanner(
           status.pq_tunnel.active
-            ? `Post-Quantum ML-KEM-768 Paid Bridge connected to ${params.backendUrl}.`
-            : `Paid Plan connected to ${params.backendUrl}.`
+            ? `Connected to Nefertiti Cloud with quantum-safe encryption.`
+            : `Connected to Nefertiti Cloud.`
         );
       }
     } catch (e: unknown) {
@@ -226,9 +226,9 @@ export const App: React.FC = () => {
   const handleRekeyPq = async () => {
     setError(null);
     try {
-      const pq = await SecurityBridge.establishPqTunnel();
+      await SecurityBridge.establishPqTunnel();
       setHiveStatus(await SecurityBridge.getHiveStatus());
-      setBanner(`Rotated ML-KEM-768 session key (session ${pq.session_id_prefix}…).`);
+      setBanner('Refreshed your quantum-safe encryption key.');
     } catch (e: unknown) {
       setError(e instanceof Error ? e.message : String(e));
     }
@@ -241,7 +241,7 @@ export const App: React.FC = () => {
     setHiveOverview(null);
     setMcpCaps(null);
     setSettings(await SecurityBridge.getSettings());
-    setBanner('Disconnected from Paid Plan & wiped ML-KEM-768 session keys. Returned to 100% Offline Mode.');
+    setBanner('Disconnected from Cloud Plan. Your computer is back in 100% Offline Mode.');
   };
 
   const handleSyncMcp = async () => {
@@ -252,8 +252,8 @@ export const App: React.FC = () => {
       setHiveStatus(await SecurityBridge.getHiveStatus());
       setBanner(
         caps.connected
-          ? `Synced ${caps.tools.length} Hosted Hive Mind MCP tools for local Routa.`
-          : `MCP sync warning: ${caps.error || 'unreachable'}`
+          ? `Refreshed ${caps.tools.length} available cloud capabilities.`
+          : `Could not refresh cloud capabilities: ${caps.error || 'server unreachable'}`
       );
     } catch (e: unknown) {
       setError(e instanceof Error ? e.message : String(e));
@@ -338,7 +338,7 @@ export const App: React.FC = () => {
         setSubKeyStatus(sk);
         setTab('hive');
         setBanner(
-          'Anonymous 14-Day Free Trial activated over ML-KEM-768 Post-Quantum Bridge! (Unlock Local Vault to persist key across restarts.)'
+          'Your free 14-day trial is active with quantum-safe encryption! Unlock your Password Vault to save the trial key for next time.'
         );
       }
     } catch (e: unknown) {
@@ -358,7 +358,7 @@ export const App: React.FC = () => {
       title: f.title,
       description: f.description,
       target: f.target ?? '',
-      recommendation: 'Delegate through Vault-verified Routa remediation.',
+      recommendation: 'Send to Nefertiti Cloud to fix automatically.',
       source: 'hive',
       status: f.status,
       detected_at: f.detected_at ?? new Date().toISOString(),
@@ -389,7 +389,7 @@ export const App: React.FC = () => {
           </div>
           <div>
             <div style={{ fontWeight: 800, fontSize: '0.95rem', letterSpacing: '0.01em' }}>NefertitiAI</div>
-            <div style={{ fontSize: '0.72rem', color: '#94a3b8' }}>Hive &amp; Security GUI</div>
+            <div style={{ fontSize: '0.72rem', color: '#94a3b8' }}>Desktop Assistant</div>
           </div>
         </div>
 
@@ -408,19 +408,19 @@ export const App: React.FC = () => {
           </button>
           <button className={`nav-item ${tab === 'kanban' ? 'active' : ''}`} onClick={() => setTab('kanban')}>
             <Kanban size={16} />
-            <span>Kanban Board</span>
+            <span>Task Board</span>
           </button>
           <button className={`nav-item ${tab === 'vault' ? 'active' : ''}`} onClick={() => setTab('vault')}>
             <KeyRound size={16} />
-            <span>Local Vault</span>
+            <span>Password Vault</span>
           </button>
           <button className={`nav-item ${tab === 'findings' ? 'active' : ''}`} onClick={() => setTab('findings')}>
             <AlertTriangle size={16} />
-            <span>Findings ({openCount})</span>
+            <span>Security Alerts ({openCount})</span>
           </button>
           <button className={`nav-item ${tab === 'hive' ? 'active' : ''}`} onClick={() => setTab('hive')}>
             <Link2 size={16} />
-            <span>Plan &amp; PQ Bridge</span>
+            <span>Cloud Plan</span>
           </button>
           <button className={`nav-item ${tab === 'settings' ? 'active' : ''}`} onClick={() => setTab('settings')}>
             <Settings size={16} />
@@ -445,9 +445,9 @@ export const App: React.FC = () => {
           <div style={{ fontWeight: 700, color: hiveStatus.connected ? '#38bdf8' : '#c0fd12' }}>
             {hiveStatus.connected
               ? hiveStatus.pq_tunnel.active
-                ? '● Paid Plan (ML-KEM-768)'
-                : '● Paid Plan Connected'
-              : '● Offline by Default'}
+                ? '● Cloud Plan (Encrypted)'
+                : '● Cloud Plan Active'
+              : '● Offline Mode'}
           </div>
           {resources && (
             <div style={{ display: 'flex', justifyContent: 'space-between', fontFamily: 'ui-monospace, monospace', fontSize: '0.7rem' }}>
@@ -459,7 +459,7 @@ export const App: React.FC = () => {
               </span>
             </div>
           )}
-          <div>Native Rust · Local Vault · Zero-Log</div>
+          <div>Private · No Tracking</div>
         </div>
       </aside>
 
@@ -515,7 +515,7 @@ export const App: React.FC = () => {
             settings={settings}
             hiveStatus={hiveStatus}
             onGoalCommitted={(count) =>
-              setBanner(`Queen Goal confirmed — added ${count} cards to your local Routa Kanban Backlog.`)
+              setBanner(`Added ${count} tasks to your Task Board.`)
             }
             onNavigate={setTab}
           />

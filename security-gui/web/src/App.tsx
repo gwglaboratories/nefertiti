@@ -228,7 +228,7 @@ export const App: React.FC = () => {
           </div>
           <div>
             <div style={{ fontWeight: 800, fontSize: '0.95rem', letterSpacing: '0.01em' }}>NefertitiAI</div>
-            <div style={{ fontSize: '0.72rem', color: '#94a3b8' }}>Security GUI Layer</div>
+            <div style={{ fontSize: '0.72rem', color: '#94a3b8' }}>Security Monitor</div>
           </div>
         </div>
 
@@ -243,11 +243,11 @@ export const App: React.FC = () => {
           </button>
           <button className={`nav-item ${tab === 'findings' ? 'active' : ''}`} onClick={() => setTab('findings')}>
             <AlertTriangle size={16} />
-            <span>Findings ({openCount})</span>
+            <span>Security Alerts ({openCount})</span>
           </button>
           <button className={`nav-item ${tab === 'hive' ? 'active' : ''}`} onClick={() => setTab('hive')}>
             <Link2 size={16} />
-            <span>Hive Bridge</span>
+            <span>Cloud Connection</span>
           </button>
           <button className={`nav-item ${tab === 'settings' ? 'active' : ''}`} onClick={() => setTab('settings')}>
             <Settings size={16} />
@@ -266,9 +266,9 @@ export const App: React.FC = () => {
           }}
         >
           <div style={{ fontWeight: 700, color: hiveStatus.connected ? '#34d399' : '#c0fd12' }}>
-            {hiveStatus.connected ? '● Hive Connected' : '● Local-Only Mode'}
+            {hiveStatus.connected ? '● Cloud Connected' : '● Offline Mode'}
           </div>
-          <div style={{ marginTop: '0.2rem' }}>Native Rust Core · Zero-Log</div>
+          <div style={{ marginTop: '0.2rem' }}>Private · No Tracking</div>
         </div>
       </aside>
 

@@ -51,21 +51,21 @@ export const FindingsPanel: React.FC<Props> = ({
         <div>
           <h1 style={{ margin: 0, fontSize: '1.4rem', display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
             <AlertTriangle size={20} color="#fbbf24" />
-            <span>Vulnerability Findings ({filtered.length})</span>
+            <span>Security Alerts ({filtered.length})</span>
           </h1>
           <p style={{ margin: '0.2rem 0 0', color: '#94a3b8', fontSize: '0.84rem' }}>
-            Local OS posture checks (key permissions, exposed ports, TLS certificates, firewall) and optional Hive findings
+            Checks your computer&apos;s firewall, exposed ports, key permissions, and security certificates
           </p>
         </div>
 
         <div style={{ display: 'flex', gap: '0.5rem', flexWrap: 'wrap' }}>
           <button className="btn" onClick={onExportJson}>
             <Download size={14} />
-            <span>Export JSON Audit</span>
+            <span>Save Security Report</span>
           </button>
           <button className="btn btn-lime" onClick={onScan} disabled={scanning}>
             <RefreshCw size={14} />
-            <span>{scanning ? 'Scanning...' : 'Re-Scan'}</span>
+            <span>{scanning ? 'Checking...' : 'Check Again'}</span>
           </button>
         </div>
       </div>
@@ -95,7 +95,7 @@ export const FindingsPanel: React.FC<Props> = ({
       {filtered.length === 0 ? (
         <div className="card" style={{ display: 'flex', alignItems: 'center', gap: '0.6rem', color: '#34d399' }}>
           <CheckCircle2 size={18} />
-          <span>No matching vulnerabilities detected. Local posture looks clean.</span>
+          <span>No security alerts detected — your computer looks clean.</span>
         </div>
       ) : (
         <div style={{ display: 'flex', flexDirection: 'column', gap: '0.75rem' }}>

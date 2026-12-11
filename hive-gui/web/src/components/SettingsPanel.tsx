@@ -72,60 +72,60 @@ export const SettingsPanel: React.FC<Props> = ({ settings, onSave }) => {
       <div>
         <h1 style={{ margin: 0, fontSize: '1.35rem', display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
           <Settings size={21} color="#c0fd12" />
-          <span>Local Hive GUI Settings</span>
+          <span>Settings</span>
         </h1>
         <p style={{ margin: '0.2rem 0 0', color: '#94a3b8', fontSize: '0.83rem' }}>
-          Configure your offline Local LLM, Local Routa binary/port, trusted IPs, and local posture scan paths.
+          Configure your offline AI model, task engine, trusted addresses, and folders to check for security issues.
         </p>
       </div>
 
       <form className="card" onSubmit={handleSubmit} style={{ display: 'flex', flexDirection: 'column', gap: '0.95rem' }}>
         <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(240px, 1fr))', gap: '0.8rem' }}>
           <label style={{ display: 'flex', flexDirection: 'column', gap: '0.3rem', fontSize: '0.8rem', color: '#cbd5e1' }}>
-            <span>Local Offline LLM URL (Ollama / llama.cpp)</span>
+            <span>Offline AI Server Address (e.g. Ollama)</span>
             <input type="text" value={localLlmUrl} onChange={(e) => setLocalLlmUrl(e.target.value)} />
           </label>
           <label style={{ display: 'flex', flexDirection: 'column', gap: '0.3rem', fontSize: '0.8rem', color: '#cbd5e1' }}>
-            <span>Local Offline LLM Model</span>
+            <span>Offline AI Model Name</span>
             <input type="text" value={localLlmModel} onChange={(e) => setLocalLlmModel(e.target.value)} />
           </label>
           <label style={{ display: 'flex', flexDirection: 'column', gap: '0.3rem', fontSize: '0.8rem', color: '#cbd5e1' }}>
-            <span>Local Routa Server URL (127.0.0.1)</span>
+            <span>Local Task Engine Address</span>
             <input type="text" value={localRoutaUrl} onChange={(e) => setLocalRoutaUrl(e.target.value)} />
           </label>
           <label style={{ display: 'flex', flexDirection: 'column', gap: '0.3rem', fontSize: '0.8rem', color: '#cbd5e1' }}>
-            <span>Custom Local Routa Binary Path (optional)</span>
+            <span>Custom Task Engine Path (optional)</span>
             <input
               type="text"
               value={localRoutaBinary}
               onChange={(e) => setLocalRoutaBinary(e.target.value)}
-              placeholder="Auto-detected if blank"
+              placeholder="Found automatically if blank"
             />
           </label>
           <label style={{ display: 'flex', flexDirection: 'column', gap: '0.3rem', fontSize: '0.8rem', color: '#cbd5e1' }}>
-            <span>Hosted Paid Plan LLM Model</span>
+            <span>Cloud Plan AI Model</span>
             <input type="text" value={hostedLlmModel} onChange={(e) => setHostedLlmModel(e.target.value)} />
           </label>
           <label style={{ display: 'flex', flexDirection: 'column', gap: '0.3rem', fontSize: '0.8rem', color: '#cbd5e1' }}>
-            <span>Posture Scan Interval (seconds, min 15)</span>
+            <span>Security Check Interval (seconds)</span>
             <input type="number" min={15} value={scanInterval} onChange={(e) => setScanInterval(Number(e.target.value))} />
           </label>
         </div>
 
         <label style={{ display: 'flex', flexDirection: 'column', gap: '0.3rem', fontSize: '0.8rem', color: '#cbd5e1' }}>
-          <span>Trusted Hive Hosts / IP Prefixes (one per line)</span>
+          <span>Trusted Network Addresses (one per line)</span>
           <textarea value={trustedText} onChange={(e) => setTrustedText(e.target.value)} style={textareaStyle} />
         </label>
 
         <label style={{ display: 'flex', flexDirection: 'column', gap: '0.3rem', fontSize: '0.8rem', color: '#cbd5e1' }}>
-          <span>Additional Local Paths to Scan for Keys/Certs (one per line)</span>
+          <span>Extra Folders to Check for Exposed Keys (one per line)</span>
           <textarea value={pathsText} onChange={(e) => setPathsText(e.target.value)} style={textareaStyle} />
         </label>
 
         <div>
           <button type="submit" className="btn btn-lime" disabled={saving}>
             <Save size={14} />
-            <span>{saving ? 'Saving...' : 'Save Local Settings'}</span>
+            <span>{saving ? 'Saving...' : 'Save Settings'}</span>
           </button>
         </div>
       </form>

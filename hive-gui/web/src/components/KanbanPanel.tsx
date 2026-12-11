@@ -4,10 +4,8 @@ import {
   ArrowRight,
   CloudUpload,
   Kanban,
-  Play,
   Plus,
   RefreshCw,
-  Square,
   Trash2,
 } from 'lucide-react';
 import { isTauriRuntime, SecurityBridge } from '../services/tauri';
@@ -50,25 +48,6 @@ export const KanbanPanel: React.FC<Props> = ({ hiveStatus, onNavigate }) => {
   useEffect(() => {
     loadBoard();
   }, [loadBoard]);
-
-  const handleStartRouta = async () => {
-    setError(null);
-    setNotice(null);
-    try {
-      const st = await SecurityBridge.routaStartOrConnect();
-      setNotice(`Routa engine mode: ${st.mode} (${st.api_url})`);
-      await loadBoard();
-    } catch (e: unknown) {
-      setError(e instanceof Error ? e.message : String(e));
-    }
-  };
-
-  const handleStopRouta = async () => {
-    setError(null);
-    await SecurityBridge.routaStop();
-    setNotice('Stopped managed Routa sidecar (switched to embedded offline Kanban store).');
-    await loadBoard();
-  };
 
   const handleCreateCard = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -149,7 +128,7 @@ export const KanbanPanel: React.FC<Props> = ({ hiveStatus, onNavigate }) => {
         <div>
           <h1 style={{ margin: 0, fontSize: '1.35rem', display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
             <Kanban size={21} color="#c0fd12" />
-            <span>Routa Kanban Board</span>
+            <span>Task Board</span>
             <span
               className="pill"
               style={{
@@ -158,18 +137,11 @@ export const KanbanPanel: React.FC<Props> = ({ hiveStatus, onNavigate }) => {
                 color: routaLive ? '#6ee7b7' : '#cbd5e1',
               }}
             >
-              {routaMode === 'routa_sidecar'
-                ? `● LOCAL ROUTA SIDECAR (${board?.status.version ?? ''})`
-                : routaMode === 'routa_existing'
-                ? `● LOCAL ROUTA (${board?.status.api_url})`
-                : '● EMBEDDED OFFLINE STORE'}
+              {routaLive ? '● TASK ENGINE READY' : '● OFFLINE MODE'}
             </span>
           </h1>
           <p style={{ margin: '0.2rem 0 0', color: '#94a3b8', fontSize: '0.82rem' }}>
-            {board?.status.bundled_sidecar
-              ? `Bundled native Routa sidecar ready (${board.status.binary_path}) · `
-              : ''}
-            Runs strictly on 127.0.0.1 · On Paid Plan, pops the next Backlog card to your Hosted Hive Mind FIFO Queue via MCP
+            Organize your tasks privately on this computer · With a Cloud Plan, send your next Backlog task to run in Nefertiti Cloud
           </p>
         </div>
 
@@ -179,17 +151,7 @@ export const KanbanPanel: React.FC<Props> = ({ hiveStatus, onNavigate }) => {
               className={`btn ${viewMode === 'routa_ui' ? 'btn-lime' : ''}`}
               onClick={() => setViewMode((v) => (v === 'native' ? 'routa_ui' : 'native'))}
             >
-              <span>{viewMode === 'routa_ui' ? 'Switch to Native Board' : 'Open Full Routa UI'}</span>
-            </button>
-          )}
-          <button className="btn" onClick={handleStartRouta}>
-            <Play size={14} />
-            <span>Connect / Start Routa</span>
-          </button>
-          {routaMode === 'routa_sidecar' && (
-            <button className="btn btn-danger" onClick={handleStopRouta}>
-              <Square size={14} />
-              <span>Stop Sidecar</span>
+              <span>{viewMode === 'routa_ui' ? 'Simple Board View' : 'Advanced Board View'}</span>
             </button>
           )}
           <button className="btn" onClick={loadBoard} disabled={loading}>
@@ -199,7 +161,7 @@ export const KanbanPanel: React.FC<Props> = ({ hiveStatus, onNavigate }) => {
         </div>
       </div>
 
-      {/* Paid Plan Hosted Hive Mind FIFO Queue Bar */}
+      {/* Cloud Task Queue Bar */}
       <div
         className="card"
         style={{
@@ -214,15 +176,15 @@ export const KanbanPanel: React.FC<Props> = ({ hiveStatus, onNavigate }) => {
       >
         <div style={{ fontSize: '0.82rem' }}>
           <div style={{ fontWeight: 700, color: isPaid ? '#38bdf8' : '#f8fafc' }}>
-            Hosted Hive Mind FIFO Queue Delegation
+            Cloud Task Runner
           </div>
           <div style={{ color: '#94a3b8', marginTop: '0.15rem' }}>
             {nextFifoCard
-              ? `Next Backlog card (FIFO): "${nextFifoCard.title}" (${backlogCards.length} total in Backlog)`
-              : 'Backlog is empty — add a card or plan a goal from Chat.'}
+              ? `Next up in Backlog: "${nextFifoCard.title}" (${backlogCards.length} waiting)`
+              : 'Your Backlog is empty — add a task below or plan one in Chat.'}
             {isPaid
-              ? ` · MCP ${hiveStatus.mcp_connected ? `Connected (${hiveStatus.mcp_tool_count} tools)` : 'Pending Sync'}`
-              : ' · Offline Mode active (no cloud calls)'}
+              ? ` · Cloud features ${hiveStatus.mcp_connected ? 'ready' : 'connecting'}`
+              : ' · Offline Mode active'}
           </div>
         </div>
 
@@ -233,12 +195,12 @@ export const KanbanPanel: React.FC<Props> = ({ hiveStatus, onNavigate }) => {
             onClick={handleDelegateNextFifo}
           >
             <CloudUpload size={14} />
-            <span>{dispatching ? 'Enqueuing...' : 'Send Next Backlog Card to FIFO Queue'}</span>
+            <span>{dispatching ? 'Sending to Cloud...' : 'Run Next Task in Cloud'}</span>
           </button>
         ) : (
           <button className="btn" onClick={() => onNavigate('hive')}>
             <CloudUpload size={14} />
-            <span>Activate Paid Plan for Cloud FIFO</span>
+            <span>Connect Cloud Plan</span>
           </button>
         )}
       </div>

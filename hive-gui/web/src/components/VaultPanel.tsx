@@ -129,7 +129,7 @@ export const VaultPanel: React.FC<Props> = ({ onStatusChange, onSubscriptionKeyC
       setSecret('');
       setNotes('');
       await refresh();
-      setBanner('Credential encrypted (AES-256-GCM) and saved locally.');
+      setBanner('Saved and encrypted on your computer.');
     } catch (err: unknown) {
       setError(err instanceof Error ? err.message : String(err));
     }
@@ -182,7 +182,7 @@ export const VaultPanel: React.FC<Props> = ({ onStatusChange, onSubscriptionKeyC
         <div>
           <h1 style={{ margin: 0, fontSize: '1.35rem', display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
             <KeyRound size={21} color="#c0fd12" />
-            <span>Local Encrypted Credential Vault</span>
+            <span>Password Vault</span>
             <span
               className="pill"
               style={{
@@ -191,11 +191,11 @@ export const VaultPanel: React.FC<Props> = ({ onStatusChange, onSubscriptionKeyC
                 color: status?.unlocked ? '#6ee7b7' : '#fbbf24',
               }}
             >
-              {status?.unlocked ? '● UNLOCKED (LOCAL RAM)' : '● LOCKED (AES-256-GCM)'}
+              {status?.unlocked ? '● UNLOCKED' : '● LOCKED'}
             </span>
           </h1>
           <p style={{ margin: '0.2rem 0 0', color: '#94a3b8', fontSize: '0.82rem' }}>
-            Encrypted strictly on this PC (PBKDF2-HMAC-SHA256 + AES-256-GCM, 0600 permissions) · Includes pre-built Nefertiti Subscription Key container
+            Encrypted and saved only on this computer — your passwords and subscription key never leave your PC
           </p>
         </div>
 
@@ -221,12 +221,12 @@ export const VaultPanel: React.FC<Props> = ({ onStatusChange, onSubscriptionKeyC
       {!status?.unlocked ? (
         <form className="card" onSubmit={handleUnlock} style={{ maxWidth: '520px', display: 'flex', flexDirection: 'column', gap: '0.85rem' }}>
           <div style={{ fontWeight: 700, fontSize: '0.98rem' }}>
-            {status?.initialized ? 'Unlock Local Vault' : 'Create Your Local Encrypted Vault'}
+            {status?.initialized ? 'Unlock Password Vault' : 'Create Your Password Vault'}
           </div>
           <div style={{ fontSize: '0.81rem', color: '#94a3b8', lineHeight: 1.5 }}>
             {status?.initialized
-              ? 'Enter your master password to decrypt your locally stored credentials and Paid Subscription Product Key in memory.'
-              : 'Choose a master password (min 6 characters). It creates an AES-256-GCM vault on this PC with a pre-built container for your Nefertiti Subscription Product Key.'}
+              ? 'Enter your master password to unlock your saved passwords and subscription key.'
+              : 'Choose a master password (at least 6 characters). Everything stays encrypted on this computer.'}
           </div>
           <input
             type="password"
@@ -264,7 +264,7 @@ export const VaultPanel: React.FC<Props> = ({ onStatusChange, onSubscriptionKeyC
             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '0.5rem' }}>
               <div style={{ display: 'flex', alignItems: 'center', gap: '0.45rem', fontWeight: 800, fontSize: '0.94rem' }}>
                 <ShieldCheck size={17} color="#c0fd12" />
-                <span>Pre-Built Container: Nefertiti Paid Subscription Product Key</span>
+                <span>Nefertiti Subscription Key</span>
               </div>
               <span
                 className="pill"
@@ -275,14 +275,13 @@ export const VaultPanel: React.FC<Props> = ({ onStatusChange, onSubscriptionKeyC
                 }}
               >
                 {subKeyStatus?.configured
-                  ? `● ${subKeyStatus.plan_tier || 'ACTIVE'} (${subKeyStatus.key_preview})`
-                  : '● EMPTY — OFFLINE MODE'}
+                  ? `● ${subKeyStatus.plan_tier || 'SAVED'} (${subKeyStatus.key_preview})`
+                  : '● NO KEY SAVED'}
               </span>
             </div>
 
             <div style={{ fontSize: '0.8rem', color: '#94a3b8' }}>
-              Store your purchased subscription or 14-day trial Product Key (e.g. <code>NFRT-PRO-XXXX-XXXX</code>) here.
-              The Post-Quantum ML-KEM-768 Bridge automatically authenticates with this key — zero email or personal account needed.
+              Paste your Nefertiti subscription or 14-day trial key here. Nefertiti uses it automatically to connect your Cloud Plan — no email or personal account required.
             </div>
 
             <div style={{ display: 'flex', gap: '0.55rem', flexWrap: 'wrap', alignItems: 'center' }}>
@@ -312,7 +311,7 @@ export const VaultPanel: React.FC<Props> = ({ onStatusChange, onSubscriptionKeyC
 
           {/* Add General Local Credential Form */}
           <form className="card" onSubmit={handleUpsert} style={{ display: 'flex', flexDirection: 'column', gap: '0.7rem' }}>
-            <div style={{ fontWeight: 700, fontSize: '0.9rem' }}>Store Additional Local Credentials (Used by Queen Goal Confirmation)</div>
+            <div style={{ fontWeight: 700, fontSize: '0.9rem' }}>Save Another Password or Key</div>
             <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(180px, 1fr))', gap: '0.55rem' }}>
               <input type="text" value={label} onChange={(e) => setLabel(e.target.value)} placeholder="Label (e.g. GitHub Token) *" required />
               <input type="text" value={service} onChange={(e) => setService(e.target.value)} placeholder="Service / Host (e.g. github.com)" />

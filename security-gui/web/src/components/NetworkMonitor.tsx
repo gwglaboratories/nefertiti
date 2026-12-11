@@ -386,7 +386,7 @@ export const NetworkMonitor: React.FC<Props> = ({ network, onRefresh }) => {
         <div>
           <h1 style={{ margin: 0, fontSize: '1.35rem', display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
             <Globe size={21} color="#c0fd12" />
-            <span>Auditable Network Monitor</span>
+            <span>Network Monitor</span>
             <span
               className="pill"
               style={{
@@ -395,12 +395,12 @@ export const NetworkMonitor: React.FC<Props> = ({ network, onRefresh }) => {
                 color: isRaw ? '#6ee7b7' : '#fbbf24',
               }}
             >
-              {isRaw ? '● RAW PACKETS' : '● SOCKET FALLBACK'}
+              {isRaw ? '● FULL TRAFFIC' : '● BASIC VIEW'}
             </span>
           </h1>
           <p style={{ margin: '0.2rem 0 0', color: '#94a3b8', fontSize: '0.82rem' }}>
-            All network traffic buffered in volatile RAM (zero automatic disk logging) · Press{' '}
-            <span className="kbd-chip">Ctrl+F</span> to audit packets
+            Every network packet kept only in temporary memory (never saved to disk) · Press{' '}
+            <span className="kbd-chip">Ctrl+F</span> to search
           </p>
         </div>
 
@@ -410,14 +410,14 @@ export const NetworkMonitor: React.FC<Props> = ({ network, onRefresh }) => {
             onClick={() => setView('packets')}
           >
             <Layers size={14} />
-            <span>Packet Audit Log ({packets.length.toLocaleString()})</span>
+            <span>All Packets ({packets.length.toLocaleString()})</span>
           </button>
           <button
             className={`btn ${view === 'sockets' ? 'btn-lime' : ''}`}
             onClick={() => setView('sockets')}
           >
             <Globe size={14} />
-            <span>Active Sockets ({network?.total_connections ?? 0})</span>
+            <span>Open Connections ({network?.total_connections ?? 0})</span>
           </button>
         </div>
       </div>
