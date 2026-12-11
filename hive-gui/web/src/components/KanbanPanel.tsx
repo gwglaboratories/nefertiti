@@ -423,7 +423,8 @@ export const KanbanPanel: React.FC<Props> = ({ hiveStatus, onNavigate }) => {
                           {card.comment.slice(0, 140)}
                           {card.comment.length > 140 ? '...' : ''}
                         </div>
-                        {(card.column_id === 'done' || card.column_id === 'review' || card.comment.length > 120) && (
+                        {!(card.fifo_job_id && card.column_id === 'dev') &&
+                          (card.column_id === 'done' || card.column_id === 'review') && (
                           <button
                             className="btn"
                             style={{
