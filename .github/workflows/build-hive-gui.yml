@@ -56,13 +56,15 @@ jobs:
             target_triple: aarch64-apple-darwin
             routa_pkg: routa-cli-darwin-arm64
             routa_bin: routa
-            bundles: dmg,app
+            bundles: app
+            dmg_arch: aarch64
           - platform: macos-x64
             os: macos-15
             target_triple: x86_64-apple-darwin
             routa_pkg: routa-cli-darwin-x64
             routa_bin: routa
-            bundles: dmg,app
+            bundles: app
+            dmg_arch: x64
 
     steps:
       - name: Checkout repository
@@ -192,13 +194,41 @@ jobs:
         run: |
           ..\web\node_modules\.bin\tauri.cmd build --bundles "${{ matrix.bundles }}"
 
-      - name: Build Tauri installers (macOS .dmg & .app)
+      - name: Build Tauri installers (macOS .app & reliable .dmg)
         if: startsWith(matrix.platform, 'macos-')
         working-directory: hive-gui/manager
+        shell: bash
         env:
           CI: "true"
         run: |
-          ../web/node_modules/.bin/tauri build --target "${{ matrix.target_triple }}" --bundles "${{ matrix.bundles }}"
+          set -euo pipefail
+          ../web/node_modules/.bin/tauri build --target "${{ matrix.target_triple }}" --bundles app
+
+          # Create DMG directly with retry to avoid flaky Spotlight/Finder "hdiutil: Resource busy" in bundle_dmg.sh
+          sudo mdutil -a -i off >/dev/null 2>&1 || true
+          BUNDLE_BASE="target/${{ matrix.target_triple }}/release/bundle"
+          APP_PATH="$(find "${BUNDLE_BASE}/macos" -maxdepth 1 -name '*.app' | head -n 1)"
+          test -d "${APP_PATH}"
+          mkdir -p "${BUNDLE_BASE}/dmg"
+          DMG_OUT="${BUNDLE_BASE}/dmg/Nefertiti Hive GUI_0.1.0_${{ matrix.dmg_arch }}.dmg"
+          STAGING="$(mktemp -d)"
+          cp -R "${APP_PATH}" "${STAGING}/"
+          ln -s /Applications "${STAGING}/Applications"
+
+          for attempt in 1 2 3 4 5; do
+            rm -f "${DMG_OUT}"
+            if hdiutil create -volname "Nefertiti Hive GUI" -srcfolder "${STAGING}" -ov -format UDZO "${DMG_OUT}"; then
+              break
+            fi
+            if [ "${attempt}" -eq 5 ]; then
+              echo "hdiutil create failed after 5 attempts" >&2
+              exit 1
+            fi
+            echo "hdiutil busy (attempt ${attempt}/5), retrying in 5s..."
+            sleep 5
+          done
+          rm -rf "${STAGING}"
+          ls -lh "${DMG_OUT}"
 
       - name: Collect distributables & SHA-256 checksums (Linux)
         if: matrix.platform == 'linux-x64'

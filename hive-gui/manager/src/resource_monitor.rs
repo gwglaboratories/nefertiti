@@ -133,6 +133,7 @@ fn read_linux_cpu_sample() -> Option<CpuSample> {
     None
 }
 
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 fn parse_proc_stat_cpu(content: &str) -> Option<CpuSample> {
     let first_line = content.lines().find(|l| l.starts_with("cpu "))?;
     let vals: Vec<u64> = first_line
@@ -163,6 +164,7 @@ fn read_linux_ram_usage() -> (f32, u64, u64) {
     (0.0, 0, 0)
 }
 
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 fn parse_proc_meminfo(content: &str) -> Option<(f32, u64, u64)> {
     let mut total_kb: Option<u64> = None;
     let mut avail_kb: Option<u64> = None;
