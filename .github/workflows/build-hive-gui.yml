@@ -52,13 +52,13 @@ jobs:
             routa_bin: routa.exe
             bundles: nsis,msi
           - platform: macos-arm64
-            os: macos-14
+            os: macos-15
             target_triple: aarch64-apple-darwin
             routa_pkg: routa-cli-darwin-arm64
             routa_bin: routa
             bundles: dmg,app
           - platform: macos-x64
-            os: macos-14
+            os: macos-15
             target_triple: x86_64-apple-darwin
             routa_pkg: routa-cli-darwin-x64
             routa_bin: routa
