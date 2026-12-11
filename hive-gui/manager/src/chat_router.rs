@@ -92,7 +92,7 @@ pub async fn route_chat_message(
             settings.hosted_llm_api_url.trim().trim_end_matches('/').to_string()
         } else {
             format!(
-                "{}/v1/chat/completions",
+                "{}/api/pq/chat",
                 settings.hive_backend_url.trim().trim_end_matches('/')
             )
         };
@@ -302,6 +302,7 @@ async fn call_openai_compatible(
     let mut req = client
         .post(endpoint)
         .header("X-Ephemeral-Purge", "true")
+        .header("ngrok-skip-browser-warning", "1")
         .json(&wire_body)
         .timeout(std::time::Duration::from_secs(90));
 

@@ -1,7 +1,7 @@
 use crate::chat_router::route_chat_message;
 use crate::hive_bridge::{
     delegate_finding_to_hive, dispatch_card_to_fifo_queue, fetch_overview_from_hive, mark_synced,
-    sync_hosted_mcp_capabilities, HiveBridgeState,
+    request_anonymous_trial_key, sync_hosted_mcp_capabilities, HiveBridgeState,
 };
 use crate::local_vault::LocalVault;
 use crate::models::{
@@ -593,7 +593,7 @@ pub async fn connect_hive(
     let mcp_target = hosted_mcp_url
         .clone()
         .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| format!("{}/mcp", url));
+        .unwrap_or_else(|| format!("{}/api/pq/mcp", url));
 
     let overview_ok = fetch_overview_from_hive(&state.http_client, &url, &resolved_token, &auth_mode).await;
     let mcp_caps = sync_hosted_mcp_capabilities(
@@ -650,6 +650,79 @@ pub async fn connect_hive(
         if let Some(fifo) = hosted_fifo_queue_url {
             s.hosted_fifo_queue_url = fifo.trim().to_string();
         }
+    }
+
+    Ok(guard.status())
+}
+
+#[tauri::command]
+pub async fn activate_free_14_day_trial(
+    state: State<'_, SharedManagerState>,
+    backend_url: Option<String>,
+) -> Result<HiveConnectionStatus, String> {
+    let url = backend_url
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| {
+            state
+                .settings
+                .try_read()
+                .map(|s| s.hive_backend_url.clone())
+                .unwrap_or_else(|_| "https://www.nefertitiai.com".to_string())
+        })
+        .trim()
+        .trim_end_matches('/')
+        .to_string();
+
+    // 1. Establish ML-KEM-768 post-quantum tunnel first
+    {
+        let mut guard = state.hive.write().await;
+        guard.pq.establish(&state.http_client, &url).await?;
+    }
+    let pq_session = state
+        .hive
+        .read()
+        .await
+        .pq
+        .active_session()
+        .ok_or_else(|| "ML-KEM-768 session unavailable".to_string())?;
+
+    // 2. Request anonymous 14-day trial Product Key over PQ tunnel (zero PII / no card)
+    let trial_key = request_anonymous_trial_key(&state.http_client, &url, &pq_session).await?;
+
+    // 3. Store automatically in pre-built Local Vault Subscription Key container if unlocked
+    {
+        let mut v = state.vault.write().await;
+        if v.is_unlocked() {
+            let _ = v.set_subscription_key(&trial_key);
+        }
+    }
+
+    // 4. Sync Hosted Hive Mind MCP capabilities over the active PQ tunnel
+    let mcp_target = format!("{}/api/pq/mcp", url);
+    let mcp_caps = sync_hosted_mcp_capabilities(
+        &state.http_client,
+        &mcp_target,
+        &trial_key,
+        "vault_product_key",
+        Some(&pq_session),
+    )
+    .await;
+
+    let mut guard = state.hive.write().await;
+    guard.connected = true;
+    guard.local_only_mode = false;
+    guard.paid_plan_enabled = true;
+    guard.backend_url = url.clone();
+    guard.auth_token = Some(trial_key);
+    guard.auth_mode = "vault_product_key".to_string();
+    guard.mcp_capabilities = Some(mcp_caps);
+    mark_synced(&mut guard);
+
+    {
+        let mut s = state.settings.write().await;
+        s.local_only_mode = false;
+        s.paid_plan_enabled = true;
+        s.hive_backend_url = url;
     }
 
     Ok(guard.status())

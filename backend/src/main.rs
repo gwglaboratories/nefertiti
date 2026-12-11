@@ -16,6 +16,7 @@ use axum::{
 };
 mod deliverables_email;
 mod orchestrator;
+mod pq_paid_bridge;
 use deliverables_email::{
     cleanup_task_workspace, collect_workspace_deliverables, derive_task_title, html_escape,
     merge_deliverables, resolve_aws_region, send_task_deliverables_email, DeliverableItem,
@@ -25,7 +26,7 @@ use orchestrator::{
 };
 use futures_util::{SinkExt, StreamExt};
 use sha2::{Digest, Sha256};
-use serde_json::json;
+use serde_json::{json, Value};
 use tower_http::cors::CorsLayer;
 use uuid::Uuid;
 use r2d2_sqlite::SqliteConnectionManager;
@@ -400,6 +401,9 @@ struct AppState {
     admin_usernames: Vec<String>,
     orchestrator: Arc<dyn AgentOrchestrator>,
     beta_signup_limiter: Arc<TokioMutex<std::collections::HashMap<String, Vec<std::time::Instant>>>>,
+    pq_fifo_queue: Arc<pq_paid_bridge::PqFifoQueueState>,
+    product_key_secret: String,
+    static_product_keys: Vec<String>,
 }
 
 
@@ -1170,6 +1174,423 @@ async fn handle_mlkem_exchange(
     }))
 }
 
+// ── Post-Quantum Paid Plan Bridge Handlers (/api/pq/*) ───────────────────────
+
+fn extract_mlkem_header_session<'a>(headers: &'a HeaderMap) -> Option<&'a str> {
+    headers
+        .get("x-mlkem-session-id")
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+}
+
+fn verify_pq_paid_auth(
+    headers: &HeaderMap,
+    state: &AppState,
+) -> Result<pq_paid_bridge::VerifiedProductKey, (StatusCode, Json<Value>)> {
+    let header_key = headers
+        .get("x-nefertiti-product-key")
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    let bearer_key = headers
+        .get(axum::http::header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.strip_prefix("Bearer ").or_else(|| s.strip_prefix("bearer ")))
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    let candidate = header_key.or(bearer_key).ok_or_else(|| {
+        (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({ "error": "Missing Nefertiti Product Key or Bearer token" })),
+        )
+    })?;
+
+    if let Ok(verified) = pq_paid_bridge::verify_product_key(
+        &candidate,
+        &state.product_key_secret,
+        &state.static_product_keys,
+    ) {
+        return Ok(verified);
+    }
+
+    if verify_ws_jwt(&candidate, &state.jwt_secret).is_ok() {
+        return Ok(pq_paid_bridge::VerifiedProductKey {
+            tier: "JWT".to_string(),
+            expires_at: None,
+        });
+    }
+
+    Err((
+        StatusCode::UNAUTHORIZED,
+        Json(json!({ "error": "Invalid or expired Nefertiti Product Key" })),
+    ))
+}
+
+// POST /api/pq/trial/issue — Anonymous 14-day trial Product Key (no card, no PII, ML-KEM encrypted)
+async fn pq_issue_trial_key_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(raw_val): Json<Value>,
+) -> impl IntoResponse {
+    let fallback_sid = extract_mlkem_header_session(&headers);
+    let (_req_payload, ss): (Value, [u8; 32]) =
+        match decrypt_mlkem_required(&state, &raw_val, fallback_sid).await {
+            Ok(v) => v,
+            Err((code, msg)) => return (code, Json(json!({ "error": msg }))),
+        };
+
+    let bucket = raw_val
+        .get("session_id")
+        .and_then(|v| v.as_str())
+        .or(fallback_sid)
+        .unwrap_or("anon");
+
+    if !state.pq_fifo_queue.allow_trial_issue(bucket).await {
+        return (
+            StatusCode::TOO_MANY_REQUESTS,
+            Json(format_mlkem_response_with_key(
+                json!({ "error": "A 14-day trial key was already issued for this session." }),
+                &ss,
+            )),
+        );
+    }
+
+    let trial_key = pq_paid_bridge::mint_signed_product_key(&state.product_key_secret, "TRIAL", 14);
+    let resp = json!({
+        "status": "ok",
+        "tier": "TRIAL",
+        "valid_days": 14,
+        "product_key": trial_key,
+        "zero_pii": true,
+        "message": "Anonymous 14-day Paid Plan trial key issued. Store in your Local Vault."
+    });
+    (StatusCode::OK, Json(format_mlkem_response_with_key(resp, &ss)))
+}
+
+// POST /api/pq/chat — Ephemeral No-Logs LLM API Pass-Through (ML-KEM-768 encrypted, zero DB/logs)
+async fn pq_ephemeral_chat_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(raw_val): Json<Value>,
+) -> impl IntoResponse {
+    if let Err(err_resp) = verify_pq_paid_auth(&headers, &state) {
+        return err_resp;
+    }
+
+    let fallback_sid = extract_mlkem_header_session(&headers);
+    let (payload, ss): (Value, [u8; 32]) =
+        match decrypt_mlkem_required(&state, &raw_val, fallback_sid).await {
+            Ok(v) => v,
+            Err((code, msg)) => return (code, Json(json!({ "error": msg }))),
+        };
+
+    let messages = payload
+        .get("messages")
+        .and_then(|m| m.as_array())
+        .cloned()
+        .unwrap_or_default();
+    if messages.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(format_mlkem_response_with_key(
+                json!({ "error": "messages array is required" }),
+                &ss,
+            )),
+        );
+    }
+
+    let requested_model = payload
+        .get("model")
+        .and_then(|m| m.as_str())
+        .filter(|m| !m.trim().is_empty() && *m != "nefertiti-no-logs");
+    let llm_cfg = resolve_llm_config(&state, requested_model);
+
+    let mut upstream_body = if llm_cfg.is_openrouter {
+        json!({
+            "model": llm_cfg.model,
+            "messages": messages,
+            "temperature": payload.get("temperature").and_then(|t| t.as_f64()).unwrap_or(0.3),
+            "stream": false,
+            "provider": { "zdr": true }
+        })
+    } else {
+        json!({
+            "model": llm_cfg.model,
+            "messages": messages,
+            "stream": false
+        })
+    };
+
+    let mut req = state
+        .http_client
+        .post(&llm_cfg.url)
+        .json(&upstream_body)
+        .timeout(std::time::Duration::from_secs(90));
+    if let Some(ref auth) = llm_cfg.auth {
+        req = req.header("Authorization", auth);
+    }
+
+    // Clear plaintext prompt container before awaiting
+    upstream_body = Value::Null;
+    let _ = upstream_body;
+
+    let upstream_resp = match req.send().await {
+        Ok(r) => r,
+        Err(e) => {
+            return (
+                StatusCode::BAD_GATEWAY,
+                Json(format_mlkem_response_with_key(
+                    json!({ "error": format!("Upstream No-Logs LLM unreachable: {}", e) }),
+                    &ss,
+                )),
+            );
+        }
+    };
+
+    if !upstream_resp.status().is_success() {
+        let code = upstream_resp.status().as_u16();
+        return (
+            StatusCode::BAD_GATEWAY,
+            Json(format_mlkem_response_with_key(
+                json!({ "error": format!("Upstream No-Logs LLM returned HTTP {}", code) }),
+                &ss,
+            )),
+        );
+    }
+
+    let body: Value = match upstream_resp.json().await {
+        Ok(v) => v,
+        Err(e) => {
+            return (
+                StatusCode::BAD_GATEWAY,
+                Json(format_mlkem_response_with_key(
+                    json!({ "error": format!("Invalid upstream LLM response: {}", e) }),
+                    &ss,
+                )),
+            );
+        }
+    };
+
+    let reply_text = body
+        .get("choices")
+        .and_then(|c| c.get(0))
+        .and_then(|c0| c0.get("message"))
+        .and_then(|m| m.get("content"))
+        .and_then(|s| s.as_str())
+        .or_else(|| {
+            body.get("message")
+                .and_then(|m| m.get("content"))
+                .and_then(|s| s.as_str())
+        })
+        .unwrap_or("")
+        .to_string();
+
+    let resp_json = json!({
+        "model": llm_cfg.model,
+        "choices": [{
+            "index": 0,
+            "message": {
+                "role": "assistant",
+                "content": reply_text
+            }
+        }],
+        "response": reply_text,
+        "ephemeral_purged": true
+    });
+
+    (StatusCode::OK, Json(format_mlkem_response_with_key(resp_json, &ss)))
+}
+
+// POST /api/pq/mcp — Hosted Hive Mind MCP Server (ML-KEM-768 encrypted JSON-RPC 2.0)
+async fn pq_hosted_mcp_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(raw_val): Json<Value>,
+) -> impl IntoResponse {
+    if let Err(err_resp) = verify_pq_paid_auth(&headers, &state) {
+        return err_resp;
+    }
+
+    let fallback_sid = extract_mlkem_header_session(&headers);
+    let (rpc, ss): (Value, [u8; 32]) =
+        match decrypt_mlkem_required(&state, &raw_val, fallback_sid).await {
+            Ok(v) => v,
+            Err((code, msg)) => return (code, Json(json!({ "error": msg }))),
+        };
+
+    let rpc_id = rpc.get("id").cloned().unwrap_or_else(|| json!(null));
+    let method = rpc.get("method").and_then(|m| m.as_str()).unwrap_or("");
+    let params = rpc.get("params").cloned().unwrap_or_else(|| json!({}));
+
+    let result = match method {
+        "initialize" => json!({
+            "protocolVersion": "2024-11-05",
+            "capabilities": { "tools": { "listChanged": false } },
+            "serverInfo": {
+                "name": "Nefertiti Hosted Hive Mind MCP",
+                "version": "1.0.0"
+            }
+        }),
+        "tools/list" => pq_paid_bridge::build_hosted_mcp_tools_list(),
+        "tools/call" => {
+            let tool_name = params.get("name").and_then(|n| n.as_str()).unwrap_or("");
+            let args = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
+            match tool_name {
+                "list_agents" => json!({
+                    "agents": [
+                        "hermes-agent",
+                        "research-agent",
+                        "coder-crew",
+                        "infrastructure-agent",
+                        "security-agent",
+                        "hive-integrity-monitor"
+                    ]
+                }),
+                "list_skills" | "list_toolsets" => {
+                    let caps = state.pq_fifo_queue.list_retained_capabilities().await;
+                    json!({ "capabilities": caps })
+                }
+                "queue_status" => {
+                    let depth = state.pq_fifo_queue.queue_depth().await;
+                    json!({
+                        "queue_depth": depth,
+                        "ephemeral_purge_enforced": true,
+                        "status": "ready"
+                    })
+                }
+                "enqueue_backlog_card" => {
+                    match serde_json::from_value::<pq_paid_bridge::FifoEnqueueInput>(args) {
+                        Ok(input) => match state.pq_fifo_queue.enqueue(input, ss).await {
+                            Ok((job_id, pos)) => json!({
+                                "status": "queued",
+                                "job_id": job_id,
+                                "queue_position": pos,
+                                "ephemeral_purge_enforced": true
+                            }),
+                            Err(e) => json!({ "error": e }),
+                        },
+                        Err(e) => json!({ "error": format!("Invalid backlog card payload: {}", e) }),
+                    }
+                }
+                other => json!({ "error": format!("Unknown MCP tool '{}'", other) }),
+            }
+        }
+        other => {
+            let err_rpc = json!({
+                "jsonrpc": "2.0",
+                "id": rpc_id,
+                "error": { "code": -32601, "message": format!("Method '{}' not found", other) }
+            });
+            return (StatusCode::OK, Json(format_mlkem_response_with_key(err_rpc, &ss)));
+        }
+    };
+
+    let rpc_resp = json!({
+        "jsonrpc": "2.0",
+        "id": rpc_id,
+        "result": result
+    });
+    (StatusCode::OK, Json(format_mlkem_response_with_key(rpc_resp, &ss)))
+}
+
+// POST /api/pq/fifo/enqueue — Direct Ephemeral FIFO Queue Enqueue (ML-KEM-768 encrypted)
+async fn pq_fifo_enqueue_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(raw_val): Json<Value>,
+) -> impl IntoResponse {
+    if let Err(err_resp) = verify_pq_paid_auth(&headers, &state) {
+        return err_resp;
+    }
+
+    let fallback_sid = extract_mlkem_header_session(&headers);
+    let (input, ss): (pq_paid_bridge::FifoEnqueueInput, [u8; 32]) =
+        match decrypt_mlkem_required(&state, &raw_val, fallback_sid).await {
+            Ok(v) => v,
+            Err((code, msg)) => return (code, Json(json!({ "error": msg }))),
+        };
+
+    let card_id = input.card_id.clone();
+    match state.pq_fifo_queue.enqueue(input, ss).await {
+        Ok((job_id, pos)) => (
+            StatusCode::OK,
+            Json(format_mlkem_response_with_key(
+                json!({
+                    "status": "queued",
+                    "job_id": job_id,
+                    "card_id": card_id,
+                    "queue_position": pos,
+                    "ephemeral_purge_enforced": true
+                }),
+                &ss,
+            )),
+        ),
+        Err(e) => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(format_mlkem_response_with_key(json!({ "error": e }), &ss)),
+        ),
+    }
+}
+
+// POST /api/pq/fifo/status — Poll Ephemeral FIFO Job Status/Result (purged from server RAM once delivered)
+async fn pq_fifo_status_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(raw_val): Json<Value>,
+) -> impl IntoResponse {
+    if let Err(err_resp) = verify_pq_paid_auth(&headers, &state) {
+        return err_resp;
+    }
+
+    let fallback_sid = extract_mlkem_header_session(&headers);
+    let (payload, ss): (Value, [u8; 32]) =
+        match decrypt_mlkem_required(&state, &raw_val, fallback_sid).await {
+            Ok(v) => v,
+            Err((code, msg)) => return (code, Json(json!({ "error": msg }))),
+        };
+
+    let Some(job_id) = payload.get("job_id").and_then(|v| v.as_str()) else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(format_mlkem_response_with_key(
+                json!({ "error": "Missing job_id" }),
+                &ss,
+            )),
+        );
+    };
+
+    match state.pq_fifo_queue.poll_and_purge_if_done(job_id).await {
+        Some(entry) => {
+            if let Some(pre_encrypted) = entry.encrypted_result {
+                (StatusCode::OK, Json(pre_encrypted))
+            } else {
+                (
+                    StatusCode::OK,
+                    Json(format_mlkem_response_with_key(
+                        json!({
+                            "job_id": entry.job_id,
+                            "card_id": entry.card_id,
+                            "status": entry.status,
+                            "user_data_purged": entry.user_data_purged
+                        }),
+                        &ss,
+                    )),
+                )
+            }
+        }
+        None => (
+            StatusCode::NOT_FOUND,
+            Json(format_mlkem_response_with_key(
+                json!({ "error": "FIFO job not found or already purged after delivery" }),
+                &ss,
+            )),
+        ),
+    }
+}
+
 // GET /ws/mlkem
 async fn ws_mlkem_handler(
     ws: WebSocketUpgrade,
@@ -1605,6 +2026,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let shared_http_client = reqwest::Client::new();
     let orchestrator: Arc<dyn AgentOrchestrator> = Arc::new(RoutaHermesOrchestrator::from_env(shared_http_client.clone()));
+    let pq_fifo_queue = pq_paid_bridge::PqFifoQueueState::new();
+    pq_fifo_queue.spawn_worker(Arc::clone(&orchestrator), |val, key| {
+        format_mlkem_response_with_key(val, key)
+    });
+    let product_key_secret = pq_paid_bridge::resolve_product_key_secret(&jwt_secret);
+    let static_product_keys = pq_paid_bridge::load_static_product_keys_from_env();
 
     let state = AppState {
         db,
@@ -1644,6 +2071,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         admin_usernames,
         orchestrator,
         beta_signup_limiter: Arc::new(TokioMutex::new(std::collections::HashMap::new())),
+        pq_fifo_queue,
+        product_key_secret,
+        static_product_keys,
     };
 
 async fn security_headers_middleware(
@@ -1694,6 +2124,11 @@ async fn mlkem_required_handler() -> (StatusCode, Json<serde_json::Value>) {
         .route("/ws/mlkem", get(ws_mlkem_handler))
         .route("/api/mlkem/public-key", get(get_mlkem_public_key))
         .route("/api/mlkem/exchange", post(handle_mlkem_exchange))
+        .route("/api/pq/trial/issue", post(pq_issue_trial_key_handler))
+        .route("/api/pq/chat", post(pq_ephemeral_chat_handler))
+        .route("/api/pq/mcp", post(pq_hosted_mcp_handler))
+        .route("/api/pq/fifo/enqueue", post(pq_fifo_enqueue_handler))
+        .route("/api/pq/fifo/status", post(pq_fifo_status_handler))
         .route("/api/public/beta-signup", post(beta_signup_handler))
         .route("/api/auth/register", post(register_handler))
         .route("/api/auth/login", post(login_handler))

@@ -103,6 +103,7 @@ impl PqBridgeState {
 
         let pk_resp = client
             .get(&pk_url)
+            .header("ngrok-skip-browser-warning", "1")
             .timeout(Duration::from_secs(10))
             .send()
             .await
@@ -140,6 +141,7 @@ impl PqBridgeState {
         let ex_url = format!("{}/api/mlkem/exchange", base);
         let ex_resp = client
             .post(&ex_url)
+            .header("ngrok-skip-browser-warning", "1")
             .json(&json!({ "ciphertext_hex": ct_hex }))
             .timeout(Duration::from_secs(10))
             .send()
@@ -361,16 +363,78 @@ mod tests {
     }
 
     #[tokio::test]
-    #[ignore = "Requires live Nefertiti backend running at http://127.0.0.1:42617"]
+    #[ignore = "Requires live Nefertiti backend (set NEFERTITI_PQ_TEST_URL or defaults to https://www.nefertitiai.com)"]
     async fn test_live_mlkem768_handshake_with_backend() {
+        let base = std::env::var("NEFERTITI_PQ_TEST_URL")
+            .unwrap_or_else(|_| "https://www.nefertitiai.com".to_string());
         let client = reqwest::Client::new();
         let mut bridge = PqBridgeState::new();
+
+        // 1. Live ML-KEM-768 handshake
         let status = bridge
-            .establish(&client, "http://127.0.0.1:42617")
+            .establish(&client, &base)
             .await
-            .expect("live ML-KEM-768 handshake should succeed against backend");
+            .expect("live ML-KEM-768 handshake should succeed");
         assert!(status.active);
-        assert!(status.session_id_prefix.is_some());
-        assert!(status.ephemeral_purge_enforced);
+        let sess = bridge.active_session().expect("active PQ session");
+
+        // 2. Live anonymous 14-day trial Product Key issuance over PQ tunnel
+        let trial_key = crate::hive_bridge::request_anonymous_trial_key(&client, &base, &sess)
+            .await
+            .expect("live /api/pq/trial/issue should succeed");
+        assert!(trial_key.starts_with("NFRT-TRIAL-"));
+
+        // 3. Live Hosted Hive Mind MCP capability discovery over PQ tunnel
+        let mcp_url = format!("{}/api/pq/mcp", base.trim_end_matches('/'));
+        let caps = crate::hive_bridge::sync_hosted_mcp_capabilities(
+            &client,
+            &mcp_url,
+            &trial_key,
+            "vault_product_key",
+            Some(&sess),
+        )
+        .await;
+        assert!(caps.connected, "MCP sync failed: {:?}", caps.error);
+        assert!(
+            caps.tools.iter().any(|t| t.name == "enqueue_backlog_card"),
+            "Expected enqueue_backlog_card MCP tool"
+        );
+
+        // 4. Live Ephemeral No-Logs LLM Pass-Through over PQ tunnel
+        let chat_url = format!("{}/api/pq/chat", base.trim_end_matches('/'));
+        let chat_env = encrypt_pq_envelope(
+            &sess,
+            &json!({
+                "model": "nefertiti-no-logs",
+                "messages": [{ "role": "user", "content": "Reply with exactly: PQ_OK" }],
+                "temperature": 0.0
+            }),
+        )
+        .unwrap();
+        let chat_resp = client
+            .post(&chat_url)
+            .header("ngrok-skip-browser-warning", "1")
+            .header("X-Nefertiti-Product-Key", &trial_key)
+            .header("X-MLKEM-Session-Id", &sess.session_id)
+            .json(&chat_env)
+            .send()
+            .await
+            .expect("live /api/pq/chat request failed");
+        assert!(
+            chat_resp.status().is_success(),
+            "live /api/pq/chat HTTP {}",
+            chat_resp.status()
+        );
+        let raw_chat: Value = chat_resp.json().await.unwrap();
+        assert_eq!(raw_chat["encrypted"], true);
+        let dec_chat = decrypt_pq_response(&sess, &raw_chat).expect("decrypt chat response");
+        assert_eq!(dec_chat["ephemeral_purged"], true);
+        assert!(!dec_chat["response"].as_str().unwrap_or("").is_empty());
+        println!(
+            "LIVE E2E PQ PASS via {}: tools={}, reply={:?}",
+            base,
+            caps.tools.len(),
+            dec_chat["response"].as_str().unwrap_or("")
+        );
     }
 }

@@ -11,8 +11,8 @@ pub mod resource_monitor;
 pub mod routa_manager;
 
 use commands::{
-    chat_clear_history, chat_get_history, chat_send_message, clear_packet_buffer, connect_hive,
-    delegate_remediation_to_hive, disconnect_hive, dismiss_trial_offer, establish_pq_tunnel,
+    activate_free_14_day_trial, chat_clear_history, chat_get_history, chat_send_message,
+    clear_packet_buffer, connect_hive, delegate_remediation_to_hive, disconnect_hive, dismiss_trial_offer, establish_pq_tunnel,
     export_audit_json, export_packets_csv, export_packets_json, fetch_hive_overview,
     get_hive_status, get_hosted_mcp_capabilities, get_network_snapshot, get_packet_status,
     get_packets, get_settings, get_system_resources, kanban_commit_goal, kanban_create_card,
@@ -128,6 +128,7 @@ pub fn run() {
             update_settings,
             get_hive_status,
             establish_pq_tunnel,
+            activate_free_14_day_trial,
             connect_hive,
             disconnect_hive,
             sync_hosted_mcp,

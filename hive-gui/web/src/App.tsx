@@ -45,7 +45,7 @@ const DEFAULT_SETTINGS: AppSettings = {
   local_routa_url: 'http://127.0.0.1:3210',
   local_routa_binary: '',
   paid_plan_enabled: false,
-  hive_backend_url: 'http://127.0.0.1:42617',
+  hive_backend_url: 'https://www.nefertitiai.com',
   hosted_llm_api_url: '',
   hosted_llm_model: 'nefertiti-no-logs',
   hosted_mcp_url: '',
@@ -56,7 +56,7 @@ const DEFAULT_HIVE_STATUS: HiveConnectionStatus = {
   connected: false,
   local_only_mode: true,
   paid_plan_enabled: false,
-  backend_url: 'http://127.0.0.1:42617',
+  backend_url: 'https://www.nefertitiai.com',
   auth_mode: 'none',
   pq_tunnel: {
     active: false,
@@ -320,13 +320,33 @@ export const App: React.FC = () => {
 
   const handleActivateTrial = async () => {
     setTrialModalMetrics(null);
-    if (isTauriRuntime()) {
-      await SecurityBridge.dismissTrialOffer(false);
+    setConnecting(true);
+    setError(null);
+    setBanner(null);
+    try {
+      if (isTauriRuntime()) {
+        await SecurityBridge.dismissTrialOffer(false);
+        const status = await SecurityBridge.activateFree14DayTrial(settings.hive_backend_url);
+        setHiveStatus(status);
+        const [s, caps, sk] = await Promise.all([
+          SecurityBridge.getSettings(),
+          SecurityBridge.getHostedMcpCapabilities(),
+          SecurityBridge.vaultGetSubscriptionKeyStatus(),
+        ]);
+        setSettings(s);
+        setMcpCaps(caps);
+        setSubKeyStatus(sk);
+        setTab('hive');
+        setBanner(
+          'Anonymous 14-Day Free Trial activated over ML-KEM-768 Post-Quantum Bridge! (Unlock Local Vault to persist key across restarts.)'
+        );
+      }
+    } catch (e: unknown) {
+      setTab('hive');
+      setError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setConnecting(false);
     }
-    setTab('hive');
-    setBanner(
-      '14-Day Free Trial ready — store your anonymous trial Product Key in Local Vault (or paste it below) to connect over the ML-KEM-768 Post-Quantum Bridge.'
-    );
   };
 
   const combinedFindings = useMemo<LocalFinding[]>(() => {
@@ -524,6 +544,7 @@ export const App: React.FC = () => {
             mcpCaps={mcpCaps}
             connecting={connecting}
             onConnect={handleConnectHive}
+            onActivateTrial={handleActivateTrial}
             onDisconnect={handleDisconnectHive}
             onRekeyPq={handleRekeyPq}
             onSyncMcp={handleSyncMcp}

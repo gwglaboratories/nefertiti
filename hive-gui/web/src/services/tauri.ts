@@ -173,6 +173,11 @@ export const SecurityBridge = {
   async establishPqTunnel(backendUrl?: string): Promise<PqTunnelStatus> {
     return invoke<PqTunnelStatus>('establish_pq_tunnel', { backendUrl: backendUrl ?? null });
   },
+  async activateFree14DayTrial(backendUrl?: string): Promise<HiveConnectionStatus> {
+    return invoke<HiveConnectionStatus>('activate_free_14_day_trial', {
+      backendUrl: backendUrl ?? null,
+    });
+  },
   async connectHive(params: {
     backendUrl: string;
     authToken?: string;

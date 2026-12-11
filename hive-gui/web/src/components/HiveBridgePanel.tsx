@@ -32,6 +32,7 @@ interface Props {
     hostedMcpUrl?: string;
     hostedFifoQueueUrl?: string;
   }) => Promise<void>;
+  onActivateTrial: () => Promise<void>;
   onDisconnect: () => Promise<void>;
   onRekeyPq: () => Promise<void>;
   onSyncMcp: () => Promise<void>;
@@ -47,6 +48,7 @@ export const HiveBridgePanel: React.FC<Props> = ({
   mcpCaps,
   connecting,
   onConnect,
+  onActivateTrial,
   onDisconnect,
   onRekeyPq,
   onSyncMcp,
@@ -54,7 +56,7 @@ export const HiveBridgePanel: React.FC<Props> = ({
   onNavigate,
 }) => {
   const [backendUrl, setBackendUrl] = useState(
-    hiveStatus.backend_url || settings.hive_backend_url || 'http://127.0.0.1:42617'
+    hiveStatus.backend_url || settings.hive_backend_url || 'https://www.nefertitiai.com'
   );
   const [hostedLlmApiUrl, setHostedLlmApiUrl] = useState(settings.hosted_llm_api_url || '');
   const [hostedMcpUrl, setHostedMcpUrl] = useState(settings.hosted_mcp_url || '');
@@ -196,7 +198,7 @@ export const HiveBridgePanel: React.FC<Props> = ({
               type="text"
               value={backendUrl}
               onChange={(e) => setBackendUrl(e.target.value)}
-              placeholder="https://api.nefertitiai.com"
+              placeholder="https://www.nefertitiai.com"
               disabled={hiveStatus.connected}
             />
           </label>
@@ -223,7 +225,7 @@ export const HiveBridgePanel: React.FC<Props> = ({
               type="text"
               value={hostedLlmApiUrl}
               onChange={(e) => setHostedLlmApiUrl(e.target.value)}
-              placeholder="<server>/v1/chat/completions"
+              placeholder="<server>/api/pq/chat"
               disabled={hiveStatus.connected}
             />
           </label>
@@ -233,7 +235,7 @@ export const HiveBridgePanel: React.FC<Props> = ({
               type="text"
               value={hostedMcpUrl}
               onChange={(e) => setHostedMcpUrl(e.target.value)}
-              placeholder="<server>/mcp"
+              placeholder="<server>/api/pq/mcp"
               disabled={hiveStatus.connected}
             />
           </label>
@@ -243,7 +245,7 @@ export const HiveBridgePanel: React.FC<Props> = ({
               type="text"
               value={hostedFifoQueueUrl}
               onChange={(e) => setHostedFifoQueueUrl(e.target.value)}
-              placeholder="<server>/api/hive/fifo/enqueue"
+              placeholder="<server>/api/pq/fifo/enqueue"
               disabled={hiveStatus.connected}
             />
           </label>
@@ -251,10 +253,16 @@ export const HiveBridgePanel: React.FC<Props> = ({
 
         <div style={{ display: 'flex', gap: '0.55rem', flexWrap: 'wrap' }}>
           {!hiveStatus.connected ? (
-            <button type="submit" className="btn btn-lime" disabled={!canConnect}>
-              <Lock size={14} />
-              <span>{connecting ? 'Establishing ML-KEM-768 Tunnel...' : 'Establish Post-Quantum Paid Bridge'}</span>
-            </button>
+            <>
+              <button type="submit" className="btn btn-lime" disabled={!canConnect}>
+                <Lock size={14} />
+                <span>{connecting ? 'Establishing ML-KEM-768 Tunnel...' : 'Establish Post-Quantum Paid Bridge'}</span>
+              </button>
+              <button type="button" className="btn" disabled={connecting} onClick={onActivateTrial}>
+                <KeyRound size={14} color="#c0fd12" />
+                <span>Start Anonymous 14-Day Free Trial</span>
+              </button>
+            </>
           ) : (
             <>
               <button type="button" className="btn btn-lime" onClick={onSyncMcp}>

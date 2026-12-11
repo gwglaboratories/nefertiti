@@ -36,7 +36,7 @@ impl HiveBridgeState {
             connected: false,
             local_only_mode: true,
             paid_plan_enabled: false,
-            backend_url: "http://127.0.0.1:42617".to_string(),
+            backend_url: "https://www.nefertitiai.com".to_string(),
             mcp_url: String::new(),
             fifo_queue_url: String::new(),
             auth_token: None,
@@ -75,7 +75,7 @@ impl HiveBridgeState {
         if !self.mcp_url.trim().is_empty() {
             self.mcp_url.trim().trim_end_matches('/').to_string()
         } else {
-            format!("{}/mcp", self.backend_url.trim_end_matches('/'))
+            format!("{}/api/pq/mcp", self.backend_url.trim_end_matches('/'))
         }
     }
 
@@ -84,7 +84,7 @@ impl HiveBridgeState {
             self.fifo_queue_url.trim().trim_end_matches('/').to_string()
         } else {
             format!(
-                "{}/api/hive/fifo/enqueue",
+                "{}/api/pq/fifo/enqueue",
                 self.backend_url.trim_end_matches('/')
             )
         }
@@ -102,7 +102,9 @@ fn attach_auth_headers(
     auth_mode: &str,
     pq_session: Option<&PqSession>,
 ) -> reqwest::RequestBuilder {
-    req = req.header("X-Ephemeral-Purge", "true");
+    req = req
+        .header("X-Ephemeral-Purge", "true")
+        .header("ngrok-skip-browser-warning", "1");
     if auth_mode == "vault_product_key" || auth_token.to_ascii_uppercase().starts_with("NFRT-") {
         req = req.header("X-Nefertiti-Product-Key", auth_token);
     }
@@ -111,6 +113,46 @@ fn attach_auth_headers(
         req = req.header("X-MLKEM-Session-Id", &sess.session_id);
     }
     req
+}
+
+/// Requests an anonymous 14-day Paid Plan trial Product Key over the ML-KEM-768 PQ tunnel
+/// (zero credit card, zero email, zero personal information).
+pub async fn request_anonymous_trial_key(
+    client: &reqwest::Client,
+    backend_url: &str,
+    pq_session: &PqSession,
+) -> Result<String, String> {
+    let url = format!("{}/api/pq/trial/issue", backend_url.trim().trim_end_matches('/'));
+    let envelope = encrypt_pq_envelope(pq_session, &json!({ "request": "14_day_trial" }))?;
+    let resp = client
+        .post(&url)
+        .header("ngrok-skip-browser-warning", "1")
+        .header("X-MLKEM-Session-Id", &pq_session.session_id)
+        .json(&envelope)
+        .timeout(Duration::from_secs(15))
+        .send()
+        .await
+        .map_err(|e| format!("Failed to reach trial endpoint ({}): {}", url, e))?;
+
+    let status = resp.status();
+    let raw_text = resp.text().await.unwrap_or_default();
+    let raw_json: Value = serde_json::from_str(&raw_text).unwrap_or_else(|_| json!({}));
+    let body = decrypt_pq_response(pq_session, &raw_json).unwrap_or(raw_json);
+
+    if !status.is_success() {
+        let msg = body
+            .get("error")
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string())
+            .unwrap_or_else(|| unwrap_error_body(status.as_u16(), &raw_text));
+        return Err(msg);
+    }
+
+    body.get("product_key")
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string())
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "Trial server response missing product_key".to_string())
 }
 
 fn unwrap_error_body(status: u16, body: &str) -> String {
