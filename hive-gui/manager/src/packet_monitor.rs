@@ -350,7 +350,11 @@ impl PacketCaptureEngine {
                 new_records.push(PacketRecord {
                     seq: 0,
                     timestamp: ts.clone(),
-                    interface: "proc-net".to_string(),
+                    interface: if cfg!(windows) {
+                        "win-iphlpapi".to_string()
+                    } else {
+                        "proc-net".to_string()
+                    },
                     direction,
                     protocol: c.protocol.to_ascii_uppercase(),
                     src_ip: c.local_addr.clone(),
@@ -395,13 +399,22 @@ impl PacketCaptureEngine {
                 });
         }
 
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(target_os = "windows")]
+        {
+            let _ = std::thread::Builder::new()
+                .name("nefertiti-win-pktcap".to_string())
+                .spawn(move || {
+                    run_windows_raw_capture(engine);
+                });
+        }
+
+        #[cfg(not(any(target_os = "linux", target_os = "windows")))]
         {
             if let Ok(mut guard) = engine.inner.write() {
                 guard.mode = CaptureMode::SocketFallback;
                 guard.running = true;
                 guard.privilege_notice = Some(
-                    "Raw AF_PACKET capture is native on Linux; using OS socket event fallback on this platform."
+                    "Using OS socket event monitor on this platform."
                         .to_string(),
                 );
             }
@@ -1083,6 +1096,207 @@ fn run_linux_raw_capture(engine: Arc<PacketCaptureEngine>) {
         unsafe { CStr::from_ptr(ptr) }
             .to_string_lossy()
             .into_owned()
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn run_windows_raw_capture(engine: Arc<PacketCaptureEngine>) {
+    use windows_sys::Win32::Foundation::{ERROR_INSUFFICIENT_BUFFER, NO_ERROR};
+    use windows_sys::Win32::NetworkManagement::IpHelper::{
+        GetIpAddrTable, MIB_IPADDRROW_XP, MIB_IPADDRTABLE,
+    };
+    use windows_sys::Win32::Networking::WinSock::{
+        bind, closesocket, recv, setsockopt, socket, WSAGetLastError, WSAIoctl, WSAStartup,
+        AF_INET, INVALID_SOCKET, IPPROTO_IP, RCVALL_ON, SIO_RCVALL, SOCKADDR, SOCKADDR_IN,
+        SOCKET_ERROR, SOCK_RAW, SOL_SOCKET, SO_RCVTIMEO, WSADATA,
+    };
+
+    let mut wsa: WSADATA = unsafe { std::mem::zeroed() };
+    let wsa_rc = unsafe { WSAStartup(0x0202, &mut wsa) };
+    if wsa_rc != 0 {
+        if let Ok(mut guard) = engine.inner.write() {
+            guard.mode = CaptureMode::SocketFallback;
+            guard.running = true;
+            guard.privilege_notice = Some(
+                "Showing live Windows OS socket connections (Winsock initialization unavailable)."
+                    .to_string(),
+            );
+        }
+        return;
+    }
+
+    // Enumerate active non-loopback IPv4 adapter addresses via GetIpAddrTable
+    let mut local_ips: Vec<Ipv4Addr> = Vec::new();
+    let mut size: u32 = 0;
+    let mut buf: Vec<u8> = Vec::new();
+    for _ in 0..4 {
+        let ptr = if buf.is_empty() {
+            std::ptr::null_mut()
+        } else {
+            buf.as_mut_ptr() as *mut MIB_IPADDRTABLE
+        };
+        let rc = unsafe { GetIpAddrTable(ptr, &mut size, 0) };
+        if rc == NO_ERROR {
+            break;
+        }
+        if rc == ERROR_INSUFFICIENT_BUFFER && size > 0 {
+            buf.resize(size as usize + 64, 0);
+        } else {
+            break;
+        }
+    }
+    if buf.len() >= std::mem::size_of::<MIB_IPADDRTABLE>() {
+        unsafe {
+            let table = &*(buf.as_ptr() as *const MIB_IPADDRTABLE);
+            let count = table.dwNumEntries as usize;
+            let rows_ptr = table.table.as_ptr();
+            let max_rows = (buf.len().saturating_sub(4)) / std::mem::size_of::<MIB_IPADDRROW_XP>();
+            for i in 0..count.min(max_rows) {
+                let row = &*rows_ptr.add(i);
+                let ip = Ipv4Addr::from(row.dwAddr.to_ne_bytes());
+                if !ip.is_unspecified() && !ip.is_loopback() && !local_ips.contains(&ip) {
+                    local_ips.push(ip);
+                }
+            }
+        }
+    }
+
+    let mut opened_sockets: Vec<(usize, Ipv4Addr)> = Vec::new();
+    let mut last_err: i32 = 0;
+
+    for ip in local_ips {
+        unsafe {
+            let sock = socket(AF_INET as i32, SOCK_RAW, IPPROTO_IP);
+            if sock == INVALID_SOCKET {
+                last_err = WSAGetLastError();
+                continue;
+            }
+
+            let mut addr: SOCKADDR_IN = std::mem::zeroed();
+            addr.sin_family = AF_INET;
+            addr.sin_port = 0;
+            addr.sin_addr.S_un.S_addr = u32::from_ne_bytes(ip.octets());
+
+            if bind(
+                sock,
+                &addr as *const SOCKADDR_IN as *const SOCKADDR,
+                std::mem::size_of::<SOCKADDR_IN>() as i32,
+            ) == SOCKET_ERROR
+            {
+                last_err = WSAGetLastError();
+                closesocket(sock);
+                continue;
+            }
+
+            let mut flag: u32 = RCVALL_ON as u32;
+            let mut bytes_ret: u32 = 0;
+            if WSAIoctl(
+                sock,
+                SIO_RCVALL,
+                &mut flag as *mut u32 as *mut core::ffi::c_void,
+                std::mem::size_of::<u32>() as u32,
+                std::ptr::null_mut(),
+                0,
+                &mut bytes_ret,
+                std::ptr::null_mut(),
+                None,
+            ) == SOCKET_ERROR
+            {
+                last_err = WSAGetLastError();
+                closesocket(sock);
+                continue;
+            }
+
+            let timeout_ms: u32 = 500;
+            let _ = setsockopt(
+                sock,
+                SOL_SOCKET,
+                SO_RCVTIMEO,
+                &timeout_ms as *const u32 as *const u8,
+                std::mem::size_of::<u32>() as i32,
+            );
+
+            opened_sockets.push((sock, ip));
+        }
+    }
+
+    if opened_sockets.is_empty() {
+        if let Ok(mut guard) = engine.inner.write() {
+            guard.mode = CaptureMode::SocketFallback;
+            guard.running = true;
+            guard.privilege_notice = Some(if last_err == 10013 {
+                "Showing live Windows OS socket connections. Right-click and Run as Administrator for full packet-level capture."
+                    .to_string()
+            } else {
+                "Showing live Windows OS socket connections (run as Administrator to enable raw IP packet capture)."
+                    .to_string()
+            });
+        }
+        return;
+    }
+
+    if let Ok(mut guard) = engine.inner.write() {
+        guard.mode = CaptureMode::RawPacket;
+        guard.running = true;
+        guard.privilege_notice = None;
+    }
+
+    for (sock, local_ip) in opened_sockets {
+        let eng = Arc::clone(&engine);
+        let iface_label = format!("win-{}", local_ip);
+        let local_ip_str = local_ip.to_string();
+        let _ = std::thread::Builder::new()
+            .name(format!("nefertiti-win-pkt-{}", local_ip))
+            .spawn(move || {
+                let mut pkt_buf = vec![0u8; 65_536];
+                loop {
+                    let n = unsafe {
+                        recv(
+                            sock,
+                            pkt_buf.as_mut_ptr(),
+                            pkt_buf.len() as i32,
+                            0,
+                        )
+                    };
+                    if n <= 0 {
+                        continue;
+                    }
+                    if eng.is_paused() {
+                        continue;
+                    }
+                    let slice = &pkt_buf[..n as usize];
+                    if slice.len() < 20 || (slice[0] >> 4) != 4 {
+                        continue;
+                    }
+                    let src_ip = Ipv4Addr::new(slice[12], slice[13], slice[14], slice[15]).to_string();
+                    let direction = if src_ip == local_ip_str {
+                        PacketDirection::Outbound
+                    } else {
+                        PacketDirection::Inbound
+                    };
+                    let trusted = eng
+                        .trusted_hosts
+                        .read()
+                        .map(|g| g.clone())
+                        .unwrap_or_default();
+                    let ts = Utc::now().to_rfc3339();
+                    let record = {
+                        let proc_guard = eng.proc_index.try_read().ok();
+                        parse_ipv4_packet(
+                            slice,
+                            slice.len(),
+                            &iface_label,
+                            direction,
+                            &trusted,
+                            proc_guard.as_deref(),
+                            ts,
+                        )
+                    };
+                    if let Some(rec) = record {
+                        eng.push_record(rec);
+                    }
+                }
+            });
     }
 }
 

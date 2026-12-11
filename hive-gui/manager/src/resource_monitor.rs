@@ -128,7 +128,33 @@ fn read_linux_cpu_sample() -> Option<CpuSample> {
     parse_proc_stat_cpu(&content)
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(target_os = "windows")]
+fn read_linux_cpu_sample() -> Option<CpuSample> {
+    use windows_sys::Win32::Foundation::FILETIME;
+    use windows_sys::Win32::System::Threading::GetSystemTimes;
+
+    fn ft_to_u64(ft: FILETIME) -> u64 {
+        ((ft.dwHighDateTime as u64) << 32) | (ft.dwLowDateTime as u64)
+    }
+
+    unsafe {
+        let mut idle: FILETIME = std::mem::zeroed();
+        let mut kernel: FILETIME = std::mem::zeroed();
+        let mut user: FILETIME = std::mem::zeroed();
+        if GetSystemTimes(&mut idle, &mut kernel, &mut user) == 0 {
+            return None;
+        }
+        let idle_ticks = ft_to_u64(idle);
+        // On Windows, kernel time includes idle time
+        let total_ticks = ft_to_u64(kernel).saturating_add(ft_to_u64(user));
+        Some(CpuSample {
+            idle: idle_ticks,
+            total: total_ticks,
+        })
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "windows")))]
 fn read_linux_cpu_sample() -> Option<CpuSample> {
     None
 }
@@ -159,7 +185,25 @@ fn read_linux_ram_usage() -> (f32, u64, u64) {
     (0.0, 0, 0)
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(target_os = "windows")]
+fn read_linux_ram_usage() -> (f32, u64, u64) {
+    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+
+    unsafe {
+        let mut mem: MEMORYSTATUSEX = std::mem::zeroed();
+        mem.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
+        if GlobalMemoryStatusEx(&mut mem) == 0 || mem.ullTotalPhys == 0 {
+            return (0.0, 0, 0);
+        }
+        let total = mem.ullTotalPhys;
+        let used = total.saturating_sub(mem.ullAvailPhys);
+        let pct = ((used as f64 / total as f64) * 100.0).clamp(0.0, 100.0) as f32;
+        let mb = 1024 * 1024;
+        (pct, used / mb, total / mb)
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "windows")))]
 fn read_linux_ram_usage() -> (f32, u64, u64) {
     (0.0, 0, 0)
 }
