@@ -16,6 +16,8 @@ export const SettingsPanel: React.FC<Props> = ({ settings, onSave }) => {
   const [localRoutaUrl, setLocalRoutaUrl] = useState(settings.local_routa_url);
   const [localRoutaBinary, setLocalRoutaBinary] = useState(settings.local_routa_binary);
   const [hostedLlmModel, setHostedLlmModel] = useState(settings.hosted_llm_model);
+  const [emailFinalResults, setEmailFinalResults] = useState(settings.email_final_results);
+  const [notificationEmail, setNotificationEmail] = useState(settings.notification_email);
   const [saving, setSaving] = useState(false);
 
   useEffect(() => {
@@ -27,6 +29,8 @@ export const SettingsPanel: React.FC<Props> = ({ settings, onSave }) => {
     setLocalRoutaUrl(settings.local_routa_url);
     setLocalRoutaBinary(settings.local_routa_binary);
     setHostedLlmModel(settings.hosted_llm_model);
+    setEmailFinalResults(settings.email_final_results);
+    setNotificationEmail(settings.notification_email);
   }, [settings]);
 
   const handleSubmit = async (e: React.FormEvent) => {
@@ -49,6 +53,8 @@ export const SettingsPanel: React.FC<Props> = ({ settings, onSave }) => {
         local_routa_url: localRoutaUrl.trim() || 'http://127.0.0.1:3210',
         local_routa_binary: localRoutaBinary.trim(),
         hosted_llm_model: hostedLlmModel.trim() || 'nefertiti-no-logs',
+        email_final_results: emailFinalResults,
+        notification_email: notificationEmail.trim(),
       });
     } finally {
       setSaving(false);
@@ -110,6 +116,43 @@ export const SettingsPanel: React.FC<Props> = ({ settings, onSave }) => {
             <span>Security Check Interval (seconds)</span>
             <input type="number" min={15} value={scanInterval} onChange={(e) => setScanInterval(Number(e.target.value))} />
           </label>
+        </div>
+
+        {/* Optional Final-Result Email Delivery */}
+        <div
+          style={{
+            padding: '0.85rem',
+            borderRadius: '0.65rem',
+            background: '#0d111b',
+            border: '1px solid rgba(148,163,184,0.18)',
+            display: 'flex',
+            flexDirection: 'column',
+            gap: '0.6rem',
+          }}
+        >
+          <label style={{ display: 'flex', alignItems: 'center', gap: '0.55rem', cursor: 'pointer', fontSize: '0.83rem', color: '#f8fafc', fontWeight: 600 }}>
+            <input
+              type="checkbox"
+              checked={emailFinalResults}
+              onChange={(e) => setEmailFinalResults(e.target.checked)}
+              style={{ width: '16px', height: '16px', accentColor: '#c0fd12' }}
+            />
+            <span>Email me the final result when a Cloud Plan job finishes</span>
+          </label>
+          <div style={{ fontSize: '0.76rem', color: '#94a3b8' }}>
+            Only the final completed summary is emailed — never individual task updates, and your email is never saved on the server.
+          </div>
+          {emailFinalResults && (
+            <label style={{ display: 'flex', flexDirection: 'column', gap: '0.3rem', fontSize: '0.8rem', color: '#cbd5e1', maxWidth: '380px' }}>
+              <span>Recipient Email Address</span>
+              <input
+                type="text"
+                value={notificationEmail}
+                onChange={(e) => setNotificationEmail(e.target.value)}
+                placeholder="you@example.com"
+              />
+            </label>
+          )}
         </div>
 
         <label style={{ display: 'flex', flexDirection: 'column', gap: '0.3rem', fontSize: '0.8rem', color: '#cbd5e1' }}>

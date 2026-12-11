@@ -101,6 +101,22 @@ impl HiveBridgeState {
             )
         }
     }
+
+    pub fn effective_chat_url(&self, custom_llm_url: &str) -> String {
+        let trimmed = custom_llm_url.trim().trim_end_matches('/');
+        if !trimmed.is_empty() {
+            trimmed.to_string()
+        } else {
+            format!("{}/api/pq/chat", self.backend_url.trim_end_matches('/'))
+        }
+    }
+
+    pub fn effective_email_url(&self) -> String {
+        format!(
+            "{}/api/pq/email/final-result",
+            self.backend_url.trim_end_matches('/')
+        )
+    }
 }
 
 pub fn mark_synced(state: &mut HiveBridgeState) {
@@ -514,6 +530,8 @@ pub async fn poll_fifo_job_status(
             response: None,
             error: Some("Cloud task result already collected or expired.".to_string()),
             user_data_purged: true,
+            is_final_job_result: false,
+            email_sent: false,
         });
     }
 
@@ -555,7 +573,153 @@ pub async fn poll_fifo_job_status(
         response,
         error,
         user_data_purged: purged,
+        is_final_job_result: false,
+        email_sent: false,
     })
+}
+
+/// Merges multiple completed step results from a single multi-card job into ONE clean,
+/// cohesive final answer via the ephemeral No-Logs Cloud AI (falling back cleanly to a
+/// structured Markdown merge locally if the synthesis call is unavailable).
+#[allow(clippy::too_many_arguments)]
+pub async fn synthesize_final_job_result(
+    client: &reqwest::Client,
+    chat_url: &str,
+    model: &str,
+    auth_token: &str,
+    auth_mode: &str,
+    pq_session: Option<&PqSession>,
+    original_goal: &str,
+    step_outputs: &[(String, String)],
+) -> String {
+    let mut fallback = String::new();
+    let mut compiled = String::new();
+    for (idx, (title, body)) in step_outputs.iter().enumerate() {
+        let trimmed = body.trim();
+        fallback.push_str(&format!("#### {}. {}\n\n{}\n\n", idx + 1, title, trimmed));
+        compiled.push_str(&format!("--- Step {}: {} ---\n{}\n\n", idx + 1, title, trimmed));
+    }
+
+    if step_outputs.len() <= 1 {
+        return step_outputs
+            .first()
+            .map(|(_, b)| b.trim().to_string())
+            .unwrap_or_else(|| "Job completed.".to_string());
+    }
+
+    let synthesis_prompt = format!(
+        "The user's original goal was:\n{}\n\nAll {} task steps have now finished. Below are the completed step outputs:\n\n{}\nCombine these into ONE clear, well-structured final response in Markdown that directly answers the user's original goal. Do not repeat raw step boilerplate or mention internal task cards.",
+        original_goal,
+        step_outputs.len(),
+        compiled
+    );
+
+    let plain_payload = json!({
+        "model": model,
+        "messages": [
+            {
+                "role": "system",
+                "content": "You produce a single, polished, final answer for the user by synthesizing completed work cleanly in Markdown."
+            },
+            {
+                "role": "user",
+                "content": synthesis_prompt
+            }
+        ],
+        "temperature": 0.2
+    });
+
+    let wire_payload = match pq_session {
+        Some(sess) => match encrypt_pq_envelope(sess, &plain_payload) {
+            Ok(env) => env,
+            Err(_) => return fallback.trim().to_string(),
+        },
+        None => plain_payload,
+    };
+
+    if let Ok(resp) = attach_auth_headers(client.post(chat_url), auth_token, auth_mode, pq_session)
+        .json(&wire_payload)
+        .timeout(Duration::from_secs(45))
+        .send()
+        .await
+    {
+        if resp.status().is_success() {
+            if let Ok(raw_body) = resp.json::<Value>().await {
+                let body = match pq_session {
+                    Some(sess) => decrypt_pq_response(sess, &raw_body).unwrap_or(raw_body),
+                    None => raw_body,
+                };
+                if let Some(reply) = body
+                    .get("response")
+                    .and_then(|v| v.as_str())
+                    .or_else(|| {
+                        body.get("choices")
+                            .and_then(|c| c.get(0))
+                            .and_then(|c| c.get("message"))
+                            .and_then(|m| m.get("content"))
+                            .and_then(|v| v.as_str())
+                    })
+                {
+                    let clean = reply.trim();
+                    if !clean.is_empty() {
+                        return clean.to_string();
+                    }
+                }
+            }
+        }
+    }
+
+    fallback.trim().to_string()
+}
+
+/// Sends ONLY the final completed job result to the user's opted-in email address via the
+/// encrypted ephemeral backend endpoint (`/api/pq/email/final-result`).
+#[allow(clippy::too_many_arguments)]
+pub async fn send_final_result_email(
+    client: &reqwest::Client,
+    email_url: &str,
+    auth_token: &str,
+    auth_mode: &str,
+    pq_session: Option<&PqSession>,
+    recipient_email: &str,
+    task_title: &str,
+    final_result: &str,
+    completed_steps: &[String],
+) -> Result<bool, String> {
+    let clean_email = recipient_email.trim();
+    if clean_email.is_empty() || !clean_email.contains('@') || !clean_email.contains('.') {
+        return Err("Invalid notification email address.".to_string());
+    }
+
+    let plain_payload = json!({
+        "recipient_email": clean_email,
+        "task_title": task_title,
+        "final_result": final_result,
+        "completed_steps": completed_steps,
+    });
+    let wire_payload = match pq_session {
+        Some(sess) => encrypt_pq_envelope(sess, &plain_payload)?,
+        None => plain_payload,
+    };
+
+    let resp = attach_auth_headers(client.post(email_url), auth_token, auth_mode, pq_session)
+        .json(&wire_payload)
+        .timeout(Duration::from_secs(20))
+        .send()
+        .await
+        .map_err(|e| format!("Failed to reach email delivery service: {}", e))?;
+
+    let status = resp.status();
+    let text = resp.text().await.unwrap_or_default();
+    if !status.is_success() {
+        return Err(unwrap_error_body(status.as_u16(), &text));
+    }
+    let raw_body: Value = serde_json::from_str(&text).unwrap_or_else(|_| json!({}));
+    let body = match pq_session {
+        Some(sess) => decrypt_pq_response(sess, &raw_body).unwrap_or(raw_body),
+        None => raw_body,
+    };
+    Ok(body.get("sent").and_then(|v| v.as_bool()).unwrap_or(true))
 }
 
 pub async fn fetch_overview_from_hive(

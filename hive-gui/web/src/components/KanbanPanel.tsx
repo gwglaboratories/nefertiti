@@ -35,6 +35,7 @@ export const KanbanPanel: React.FC<Props> = ({ hiveStatus, onNavigate }) => {
   const [newDesc, setNewDesc] = useState('');
   const [newCol, setNewCol] = useState('backlog');
   const [notice, setNotice] = useState<string | null>(null);
+  const [noticeHasFinalChat, setNoticeHasFinalChat] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [viewingCard, setViewingCard] = useState<KanbanCard | null>(null);
 
@@ -44,9 +45,18 @@ export const KanbanPanel: React.FC<Props> = ({ hiveStatus, onNavigate }) => {
     try {
       if (alsoPollCloud) {
         const updates = await SecurityBridge.kanbanPollCloudJobs().catch(() => []);
-        const done = updates.find((u) => u.status === 'completed');
-        if (done) {
-          setNotice(`Cloud task finished: "${done.card_title}" — moved to Done.`);
+        const finalDone = updates.find((u) => u.status === 'completed' && u.is_final_job_result);
+        const stepDone = updates.find((u) => u.status === 'completed' && !u.is_final_job_result);
+        if (finalDone) {
+          setNotice(
+            `All tasks completed for "${finalDone.card_title}" — final results posted to Chat${finalDone.email_sent ? ' and emailed' : ''}.`
+          );
+          setNoticeHasFinalChat(true);
+        } else if (stepDone) {
+          setNotice(
+            `Step completed: "${stepDone.card_title}" (moved to Done). Final results will post to Chat once all tasks finish.`
+          );
+          setNoticeHasFinalChat(false);
         }
       }
       const snap = await SecurityBridge.kanbanGetBoard();
@@ -69,7 +79,17 @@ export const KanbanPanel: React.FC<Props> = ({ hiveStatus, onNavigate }) => {
     SecurityBridge.onCloudJobUpdated((upd) => {
       if (!active) return;
       if (upd.status === 'completed') {
-        setNotice(`Cloud task finished: "${upd.card_title}" — moved to Done.`);
+        if (upd.is_final_job_result) {
+          setNotice(
+            `All tasks completed for "${upd.card_title}" — final results posted to Chat${upd.email_sent ? ' and emailed' : ''}.`
+          );
+          setNoticeHasFinalChat(true);
+        } else {
+          setNotice(
+            `Step completed: "${upd.card_title}" (moved to Done). Final results will post to Chat once all tasks finish.`
+          );
+          setNoticeHasFinalChat(false);
+        }
       } else if (upd.status === 'failed' || upd.status === 'paused') {
         setError(`Cloud task needs attention ("${upd.card_title}"): ${upd.error ?? 'Stopped before completion.'}`);
       }
@@ -267,13 +287,13 @@ export const KanbanPanel: React.FC<Props> = ({ hiveStatus, onNavigate }) => {
           }}
         >
           <span>{notice}</span>
-          {notice.includes('moved to Done') && (
+          {noticeHasFinalChat && (
             <button
               className="btn btn-lime"
               style={{ padding: '0.28rem 0.65rem', fontSize: '0.74rem' }}
               onClick={() => onNavigate('chat')}
             >
-              <span>View in Chat</span>
+              <span>View Final Results in Chat</span>
             </button>
           )}
         </div>

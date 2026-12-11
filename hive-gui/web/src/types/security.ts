@@ -243,6 +243,8 @@ export interface AppSettings {
   hosted_llm_model: string;
   hosted_mcp_url: string;
   hosted_fifo_queue_url: string;
+  email_final_results: boolean;
+  notification_email: string;
 }
 
 export interface McpToolInfo {
@@ -278,6 +280,8 @@ export interface CloudJobUpdate {
   response: string | null;
   error: string | null;
   user_data_purged: boolean;
+  is_final_job_result: boolean;
+  email_sent: boolean;
 }
 
 export interface HiveConnectionStatus {

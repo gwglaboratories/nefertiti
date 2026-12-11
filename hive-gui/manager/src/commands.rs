@@ -1,8 +1,8 @@
 use crate::chat_router::route_chat_message;
 use crate::hive_bridge::{
     delegate_finding_to_hive, dispatch_card_to_fifo_queue, fetch_overview_from_hive, mark_synced,
-    poll_fifo_job_status, request_anonymous_trial_key, sync_hosted_mcp_capabilities,
-    HiveBridgeState,
+    poll_fifo_job_status, request_anonymous_trial_key, send_final_result_email,
+    sync_hosted_mcp_capabilities, synthesize_final_job_result, HiveBridgeState,
 };
 use crate::local_vault::LocalVault;
 use crate::models::{
@@ -32,6 +32,49 @@ pub struct ActiveCloudJob {
     pub card_title: String,
 }
 
+/// Tracks a multi-card planned goal so Chat & Email ONLY receive ONE synthesized final result
+/// once the entirety of the job has completed (no per-task chatter).
+#[derive(Debug, Clone)]
+pub struct TrackedGoal {
+    pub goal_id: String,
+    pub goal_summary: String,
+    pub original_prompt: String,
+    pub card_ids: Vec<String>,
+    pub card_titles: HashMap<String, String>,
+    pub completed_results: HashMap<String, String>,
+    pub final_delivered: bool,
+}
+
+impl TrackedGoal {
+    pub fn record_step_result(&mut self, card_id: &str, result: String) -> bool {
+        if !self.card_ids.iter().any(|id| id == card_id) {
+            return false;
+        }
+        self.completed_results.insert(card_id.to_string(), result);
+        !self.final_delivered
+            && !self.card_ids.is_empty()
+            && self
+                .card_ids
+                .iter()
+                .all(|id| self.completed_results.contains_key(id))
+    }
+
+    pub fn ordered_step_outputs(&self) -> Vec<(String, String)> {
+        self.card_ids
+            .iter()
+            .filter_map(|id| {
+                let body = self.completed_results.get(id)?;
+                let title = self
+                    .card_titles
+                    .get(id)
+                    .cloned()
+                    .unwrap_or_else(|| "Task Step".to_string());
+                Some((title, body.clone()))
+            })
+            .collect()
+    }
+}
+
 pub struct ManagerState {
     pub settings: RwLock<AppSettings>,
     pub hive: RwLock<HiveBridgeState>,
@@ -43,6 +86,7 @@ pub struct ManagerState {
     pub resource_monitor: RwLock<ResourceMonitor>,
     pub chat_history: RwLock<Vec<ChatMessage>>,
     pub committed_goal_ids: RwLock<HashSet<String>>,
+    pub tracked_goals: RwLock<HashMap<String, TrackedGoal>>,
     pub active_cloud_jobs: RwLock<HashMap<String, ActiveCloudJob>>,
     pub cloud_job_results: RwLock<HashMap<String, String>>,
     pub http_client: reqwest::Client,
@@ -72,6 +116,7 @@ impl ManagerState {
             resource_monitor: RwLock::new(ResourceMonitor::new()),
             chat_history: RwLock::new(Vec::new()),
             committed_goal_ids: RwLock::new(HashSet::new()),
+            tracked_goals: RwLock::new(HashMap::new()),
             active_cloud_jobs: RwLock::new(HashMap::new()),
             cloud_job_results: RwLock::new(HashMap::new()),
             http_client: reqwest::Client::new(),
@@ -364,6 +409,14 @@ pub async fn kanban_delete_card(
     state: State<'_, SharedManagerState>,
     card_id: String,
 ) -> Result<(), String> {
+    {
+        let mut goals = state.tracked_goals.write().await;
+        for g in goals.values_mut() {
+            g.card_ids.retain(|id| id != &card_id);
+            g.card_titles.remove(&card_id);
+            g.completed_results.remove(&card_id);
+        }
+    }
     let mut guard = state.routa.write().await;
     guard.delete_card(&state.http_client, &card_id).await
 }
@@ -388,6 +441,26 @@ pub async fn kanban_commit_goal(
 
     match created {
         Ok(cards) => {
+            // Register this planned goal so Chat & Email only receive ONE final result
+            // when every card in the goal finishes.
+            let card_ids: Vec<String> = cards.iter().map(|c| c.id.clone()).collect();
+            let card_titles: HashMap<String, String> = cards
+                .iter()
+                .map(|c| (c.id.clone(), c.title.clone()))
+                .collect();
+            state.tracked_goals.write().await.insert(
+                goal.goal_id.clone(),
+                TrackedGoal {
+                    goal_id: goal.goal_id.clone(),
+                    goal_summary: goal.goal_summary.clone(),
+                    original_prompt: goal.original_prompt.clone(),
+                    card_ids,
+                    card_titles,
+                    completed_results: HashMap::new(),
+                    final_delivered: false,
+                },
+            );
+
             // Clear the pending proposal on the stored chat message so switching tabs never re-shows it
             let mut hist = state.chat_history.write().await;
             for m in hist.iter_mut() {
@@ -398,7 +471,7 @@ pub async fn kanban_commit_goal(
                 {
                     m.goal_proposal = None;
                     m.content = format!(
-                        "Added {} tasks to your Task Board ({}).",
+                        "Added {} tasks to your Task Board ({}). Once all steps finish in the cloud, I will post the final results here.",
                         cards.len(),
                         goal.goal_summary
                     );
@@ -504,12 +577,15 @@ pub async fn poll_active_cloud_jobs_inner(state: &SharedManagerState) -> Vec<Clo
         map.values().cloned().collect()
     };
 
-    let (connected, paid, status_url, token, auth_mode, pq_session) = {
+    let settings = state.settings.read().await.clone();
+    let (connected, paid, status_url, chat_url, email_url, token, auth_mode, pq_session) = {
         let guard = state.hive.read().await;
         (
             guard.connected,
             guard.paid_plan_enabled,
             guard.effective_fifo_status_url(),
+            guard.effective_chat_url(&settings.hosted_llm_api_url),
+            guard.effective_email_url(),
             guard.auth_token.clone(),
             guard.auth_mode.clone(),
             guard.pq.active_session(),
@@ -537,7 +613,7 @@ pub async fn poll_active_cloud_jobs_inner(state: &SharedManagerState) -> Vec<Clo
         )
         .await
         {
-            Ok(upd) => match upd.status.as_str() {
+            Ok(mut upd) => match upd.status.as_str() {
                 "completed" => {
                     let result_text = upd
                         .response
@@ -561,17 +637,107 @@ pub async fn poll_active_cloud_jobs_inner(state: &SharedManagerState) -> Vec<Clo
                             )
                             .await;
                     }
-                    state.chat_history.write().await.push(ChatMessage {
-                        id: Uuid::new_v4().to_string(),
-                        role: "assistant".to_string(),
-                        content: format!(
-                            "### Cloud Task Completed: {}\n\n{}",
-                            job.card_title, result_text
-                        ),
-                        timestamp: Utc::now().to_rfc3339(),
-                        route: "cloud_task_result".to_string(),
-                        goal_proposal: None,
-                    });
+
+                    // Check whether this card belongs to a multi-step planned goal.
+                    // Intermediate cards ONLY update the Task Board; Chat & Email receive
+                    // ONLY the single final result once the ENTIRE job is completed.
+                    let final_delivery: Option<(String, String, Vec<(String, String)>)> = {
+                        let mut goals = state.tracked_goals.write().await;
+                        let owner_goal_id = goals
+                            .iter()
+                            .find(|(_, g)| g.card_ids.iter().any(|id| id == &job.card_id))
+                            .map(|(gid, _)| gid.clone());
+
+                        if let Some(gid) = owner_goal_id {
+                            if let Some(g) = goals.get_mut(&gid) {
+                                if g.record_step_result(&job.card_id, result_text.clone()) {
+                                    g.final_delivered = true;
+                                    Some((
+                                        g.goal_summary.clone(),
+                                        g.original_prompt.clone(),
+                                        g.ordered_step_outputs(),
+                                    ))
+                                } else {
+                                    None // Intermediate step finished — wait for remaining cards
+                                }
+                            } else {
+                                None
+                            }
+                        } else {
+                            // Standalone single-card job: completing this card completes the entire job
+                            Some((
+                                job.card_title.clone(),
+                                job.card_title.clone(),
+                                vec![(job.card_title.clone(), result_text.clone())],
+                            ))
+                        }
+                    };
+
+                    if let Some((goal_title, original_prompt, step_outputs)) = final_delivery {
+                        let final_body = if step_outputs.len() > 1 {
+                            synthesize_final_job_result(
+                                &state.http_client,
+                                &chat_url,
+                                &settings.hosted_llm_model,
+                                &tok,
+                                &auth_mode,
+                                pq_session.as_ref(),
+                                &original_prompt,
+                                &step_outputs,
+                            )
+                            .await
+                        } else {
+                            step_outputs
+                                .first()
+                                .map(|(_, b)| b.clone())
+                                .unwrap_or_else(|| result_text.clone())
+                        };
+
+                        let mut email_sent = false;
+                        if settings.email_final_results
+                            && !settings.notification_email.trim().is_empty()
+                        {
+                            let step_titles: Vec<String> =
+                                step_outputs.iter().map(|(t, _)| t.clone()).collect();
+                            if let Ok(true) = send_final_result_email(
+                                &state.http_client,
+                                &email_url,
+                                &tok,
+                                &auth_mode,
+                                pq_session.as_ref(),
+                                &settings.notification_email,
+                                &goal_title,
+                                &final_body,
+                                &step_titles,
+                            )
+                            .await
+                            {
+                                email_sent = true;
+                            }
+                        }
+
+                        let email_footer = if email_sent {
+                            "\n\n---\n*A copy of this final result was also emailed to your configured notification address.*"
+                        } else {
+                            ""
+                        };
+
+                        state.chat_history.write().await.push(ChatMessage {
+                            id: Uuid::new_v4().to_string(),
+                            role: "assistant".to_string(),
+                            content: format!(
+                                "### Final Results: {}\n\n{}{}",
+                                goal_title, final_body, email_footer
+                            ),
+                            timestamp: Utc::now().to_rfc3339(),
+                            route: "cloud_final_result".to_string(),
+                            goal_proposal: None,
+                        });
+                        upd.is_final_job_result = true;
+                        upd.email_sent = email_sent;
+                        upd.card_title = goal_title;
+                    }
+
                     state.active_cloud_jobs.write().await.remove(&job.job_id);
                     updates.push(upd);
                 }
@@ -599,17 +765,28 @@ pub async fn poll_active_cloud_jobs_inner(state: &SharedManagerState) -> Vec<Clo
                             )
                             .await;
                     }
-                    state.chat_history.write().await.push(ChatMessage {
-                        id: Uuid::new_v4().to_string(),
-                        role: "assistant".to_string(),
-                        content: format!(
-                            "### Cloud Task Needs Attention: {}\n\n{}",
-                            job.card_title, err_msg
-                        ),
-                        timestamp: Utc::now().to_rfc3339(),
-                        route: "cloud_task_error".to_string(),
-                        goal_proposal: None,
-                    });
+                    // Only surface errors to Chat for standalone 1-card jobs; multi-step jobs
+                    // surface step errors cleanly on the Task Board Review column.
+                    let is_part_of_multi_goal = state
+                        .tracked_goals
+                        .read()
+                        .await
+                        .values()
+                        .any(|g| g.card_ids.len() > 1 && g.card_ids.iter().any(|id| id == &job.card_id));
+                    if !is_part_of_multi_goal {
+                        state.chat_history.write().await.push(ChatMessage {
+                            id: Uuid::new_v4().to_string(),
+                            role: "assistant".to_string(),
+                            content: format!(
+                                "### Cloud Job Needs Attention: {}\n\n{}",
+                                job.card_title, err_msg
+                            ),
+                            timestamp: Utc::now().to_rfc3339(),
+                            route: "cloud_task_error".to_string(),
+                            goal_proposal: None,
+                        });
+                        upd.is_final_job_result = true;
+                    }
                     state.active_cloud_jobs.write().await.remove(&job.job_id);
                     updates.push(upd);
                 }
@@ -1059,4 +1236,39 @@ pub async fn delegate_remediation_to_hive(
     let mut guard = state.hive.write().await;
     mark_synced(&mut guard);
     Ok(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_tracked_goal_only_triggers_final_delivery_when_all_cards_complete() {
+        let mut titles = HashMap::new();
+        titles.insert("c1".to_string(), "Step 1".to_string());
+        titles.insert("c2".to_string(), "Step 2".to_string());
+        titles.insert("c3".to_string(), "Step 3".to_string());
+
+        let mut goal = TrackedGoal {
+            goal_id: "g-1".to_string(),
+            goal_summary: "Research quantum computing".to_string(),
+            original_prompt: "Research quantum computing advances".to_string(),
+            card_ids: vec!["c1".to_string(), "c2".to_string(), "c3".to_string()],
+            card_titles: titles,
+            completed_results: HashMap::new(),
+            final_delivered: false,
+        };
+
+        assert!(!goal.record_step_result("c1", "Output 1".to_string()));
+        assert!(!goal.record_step_result("c2", "Output 2".to_string()));
+        assert!(goal.record_step_result("c3", "Output 3".to_string()));
+
+        let ordered = goal.ordered_step_outputs();
+        assert_eq!(ordered.len(), 3);
+        assert_eq!(ordered[0], ("Step 1".to_string(), "Output 1".to_string()));
+        assert_eq!(ordered[2], ("Step 3".to_string(), "Output 3".to_string()));
+
+        goal.final_delivered = true;
+        assert!(!goal.record_step_result("c3", "Output 3 duplicate".to_string()));
+    }
 }

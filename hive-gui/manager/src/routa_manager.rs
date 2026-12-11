@@ -670,10 +670,12 @@ pub fn build_goal_confirmation(prompt: &str) -> GoalConfirmationRequest {
             labels: vec!["execution".to_string(), "hive-goal".to_string()],
         });
         steps.push(GoalPlanStep {
-            title: "Audit & Verify Deliverables".to_string(),
-            description: "Run local verification checks and return concise results & artifacts."
-                .to_string(),
-            labels: vec!["verification".to_string()],
+            title: format!("Review & Summarize: {}", truncate_chars(clean, 44)),
+            description: format!(
+                "Verify key facts, identify gaps or risks, and produce a concise final summary for: {}",
+                clean
+            ),
+            labels: vec!["verification".to_string(), "hive-goal".to_string()],
         });
     }
 

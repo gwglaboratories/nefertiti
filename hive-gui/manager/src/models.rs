@@ -326,6 +326,11 @@ pub struct AppSettings {
     pub hosted_llm_model: String,
     pub hosted_mcp_url: String,
     pub hosted_fifo_queue_url: String,
+    // Optional final-result email delivery (strictly opt-in, final job summary only)
+    #[serde(default)]
+    pub email_final_results: bool,
+    #[serde(default)]
+    pub notification_email: String,
 }
 
 impl Default for AppSettings {
@@ -345,6 +350,8 @@ impl Default for AppSettings {
             hosted_llm_model: "nefertiti-no-logs".to_string(),
             hosted_mcp_url: String::new(),
             hosted_fifo_queue_url: String::new(),
+            email_final_results: false,
+            notification_email: String::new(),
         }
     }
 }
@@ -386,6 +393,10 @@ pub struct CloudJobUpdate {
     pub response: Option<String>,
     pub error: Option<String>,
     pub user_data_purged: bool,
+    #[serde(default)]
+    pub is_final_job_result: bool,
+    #[serde(default)]
+    pub email_sent: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

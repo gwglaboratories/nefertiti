@@ -50,6 +50,8 @@ const DEFAULT_SETTINGS: AppSettings = {
   hosted_llm_model: 'nefertiti-no-logs',
   hosted_mcp_url: '',
   hosted_fifo_queue_url: '',
+  email_final_results: false,
+  notification_email: '',
 };
 
 const DEFAULT_HIVE_STATUS: HiveConnectionStatus = {
@@ -180,7 +182,7 @@ export const App: React.FC = () => {
       );
       unlisteners.push(
         await SecurityBridge.onCloudJobUpdated((upd) => {
-          if (upd.status === 'completed' || upd.status === 'failed' || upd.status === 'paused') {
+          if (upd.is_final_job_result) {
             setUnreadChatResults((prev) => prev + 1);
           }
         })

@@ -55,8 +55,8 @@ export const ChatPanel: React.FC<Props> = ({
 
     refreshHistory();
 
-    SecurityBridge.onCloudJobUpdated(() => {
-      if (active) refreshHistory();
+    SecurityBridge.onCloudJobUpdated((upd) => {
+      if (active && upd.is_final_job_result) refreshHistory();
     })
       .then((fn) => {
         if (active) {
@@ -224,7 +224,7 @@ export const ChatPanel: React.FC<Props> = ({
                 >
                   <strong style={{ color: isUser ? '#c0fd12' : '#38bdf8', display: 'flex', alignItems: 'center', gap: '0.45rem' }}>
                     <span>{isUser ? 'You' : 'NefertitiAI'}</span>
-                    {m.route === 'cloud_task_result' && (
+                    {(m.route === 'cloud_final_result' || m.route === 'cloud_task_result') && (
                       <span
                         className="pill"
                         style={{
@@ -234,7 +234,7 @@ export const ChatPanel: React.FC<Props> = ({
                           color: '#6ee7b7',
                         }}
                       >
-                        Cloud Task Result
+                        Final Result
                       </span>
                     )}
                     {m.route === 'cloud_task_error' && (

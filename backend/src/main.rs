@@ -1591,6 +1591,108 @@ async fn pq_fifo_status_handler(
     }
 }
 
+// POST /api/pq/email/final-result — Ephemeral encrypted final-job email dispatch (zero logs/DB retention)
+async fn pq_email_final_result_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(raw_val): Json<Value>,
+) -> impl IntoResponse {
+    if let Err(err_resp) = verify_pq_paid_auth(&headers, &state) {
+        return err_resp;
+    }
+
+    let fallback_sid = extract_mlkem_header_session(&headers);
+    let (payload, ss): (Value, [u8; 32]) =
+        match decrypt_mlkem_required(&state, &raw_val, fallback_sid).await {
+            Ok(v) => v,
+            Err((code, msg)) => return (code, Json(json!({ "error": msg }))),
+        };
+
+    let recipient = payload
+        .get("recipient_email")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .unwrap_or("");
+    let task_title = payload
+        .get("task_title")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("Completed Nefertiti Job");
+    let final_result = payload
+        .get("final_result")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .unwrap_or("");
+    let completed_steps: Vec<String> = payload
+        .get("completed_steps")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|x| x.as_str().map(|s| s.trim().to_string()))
+                .filter(|s| !s.is_empty())
+                .take(24)
+                .collect()
+        })
+        .unwrap_or_default();
+
+    if recipient.is_empty() || !recipient.contains('@') || !recipient.contains('.') {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(format_mlkem_response_with_key(
+                json!({ "error": "Invalid recipient email address" }),
+                &ss,
+            )),
+        );
+    }
+    if final_result.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(format_mlkem_response_with_key(
+                json!({ "error": "Missing final_result content" }),
+                &ss,
+            )),
+        );
+    }
+
+    let summary_preview: String = final_result.chars().take(600).collect();
+    match send_task_deliverables_email(
+        recipient,
+        "Nefertiti User",
+        task_title,
+        &[],
+        &completed_steps,
+        &[],
+        &summary_preview,
+        Some(final_result),
+        None,
+        None,
+        &state.aws_region,
+        &state.aws_ses_from_email,
+        &state.http_client,
+    )
+    .await
+    {
+        Ok(outcome) => (
+            StatusCode::OK,
+            Json(format_mlkem_response_with_key(
+                json!({
+                    "sent": outcome.sent,
+                    "ephemeral_purged": true
+                }),
+                &ss,
+            )),
+        ),
+        Err(err) => (
+            StatusCode::BAD_GATEWAY,
+            Json(format_mlkem_response_with_key(
+                json!({ "sent": false, "error": err }),
+                &ss,
+            )),
+        ),
+    }
+}
+
 // GET /ws/mlkem
 async fn ws_mlkem_handler(
     ws: WebSocketUpgrade,
@@ -2129,6 +2231,7 @@ async fn mlkem_required_handler() -> (StatusCode, Json<serde_json::Value>) {
         .route("/api/pq/mcp", post(pq_hosted_mcp_handler))
         .route("/api/pq/fifo/enqueue", post(pq_fifo_enqueue_handler))
         .route("/api/pq/fifo/status", post(pq_fifo_status_handler))
+        .route("/api/pq/email/final-result", post(pq_email_final_result_handler))
         .route("/api/public/beta-signup", post(beta_signup_handler))
         .route("/api/auth/register", post(register_handler))
         .route("/api/auth/login", post(login_handler))
