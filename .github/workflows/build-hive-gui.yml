@@ -1,4 +1,4 @@
-name: Build Nefertiti Hive GUI (Linux & Windows)
+name: Build Nefertiti Hive GUI (Linux, Windows & macOS)
 
 on:
   workflow_dispatch:
@@ -51,6 +51,18 @@ jobs:
             routa_pkg: routa-cli-windows-x64
             routa_bin: routa.exe
             bundles: nsis,msi
+          - platform: macos-arm64
+            os: macos-14
+            target_triple: aarch64-apple-darwin
+            routa_pkg: routa-cli-darwin-arm64
+            routa_bin: routa
+            bundles: dmg,app
+          - platform: macos-x64
+            os: macos-14
+            target_triple: x86_64-apple-darwin
+            routa_pkg: routa-cli-darwin-x64
+            routa_bin: routa
+            bundles: dmg,app
 
     steps:
       - name: Checkout repository
@@ -77,11 +89,14 @@ jobs:
 
       - name: Setup Rust stable toolchain
         uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target_triple }}
 
       - name: Cache Cargo dependencies
         uses: Swatinem/rust-cache@v2
         with:
           workspaces: "hive-gui/manager -> target"
+          key: ${{ matrix.platform }}
 
       - name: Install Hive GUI web dependencies & build frontend
         working-directory: hive-gui/web
@@ -89,8 +104,8 @@ jobs:
           npm install
           npm run build
 
-      - name: Prepare bundled Routa sidecar & resources (Linux)
-        if: matrix.platform == 'linux-x64'
+      - name: Prepare bundled Routa sidecar & resources (Linux & macOS)
+        if: matrix.platform != 'windows-x64'
         shell: bash
         run: |
           set -euo pipefail
@@ -98,9 +113,9 @@ jobs:
                    hive-gui/manager/resources/routa-frontend \
                    hive-gui/manager/resources/routa-flows
 
-          # Fetch platform-native compiled routa binary
+          # Fetch platform-native compiled routa binary (--force allows fetching x64 Darwin pkg on arm64 macOS runner)
           TMP_ROUTA="$(mktemp -d)"
-          npm --prefix "${TMP_ROUTA}" install --no-save "${{ matrix.routa_pkg }}@${ROUTA_VERSION}"
+          npm --prefix "${TMP_ROUTA}" install --no-save --force "${{ matrix.routa_pkg }}@${ROUTA_VERSION}"
           SRC_BIN="${TMP_ROUTA}/node_modules/${{ matrix.routa_pkg }}/vendor/${{ matrix.routa_bin }}"
           test -f "${SRC_BIN}"
           cp "${SRC_BIN}" "hive-gui/manager/binaries/routa-${{ matrix.target_triple }}"
@@ -152,9 +167,15 @@ jobs:
           }
           Get-Item $destBin
 
-      - name: Run Rust unit tests
+      - name: Run Rust unit tests (native host)
+        if: matrix.platform != 'macos-x64'
         working-directory: hive-gui/manager
         run: cargo test
+
+      - name: Type-check Rust cross-target (macOS x64)
+        if: matrix.platform == 'macos-x64'
+        working-directory: hive-gui/manager
+        run: cargo check --target "${{ matrix.target_triple }}"
 
       - name: Build Tauri installers (Linux .deb & .AppImage)
         if: matrix.platform == 'linux-x64'
@@ -170,6 +191,14 @@ jobs:
         shell: pwsh
         run: |
           ..\web\node_modules\.bin\tauri.cmd build --bundles "${{ matrix.bundles }}"
+
+      - name: Build Tauri installers (macOS .dmg & .app)
+        if: startsWith(matrix.platform, 'macos-')
+        working-directory: hive-gui/manager
+        env:
+          CI: "true"
+        run: |
+          ../web/node_modules/.bin/tauri build --target "${{ matrix.target_triple }}" --bundles "${{ matrix.bundles }}"
 
       - name: Collect distributables & SHA-256 checksums (Linux)
         if: matrix.platform == 'linux-x64'
@@ -201,6 +230,24 @@ jobs:
           $hashes | Out-File -Encoding ascii "dist-artifacts\windows-x64\SHA256SUMS-windows-x64.txt"
           Get-ChildItem "dist-artifacts\windows-x64"
           Get-Content "dist-artifacts\windows-x64\SHA256SUMS-windows-x64.txt"
+
+      - name: Collect distributables & SHA-256 checksums (macOS)
+        if: startsWith(matrix.platform, 'macos-')
+        shell: bash
+        run: |
+          set -euo pipefail
+          OUT="dist-artifacts/${{ matrix.platform }}"
+          BUNDLE_BASE="hive-gui/manager/target/${{ matrix.target_triple }}/release/bundle"
+          mkdir -p "${OUT}"
+
+          cp "${BUNDLE_BASE}"/dmg/*.dmg "${OUT}/" || true
+          if [ -d "${BUNDLE_BASE}/macos" ]; then
+            (cd "${BUNDLE_BASE}/macos" && tar -czf "${GITHUB_WORKSPACE}/${OUT}/nefertiti-hive-gui-${{ matrix.platform }}.app.tar.gz" *.app)
+          fi
+
+          (cd "${OUT}" && shasum -a 256 * > "SHA256SUMS-${{ matrix.platform }}.txt")
+          ls -lh "${OUT}/"
+          cat "${OUT}/SHA256SUMS-${{ matrix.platform }}.txt"
 
       - name: Upload build artifacts
         uses: actions/upload-artifact@v4
@@ -255,8 +302,10 @@ jobs:
             ## NefertitiAI Desktop — Unified Hive GUI & Network Security Monitor
 
             ### Downloads
-            - **Linux (Ubuntu / Debian):** Download the `.deb` installer (`sudo apt install "./Nefertiti Hive GUI_0.1.0_amd64.deb"`) or portable `.AppImage`
+            - **Linux (Ubuntu / Debian x64):** Download the `.deb` installer (`sudo apt install "./Nefertiti Hive GUI_0.1.0_amd64.deb"`) or portable `.AppImage`
             - **Windows (x64):** Download the `-setup.exe` install wizard or `.msi` installer
+            - **macOS (Apple Silicon M1–M4):** Download the `aarch64.dmg` installer (or `macos-arm64.app.tar.gz`)
+            - **macOS (Intel x64):** Download the `x64.dmg` installer (or `macos-x64.app.tar.gz`)
             - **Verification:** Checksums included in `SHA256SUMS.txt`
 
             Includes the bundled native `routa` sidecar, Auditable Network Packet Monitor (`Ctrl+F` + scrollbar), Local Encrypted Credential Vault (with pre-built Subscription Product Key container), Offline-by-Default Chat, Kanban Board, and ML-KEM-768 Post-Quantum Paid Bridge.
