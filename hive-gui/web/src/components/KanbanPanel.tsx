@@ -1,6 +1,4 @@
 import React, { useCallback, useEffect, useState } from 'react';
-import ReactMarkdown from 'react-markdown';
-import remarkGfm from 'remark-gfm';
 import {
   ArrowLeft,
   ArrowRight,
@@ -13,6 +11,7 @@ import {
   Trash2,
   X,
 } from 'lucide-react';
+import { SafeMarkdown } from './SafeMarkdown';
 import { isTauriRuntime, SecurityBridge } from '../services/tauri';
 import type {
   AppTab,
@@ -558,7 +557,7 @@ export const KanbanPanel: React.FC<Props> = ({ hiveStatus, onNavigate }) => {
               </button>
             </div>
             <div
-              className="packet-scroll chat-markdown"
+              className="packet-scroll"
               style={{
                 flex: 1,
                 padding: '0.9rem 1rem',
@@ -567,16 +566,7 @@ export const KanbanPanel: React.FC<Props> = ({ hiveStatus, onNavigate }) => {
                 border: '1px solid rgba(148,163,184,0.16)',
               }}
             >
-              <ReactMarkdown
-                remarkPlugins={[remarkGfm]}
-                components={{
-                  a: ({ ...props }) => (
-                    <a {...props} target="_blank" rel="noopener noreferrer" />
-                  ),
-                }}
-              >
-                {viewingCard.comment ?? ''}
-              </ReactMarkdown>
+              <SafeMarkdown content={viewingCard.comment ?? ''} />
             </div>
           </div>
         </div>

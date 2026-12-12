@@ -1,6 +1,4 @@
 import React, { useEffect, useRef, useState } from 'react';
-import ReactMarkdown from 'react-markdown';
-import remarkGfm from 'remark-gfm';
 import {
   CheckCircle2,
   KeyRound,
@@ -10,6 +8,7 @@ import {
   Sparkles,
   Trash2,
 } from 'lucide-react';
+import { SafeMarkdown } from './SafeMarkdown';
 import { isTauriRuntime, SecurityBridge } from '../services/tauri';
 import type {
   AppSettings,
@@ -74,7 +73,11 @@ export const ChatPanel: React.FC<Props> = ({
   }, []);
 
   useEffect(() => {
-    endRef.current?.scrollIntoView({ behavior: 'smooth' });
+    try {
+      endRef.current?.scrollIntoView({ behavior: 'smooth' });
+    } catch {
+      endRef.current?.scrollIntoView();
+    }
   }, [messages.length]);
 
   const send = async (forceHiveGoal: boolean) => {
@@ -259,18 +262,7 @@ export const ChatPanel: React.FC<Props> = ({
                     {m.content}
                   </div>
                 ) : (
-                  <div className="chat-markdown">
-                    <ReactMarkdown
-                      remarkPlugins={[remarkGfm]}
-                      components={{
-                        a: ({ ...props }) => (
-                          <a {...props} target="_blank" rel="noopener noreferrer" />
-                        ),
-                      }}
-                    >
-                      {m.content}
-                    </ReactMarkdown>
-                  </div>
+                  <SafeMarkdown content={m.content} />
                 )}
 
                 {/* Queen Goal Confirmation Card */}
