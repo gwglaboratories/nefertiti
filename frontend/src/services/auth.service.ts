@@ -3,6 +3,12 @@ import { MlkemService, MlkemApiError } from './mlkem.service';
 import { CredentialStorageService } from './credentialStorage.service';
 import { clearSensitiveBrowserStorage } from '../utils/security';
 
+export interface RegistrationConsent {
+  age_confirmed: boolean;
+  accepted_privacy_policy: boolean;
+  accepted_terms: boolean;
+}
+
 const API_URL = import.meta.env.VITE_API_URL ?? '';
 
 export class AuthService {
@@ -67,7 +73,14 @@ export class AuthService {
     clearSensitiveBrowserStorage();
   }
 
-  static async register(username: string, email: string, password: string, fullName?: string, invitationCode?: string): Promise<RegisterResponse> {
+  static async register(
+    username: string,
+    email: string,
+    password: string,
+    fullName?: string,
+    invitationCode?: string,
+    consent?: RegistrationConsent
+  ): Promise<RegisterResponse> {
     try {
       const data: any = await MlkemService.sendEncryptedApiRequest('/api/auth/register', {
         username,
@@ -75,6 +88,9 @@ export class AuthService {
         password,
         full_name: fullName,
         invitation_code: invitationCode || undefined,
+        age_confirmed: consent?.age_confirmed ?? false,
+        accepted_privacy_policy: consent?.accepted_privacy_policy ?? false,
+        accepted_terms: consent?.accepted_terms ?? false,
       });
 
       if (data.verification_required) {
@@ -112,11 +128,18 @@ export class AuthService {
     }
   }
 
-  static async googleLogin(credential: string, invitationCode?: string): Promise<AuthResponse> {
+  static async googleLogin(
+    credential: string,
+    invitationCode?: string,
+    consent?: RegistrationConsent
+  ): Promise<AuthResponse> {
     try {
       const data: AuthResponse = await MlkemService.sendEncryptedApiRequest('/api/auth/google', {
         credential,
         invitation_code: invitationCode || undefined,
+        age_confirmed: consent?.age_confirmed ?? false,
+        accepted_privacy_policy: consent?.accepted_privacy_policy ?? false,
+        accepted_terms: consent?.accepted_terms ?? false,
       });
 
       if (!data.token) {
@@ -133,7 +156,15 @@ export class AuthService {
         if (errData.error === 'invitation_required') {
           const inviteErr = new Error(errData.message || 'Beta invitation code required for Google signup.');
           (inviteErr as any).invitationRequired = true;
+          (inviteErr as any).consentRequired = Boolean(errData.consent_required);
           throw inviteErr;
+        }
+        if (errData.error === 'consent_required') {
+          const consentErr = new Error(
+            errData.message || 'You must confirm that you are 18+ and accept our Privacy Policy and Terms of Service.'
+          );
+          (consentErr as any).consentRequired = true;
+          throw consentErr;
         }
         throw new Error(errData.error || err.message || 'Google login failed.');
       }

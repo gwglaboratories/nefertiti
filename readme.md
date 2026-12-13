@@ -4,7 +4,7 @@
 
 Licensed under AGPLv3, you can download and utilize every part of the system for free. Should you want to speed up processing, you can upgrade to our paid plan (when available) to run high-computational tasks ephemerally on our servers. Look at the graph below to see how the paid plan divides up the work while keeping all your personal data stored locally.
 
-> **Beta Notice:** Please keep in mind we are in beta and there will still be errors. The full system is not complete, and while you can experience practical utilization of our system via the web portal, the more advanced agentic privacy systems are not yet implemented.
+> **Beta Notice:** Please keep in mind we are in beta and there will still be errors. The full system is not complete, and while you can experience practical utilization of our system via the web portal, the more advanced agentic privacy systems are not yet implemented. See [PRIVACY.md](PRIVACY.md) for our Privacy Policy.
 
 ---
 
@@ -238,7 +238,8 @@ We believe transparency is extremely important for a project like this. Above ar
 
 ---
 
-## 🤝 Contributing & Licensing
+## 🤝 Contributing, Privacy & Licensing
 
+- **Privacy Policy:** See [PRIVACY.md](PRIVACY.md) (mirrored in [`frontend/src/components/PrivacyPolicy.tsx`](frontend/src/components/PrivacyPolicy.tsx)).
 - **Contributing:** See [CONTRIBUTING.md](CONTRIBUTING.md) for the pull request workflow, DCO commit sign-off (`git commit -s`), and security reporting guidelines.
 - **License:** Licensed under the **GNU Affero General Public License v3.0 (AGPL-3.0)** — see [LICENSE](LICENSE) and [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md).

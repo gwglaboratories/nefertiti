@@ -146,6 +146,20 @@ fn validate_password_strength(password: &str) -> Result<(), &'static str> {
     Ok(())
 }
 
+fn validate_registration_consent(
+    age_confirmed: bool,
+    accepted_privacy_policy: bool,
+    accepted_terms: bool,
+) -> Result<(), &'static str> {
+    if !age_confirmed {
+        return Err("You must confirm that you are at least 18 years old to create an account.");
+    }
+    if !accepted_privacy_policy || !accepted_terms {
+        return Err("You must accept the Privacy Policy and Terms of Service to create an account.");
+    }
+    Ok(())
+}
+
 fn is_private_or_loopback_host(host: &str) -> bool {
     let clean = host.trim().trim_matches(|c| c == '[' || c == ']').to_ascii_lowercase();
     if clean.is_empty()
@@ -2452,6 +2466,12 @@ struct RegisterRequest {
     password: String,
     full_name: Option<String>,
     invitation_code: Option<String>,
+    #[serde(default)]
+    age_confirmed: bool,
+    #[serde(default)]
+    accepted_privacy_policy: bool,
+    #[serde(default)]
+    accepted_terms: bool,
 }
 
 #[derive(serde::Deserialize)]
@@ -3508,6 +3528,15 @@ async fn register_handler(
         Err((status, e)) => return Err((status, Json(json!({ "error": e })))),
     };
 
+    if let Err(msg) = validate_registration_consent(
+        payload.age_confirmed,
+        payload.accepted_privacy_policy,
+        payload.accepted_terms,
+    ) {
+        let enc_err = format_mlkem_response_with_key(json!({ "error": msg }), &session_key);
+        return Err((StatusCode::BAD_REQUEST, Json(enc_err)));
+    }
+
     if let Err(msg) = validate_password_strength(&payload.password) {
         return Err((StatusCode::BAD_REQUEST, Json(json!({ "error": msg }))));
     }
@@ -3971,6 +4000,12 @@ pub struct GoogleAuthRequest {
     pub credential: Option<String>,
     pub code: Option<String>,
     pub invitation_code: Option<String>,
+    #[serde(default)]
+    pub age_confirmed: bool,
+    #[serde(default)]
+    pub accepted_privacy_policy: bool,
+    #[serde(default)]
+    pub accepted_terms: bool,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -4126,6 +4161,12 @@ async fn google_auth_handler(
                 inactivity_warning_level: 0,
             }
         } else {
+            let consent_result = validate_registration_consent(
+                payload.age_confirmed,
+                payload.accepted_privacy_policy,
+                payload.accepted_terms,
+            );
+
             if state.beta_invitation_only {
                 let code_input = payload.invitation_code.as_deref().unwrap_or("").trim();
                 if code_input.is_empty() {
@@ -4133,6 +4174,7 @@ async fn google_auth_handler(
                         StatusCode::FORBIDDEN,
                         Json(json!({
                             "error": "invitation_required",
+                            "consent_required": consent_result.is_err(),
                             "message": "Beta registration is invitation-only. Please provide a valid invitation code to complete Google signup."
                         })),
                     ));
@@ -4160,6 +4202,16 @@ async fn google_auth_handler(
                         ));
                     }
                 }
+            }
+
+            if let Err(msg) = consent_result {
+                return Err((
+                    StatusCode::FORBIDDEN,
+                    Json(json!({
+                        "error": "consent_required",
+                        "message": msg
+                    })),
+                ));
             }
 
             let u_id = Uuid::new_v4().to_string();
@@ -4291,6 +4343,20 @@ async fn google_auth_handler(
                 }
             }
             Err(_) => {
+                if let Err(msg) = validate_registration_consent(
+                    payload.age_confirmed,
+                    payload.accepted_privacy_policy,
+                    payload.accepted_terms,
+                ) {
+                    return Err((
+                        StatusCode::FORBIDDEN,
+                        Json(json!({
+                            "error": "consent_required",
+                            "message": msg
+                        })),
+                    ));
+                }
+
                 let u_id = Uuid::new_v4().to_string();
                 let base_username = g_email.split('@').next().unwrap_or("user");
                 let username = format!("{}_g{}", base_username, &u_id[..4]);
@@ -11017,6 +11083,114 @@ mod tests {
             Some(v) => unsafe { std::env::set_var("VAULTWARDEN_URL", v) },
             None => unsafe { std::env::remove_var("VAULTWARDEN_URL") },
         }
+    }
+
+    #[test]
+    fn test_phase4_validate_registration_consent() {
+        assert!(validate_registration_consent(false, true, true).is_err());
+        assert!(validate_registration_consent(true, false, true).is_err());
+        assert!(validate_registration_consent(true, true, false).is_err());
+        assert!(validate_registration_consent(false, false, false).is_err());
+        assert!(validate_registration_consent(true, true, true).is_ok());
+    }
+
+    #[tokio::test]
+    async fn test_phase4_register_enforces_age_and_policy_consent_over_mlkem() {
+        let db_file = std::env::temp_dir().join(format!("nefertiti_phase4_reg_{}.db", Uuid::new_v4()));
+        let mgr = SqliteConnectionManager::file(&db_file);
+        let pool = r2d2::Pool::new(mgr).unwrap();
+        {
+            let conn = pool.get().unwrap();
+            conn.execute_batch(
+                "CREATE TABLE users (
+                    id TEXT PRIMARY KEY,
+                    username TEXT UNIQUE,
+                    email TEXT UNIQUE,
+                    password_hash TEXT,
+                    full_name TEXT,
+                    avatar_url TEXT,
+                    bio TEXT,
+                    created_at INTEGER,
+                    is_verified INTEGER,
+                    role TEXT,
+                    is_admin INTEGER,
+                    last_active_at INTEGER,
+                    inactivity_warning_level INTEGER
+                );
+                CREATE TABLE billing_balances (user_id TEXT PRIMARY KEY, balance REAL, currency TEXT, updated_at INTEGER);
+                CREATE TABLE billing_transactions (id TEXT PRIMARY KEY, user_id TEXT, amount REAL, transaction_type TEXT, description TEXT, created_at INTEGER);",
+            )
+            .unwrap();
+        }
+
+        let state = build_phase3_test_state(Some(pool.clone()), "http://127.0.0.1:1".to_string());
+        let app = Router::new()
+            .route("/api/mlkem/public-key", get(get_mlkem_public_key))
+            .route("/api/mlkem/exchange", post(handle_mlkem_exchange))
+            .route("/api/auth/register", post(register_handler))
+            .with_state(state);
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let client = reqwest::Client::new();
+        let (sid, ss) = establish_test_mlkem_session(&client, &base).await;
+
+        // 1. Missing consent fields rejected (400) with encrypted error body
+        let env1 = encrypt_test_envelope(
+            &sid,
+            &ss,
+            json!({
+                "username": "alice_p4",
+                "email": "alice_p4@example.com",
+                "password": "StrongPassword123"
+            }),
+        );
+        let r1 = client.post(format!("{}/api/auth/register", base)).json(&env1).send().await.unwrap();
+        assert_eq!(r1.status(), reqwest::StatusCode::BAD_REQUEST);
+        let dec1 = decrypt_test_envelope(&ss, &r1.json::<serde_json::Value>().await.unwrap());
+        assert!(dec1["error"].as_str().unwrap().contains("18"));
+
+        // 2. Age confirmed but Privacy/Terms not accepted rejected (400)
+        let env2 = encrypt_test_envelope(
+            &sid,
+            &ss,
+            json!({
+                "username": "alice_p4",
+                "email": "alice_p4@example.com",
+                "password": "StrongPassword123",
+                "age_confirmed": true,
+                "accepted_privacy_policy": false,
+                "accepted_terms": true
+            }),
+        );
+        let r2 = client.post(format!("{}/api/auth/register", base)).json(&env2).send().await.unwrap();
+        assert_eq!(r2.status(), reqwest::StatusCode::BAD_REQUEST);
+        let dec2 = decrypt_test_envelope(&ss, &r2.json::<serde_json::Value>().await.unwrap());
+        assert!(dec2["error"].as_str().unwrap().contains("Privacy Policy"));
+
+        // 3. Full consent accepted -> user created (200)
+        let env3 = encrypt_test_envelope(
+            &sid,
+            &ss,
+            json!({
+                "username": "alice_p4",
+                "email": "alice_p4@example.com",
+                "password": "StrongPassword123",
+                "age_confirmed": true,
+                "accepted_privacy_policy": true,
+                "accepted_terms": true
+            }),
+        );
+        let r3 = client.post(format!("{}/api/auth/register", base)).json(&env3).send().await.unwrap();
+        assert_eq!(r3.status(), reqwest::StatusCode::CREATED);
+        let dec3 = decrypt_test_envelope(&ss, &r3.json::<serde_json::Value>().await.unwrap());
+        assert_eq!(dec3["username"], "alice_p4");
+
+        let _ = std::fs::remove_file(&db_file);
     }
 }
 

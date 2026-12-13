@@ -11,26 +11,39 @@ export const Login: React.FC = () => {
   const [username, setUsername] = useState('');
   const [password, setPassword] = useState('');
   const [invitationCode, setInvitationCode] = useState('');
+  const [consentAccepted, setConsentAccepted] = useState(false);
   const [error, setError] = useState('');
   const [loading, setLoading] = useState(false);
   const [showGoogleInviteModal, setShowGoogleInviteModal] = useState(false);
+  const [googleNeedsInvite, setGoogleNeedsInvite] = useState(false);
   const [googleCredential, setGoogleCredential] = useState('');
   const navigate = useNavigate();
 
-  const handleGoogleLogin = async (res: any, codeOverride?: string) => {
+  const handleGoogleLogin = async (res: any, codeOverride?: string, consentOverride?: boolean) => {
     const cred = res?.credential || googleCredential;
+    const effectiveConsent = consentOverride ?? false;
     if (cred) {
       setError('');
       setLoading(true);
       try {
-        await AuthService.googleLogin(cred, codeOverride || invitationCode);
+        await AuthService.googleLogin(cred, codeOverride || invitationCode, {
+          age_confirmed: effectiveConsent,
+          accepted_privacy_policy: effectiveConsent,
+          accepted_terms: effectiveConsent,
+        });
         setShowGoogleInviteModal(false);
         navigate('/dashboard');
       } catch (err: any) {
         if (err.invitationRequired || (err.message && err.message.toLowerCase().includes('invitation'))) {
           setGoogleCredential(cred);
+          setGoogleNeedsInvite(true);
           setShowGoogleInviteModal(true);
-          setError('Beta invitation code required to complete Google signup.');
+          setError('Beta invitation code and 18+ / policy confirmation required to complete Google signup.');
+        } else if (err.consentRequired) {
+          setGoogleCredential(cred);
+          setGoogleNeedsInvite(false);
+          setShowGoogleInviteModal(true);
+          setError((err as Error).message);
         } else {
           setError((err as Error).message);
         }
@@ -225,7 +238,7 @@ export const Login: React.FC = () => {
         </div>
       </motion.div>
 
-      {/* Google SSO Invitation Code Modal */}
+      {/* Google SSO Completion Modal (Invitation Code & 18+/Policy Consent for new accounts) */}
       {showGoogleInviteModal && (
         <div style={{ position: 'fixed', inset: 0, backgroundColor: 'rgba(0,0,0,0.5)', backdropFilter: 'blur(4px)', display: 'flex', alignItems: 'center', justifyContent: 'center', zIndex: 50, padding: '1rem' }}>
           <motion.div
@@ -237,9 +250,13 @@ export const Login: React.FC = () => {
               <div style={{ width: '3.5rem', height: '3.5rem', margin: '0 auto 0.75rem', backgroundColor: 'var(--gold-muted)', borderRadius: '1rem', display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
                 <Key size={28} style={{ color: 'var(--gold-dark)' }} />
               </div>
-              <h3 style={{ fontSize: '1.25rem', fontWeight: 700, color: 'var(--gold-dark)', margin: '0 0 0.25rem 0' }}>Beta Invitation Code Required</h3>
+              <h3 style={{ fontSize: '1.25rem', fontWeight: 700, color: 'var(--gold-dark)', margin: '0 0 0.25rem 0' }}>
+                {googleNeedsInvite ? 'Complete Beta Registration' : 'Confirm Age & Policies'}
+              </h3>
               <p style={{ fontSize: '0.875rem', color: '#64748b', margin: 0, lineHeight: 1.4 }}>
-                Nefertiti is currently in invitation-only Beta. Please enter your invitation code to complete Google registration.
+                {googleNeedsInvite
+                  ? 'Please enter your beta invitation code and confirm your age and policy acceptance to finish Google registration.'
+                  : 'Please confirm that you are 18 or older and accept our policies to finish creating your account.'}
               </p>
             </div>
 
@@ -249,15 +266,47 @@ export const Login: React.FC = () => {
               </div>
             )}
 
-            <div style={{ marginBottom: '1.25rem' }}>
+            {googleNeedsInvite && (
+              <div style={{ marginBottom: '1rem' }}>
+                <input
+                  type="text"
+                  value={invitationCode}
+                  onChange={(e) => setInvitationCode(e.target.value)}
+                  placeholder="Enter Beta Code (e.g. NEF-BETA-2026)"
+                  style={{ width: '100%', padding: '0.75rem 1rem', border: '1px solid rgba(212, 175, 55, 0.3)', borderRadius: '0.75rem', fontSize: '0.875rem', color: '#0f172a', outline: 'none', boxSizing: 'border-box' }}
+                />
+              </div>
+            )}
+
+            <label
+              htmlFor="login-google-consent-checkbox"
+              style={{
+                display: 'flex',
+                alignItems: 'flex-start',
+                gap: '0.55rem',
+                marginBottom: '1.25rem',
+                cursor: 'pointer',
+              }}
+            >
               <input
-                type="text"
-                value={invitationCode}
-                onChange={(e) => setInvitationCode(e.target.value)}
-                placeholder="Enter Beta Code (e.g. NEF-BETA-2026)"
-                style={{ width: '100%', padding: '0.75rem 1rem', border: '1px solid rgba(212, 175, 55, 0.3)', borderRadius: '0.75rem', fontSize: '0.875rem', outline: 'none', boxSizing: 'border-box' }}
+                id="login-google-consent-checkbox"
+                type="checkbox"
+                checked={consentAccepted}
+                onChange={(e) => setConsentAccepted(e.target.checked)}
+                style={{ marginTop: '0.15rem', width: '1rem', height: '1rem', flexShrink: 0, cursor: 'pointer' }}
               />
-            </div>
+              <span style={{ fontSize: '0.8rem', color: '#334155', lineHeight: 1.4 }}>
+                I confirm that I am at least <strong>18 years old</strong> and agree to the{' '}
+                <Link to="/terms-of-service" target="_blank" rel="noopener noreferrer" style={{ color: 'var(--gold-dark)', textDecoration: 'underline' }}>
+                  Terms of Service
+                </Link>{' '}
+                and{' '}
+                <Link to="/privacy-policy" target="_blank" rel="noopener noreferrer" style={{ color: 'var(--gold-dark)', textDecoration: 'underline' }}>
+                  Privacy Policy
+                </Link>
+                .
+              </span>
+            </label>
 
             <div style={{ display: 'flex', gap: '0.75rem' }}>
               <button
@@ -269,9 +318,9 @@ export const Login: React.FC = () => {
               </button>
               <button
                 type="button"
-                disabled={loading || !invitationCode.trim()}
-                onClick={() => handleGoogleLogin(null, invitationCode)}
-                style={{ flex: 1, padding: '0.75rem', border: 'none', backgroundColor: 'var(--gold-dark)', borderRadius: '0.75rem', color: '#ffffff', fontWeight: 600, fontSize: '0.875rem', cursor: loading || !invitationCode.trim() ? 'not-allowed' : 'pointer', opacity: loading || !invitationCode.trim() ? 0.6 : 1 }}
+                disabled={loading || !consentAccepted || (googleNeedsInvite && !invitationCode.trim())}
+                onClick={() => handleGoogleLogin(null, invitationCode, consentAccepted)}
+                style={{ flex: 1, padding: '0.75rem', border: 'none', backgroundColor: 'var(--gold-dark)', borderRadius: '0.75rem', color: '#ffffff', fontWeight: 600, fontSize: '0.875rem', cursor: loading || !consentAccepted || (googleNeedsInvite && !invitationCode.trim()) ? 'not-allowed' : 'pointer', opacity: loading || !consentAccepted || (googleNeedsInvite && !invitationCode.trim()) ? 0.6 : 1 }}
               >
                 {loading ? 'Submitting...' : 'Complete Sign Up'}
               </button>
