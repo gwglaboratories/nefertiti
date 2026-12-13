@@ -340,10 +340,11 @@ impl PqFifoQueueState {
                     framework: "hermes".to_string(),
                     history: Vec::new(),
                     max_retries: 2,
-                    project_name: Some("ephemeral-fifo".to_string()),
+                    project_name: None,
                     project_id: None,
                     mode: "live".to_string(),
                     workspace_path: ephemeral_dir.display().to_string(),
+                    ephemeral: true,
                 };
 
                 // Wipe prompt copy from job immediately before awaiting execution

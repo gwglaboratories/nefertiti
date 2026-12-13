@@ -331,8 +331,8 @@ class LayaDecisionEngine:
             return None
         if knn["top1_similarity"] >= threshold and knn["consensus"] >= 0.70:
             logger.info(
-                "🎯 Centered vector match: '%.40s' -> '%.40s' (tier=%s, centered_sim=%.4f >= %.2f, consensus=%.2f)",
-                prompt, knn["matched_prompt"], knn["tier"], knn["top1_similarity"], threshold, knn["consensus"]
+                "🎯 Centered vector match (prompt_len=%d, tier=%s, centered_sim=%.4f >= %.2f, consensus=%.2f)",
+                len(prompt), knn["tier"], knn["top1_similarity"], threshold, knn["consensus"]
             )
             calibrated_conf = min(0.99, round(0.75 + 0.24 * knn["top1_similarity"] * knn["consensus"], 4))
             return {
@@ -430,8 +430,8 @@ class LayaDecisionEngine:
                 feedback_id = cursor.lastrowid
 
             logger.info(
-                "Feedback recorded [ID=%s]: prompt='%s...', rating=%s, predicted=%s, corrected=%s",
-                feedback_id, prompt[:30], rating, predicted_tier, corrected_tier
+                "Feedback recorded [ID=%s]: prompt_len=%d, rating=%s, predicted=%s, corrected=%s",
+                feedback_id, len(prompt), rating, predicted_tier, corrected_tier
             )
             return {
                 "status": "success",
@@ -515,7 +515,7 @@ class LayaDecisionEngine:
             if not is_trivial_greeting:
                 latency_ms = (time.perf_counter() - start_time) * 1000.0
                 cached_tier = cache_hit["tier"]
-                logger.info("Feedback user-correction cache hit for prompt '%s...' -> Tier %s", prompt[:30], cached_tier)
+                logger.info("Feedback user-correction cache hit (prompt_len=%d) -> Tier %s", len(prompt), cached_tier)
                 return ClassificationResult(
                     prompt=prompt,
                     tier=cached_tier,
@@ -557,7 +557,7 @@ class LayaDecisionEngine:
         ])
         if has_temporal and not is_t3_action and not is_t25_research:
             latency_ms = (time.perf_counter() - start_time) * 1000.0
-            logger.info("Search query with 'current'/'latest' detected for prompt '%s...' -> Tier T2", prompt[:40])
+            logger.info("Search query with 'current'/'latest' detected (prompt_len=%d) -> Tier T2", len(prompt))
             return ClassificationResult(
                 prompt=prompt,
                 tier="T2",
@@ -570,7 +570,7 @@ class LayaDecisionEngine:
         if cache_hit:
             latency_ms = (time.perf_counter() - start_time) * 1000.0
             cached_tier = cache_hit["tier"]
-            logger.info("Feedback pre-classification cache hit for prompt '%s...' -> Tier %s", prompt[:30], cached_tier)
+            logger.info("Feedback pre-classification cache hit (prompt_len=%d) -> Tier %s", len(prompt), cached_tier)
             return ClassificationResult(
                 prompt=prompt,
                 tier=cached_tier,
@@ -663,7 +663,7 @@ class LayaDecisionEngine:
                     probabilities[selected_tier] = round(confidence, 4)
                     source = "model_ambiguous"
             except Exception as err:
-                logger.error("Laya classification error for prompt '%s': %s", prompt, err)
+                logger.error("Laya classification error (prompt_len=%d): %s", len(prompt), err)
                 selected_tier = self._heuristic_fallback(prompt)
                 confidence = 0.50 if is_ambiguous else 0.85
                 probabilities = {selected_tier: confidence}

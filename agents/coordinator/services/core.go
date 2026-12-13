@@ -229,7 +229,7 @@ func (e *NefertitiExecutor) Execute(ctx context.Context, execCtx *a2asrv.Executo
 
 		log.Printf("Nefertiti: Executing task %s with message parts: %d", execCtx.TaskID, len(execCtx.Message.Parts))
 		for i, part := range execCtx.Message.Parts {
-			log.Printf("  Part %d: Content Type=%T, Preview='%.50v'", i, part.Content, part.Content)
+			log.Printf("  Part %d: Content Type=%T", i, part.Content)
 		}
 
 		// 0. Initialize Task
@@ -309,7 +309,7 @@ func (e *NefertitiExecutor) Execute(ctx context.Context, execCtx *a2asrv.Executo
 			}
 		}
 		msgContent = strings.TrimSpace(msgContent)
-		log.Printf("Nefertiti: Extracted query content: [%s]", msgContent)
+		log.Printf("Nefertiti: Extracted query content (len=%d)", len(msgContent))
 
 		if e.Repo != nil {
 			role := "user"
@@ -441,7 +441,7 @@ func (e *NefertitiExecutor) Execute(ctx context.Context, execCtx *a2asrv.Executo
 
 					delegated = true
 					delegationCount++
-					log.Printf("Nefertiti: AI Action - Delegating to %s with query: %s", args.AgentName, args.Query)
+					log.Printf("Nefertiti: AI Action - Delegating to %s (query_len=%d)", args.AgentName, len(args.Query))
 
 					var fullRes string
 					if e.delegateFn != nil {
@@ -468,7 +468,7 @@ func (e *NefertitiExecutor) Execute(ctx context.Context, execCtx *a2asrv.Executo
 		// do NOT append a second Coordinator message or contradictory trailing summary.
 		if !delegated {
 			if strings.TrimSpace(aiMsg.Content) != "" {
-				log.Printf("Nefertiti: AI Response - %s", aiMsg.Content)
+				log.Printf("Nefertiti: AI Response emitted (len=%d)", len(aiMsg.Content))
 				if e.Repo != nil {
 					e.Repo.SaveMessage(execCtx.ContextID, string(execCtx.TaskID), "assistant", aiMsg.Content)
 				}

@@ -42,7 +42,7 @@ func (e *NefertitiExecutor) RunMCPServer() {
 		Name:        "delegate_to_agent",
 		Description: "Delegates a specific technical task to a specialized sub-agent (Mustafa for Research, Jacque for Security, Andor for Infrastructure, CoderCrew for Code/Files).",
 	}, func(ctx context.Context, req *mcp.CallToolRequest, args DelegateToAgentArgs) (*mcp.CallToolResult, any, error) {
-		log.Printf("Tool 'delegate_to_agent' invoked: agent_name='%s', query='%s'", args.AgentName, args.Query)
+		log.Printf("Tool 'delegate_to_agent' invoked: agent_name='%s', query_len=%d", args.AgentName, len(args.Query))
 
 		if args.AgentName == "" {
 			return nil, nil, fmt.Errorf("agent_name argument is required")

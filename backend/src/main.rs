@@ -379,6 +379,7 @@ struct AppState {
     enable_ollama_cloud: bool,
     jwt_secret: String,
     research_api_url: String,
+    #[allow(dead_code)]
     self_improving_url: String,
     internal_service_token: String,
     development: bool,
@@ -2325,14 +2326,14 @@ async fn mlkem_required_handler() -> (StatusCode, Json<serde_json::Value>) {
 
                             match sync_contact_to_zoho_campaigns(&http_worker, &email, first.as_deref(), last.as_deref(), list_key.as_deref()).await {
                                 Ok(_) => {
-                                    tracing::info!("✅ Background sync: pushed {} to Zoho Campaigns", email);
+                                    tracing::info!("✅ Background sync: pushed {} to Zoho Campaigns", redact_email_for_log(&email));
                                     let _ = client.execute(
                                         "UPDATE beta_waitlist SET zoho_sync_status = 'synced', updated_at = NOW() WHERE id = $1",
                                         &[&id],
                                     ).await;
                                 }
                                 Err(e) => {
-                                    tracing::warn!("⚠️ Background sync: Zoho Campaigns failed for {}: {}", email, e);
+                                    tracing::warn!("⚠️ Background sync: Zoho Campaigns failed for {}: {}", redact_email_for_log(&email), e);
                                 }
                             }
                         }
@@ -2448,6 +2449,18 @@ fn get_signature_key(secret: &str, date_stamp: &str, region_name: &str, service_
     k_signing
 }
 
+/// Redacts an email address for privacy-safe operational logging (e.g. `alice@example.com` -> `a***@example.com`).
+fn redact_email_for_log(email: &str) -> String {
+    let trimmed = email.trim();
+    if let Some((local, domain)) = trimmed.split_once('@') {
+        let first = local.chars().next().unwrap_or('*');
+        if !domain.is_empty() {
+            return format!("{}***@{}", first, domain);
+        }
+    }
+    "<redacted>".to_string()
+}
+
 async fn send_verification_email(
     recipient_email: &str,
     verification_link: &str,
@@ -2455,23 +2468,20 @@ async fn send_verification_email(
     from_email: &str,
     http_client: &reqwest::Client,
 ) -> Result<(), String> {
-    tracing::info!(
-        "📧 Sending verification email to {} with link: {}",
-        recipient_email,
-        verification_link
-    );
+    let masked_recipient = redact_email_for_log(recipient_email);
+    tracing::info!("📧 Sending verification email to {}", masked_recipient);
 
     let access_key = match std::env::var("AWS_ACCESS_KEY_ID") {
         Ok(k) if !k.is_empty() => k,
         _ => {
-            tracing::warn!("AWS_ACCESS_KEY_ID not set. Logging verification link instead: {}", verification_link);
+            tracing::warn!("AWS_ACCESS_KEY_ID not set; skipping SES verification email dispatch for {}", masked_recipient);
             return Ok(());
         }
     };
     let secret_key = match std::env::var("AWS_SECRET_ACCESS_KEY") {
         Ok(s) if !s.is_empty() => s,
         _ => {
-            tracing::warn!("AWS_SECRET_ACCESS_KEY not set. Logging verification link instead: {}", verification_link);
+            tracing::warn!("AWS_SECRET_ACCESS_KEY not set; skipping SES verification email dispatch for {}", masked_recipient);
             return Ok(());
         }
     };
@@ -2572,23 +2582,23 @@ async fn send_verification_email(
 
     match res {
         Ok(resp) if resp.status().is_success() => {
-            tracing::info!("Successfully dispatched SES verification email to {}", recipient_email);
+            tracing::info!("Successfully dispatched SES verification email to {}", masked_recipient);
         }
         Ok(resp) => {
             let status = resp.status();
             let text = resp.text().await.unwrap_or_default();
             tracing::warn!(
-                "Amazon SES returned status {}: {}. Verification link: {}",
+                "Amazon SES returned status {} for {} ({} bytes error body)",
                 status,
-                text,
-                verification_link
+                masked_recipient,
+                text.len()
             );
         }
         Err(err) => {
             tracing::warn!(
-                "Failed to contact Amazon SES endpoint: {}. Verification link: {}",
-                err,
-                verification_link
+                "Failed to contact Amazon SES endpoint for {}: {}",
+                masked_recipient,
+                err
             );
         }
     }
@@ -2682,17 +2692,18 @@ async fn send_inactivity_warning_email(
         login_link = login_link
     );
 
+    let masked_recipient = redact_email_for_log(recipient_email);
     let access_key = match std::env::var("AWS_ACCESS_KEY_ID") {
         Ok(k) if !k.is_empty() => k,
         _ => {
-            tracing::warn!("AWS_ACCESS_KEY_ID not set. Logging inactivity warning for {}: {} days idle", recipient_email, days_inactive);
+            tracing::warn!("AWS_ACCESS_KEY_ID not set. Skipping inactivity warning for {}: {} days idle", masked_recipient, days_inactive);
             return Ok(());
         }
     };
     let secret_key = match std::env::var("AWS_SECRET_ACCESS_KEY") {
         Ok(s) if !s.is_empty() => s,
         _ => {
-            tracing::warn!("AWS_SECRET_ACCESS_KEY not set. Logging inactivity warning for {}: {} days idle", recipient_email, days_inactive);
+            tracing::warn!("AWS_SECRET_ACCESS_KEY not set. Skipping inactivity warning for {}: {} days idle", masked_recipient, days_inactive);
             return Ok(());
         }
     };
@@ -2765,15 +2776,15 @@ async fn send_inactivity_warning_email(
 
     match res {
         Ok(resp) if resp.status().is_success() => {
-            tracing::info!("✅ Dispatched SES inactivity warning email ({}d idle) to {}", days_inactive, recipient_email);
+            tracing::info!("✅ Dispatched SES inactivity warning email ({}d idle) to {}", days_inactive, masked_recipient);
         }
         Ok(resp) => {
             let status = resp.status();
             let text = resp.text().await.unwrap_or_default();
-            tracing::warn!("⚠️ SES inactivity email error {}: {} for {}", status, text, recipient_email);
+            tracing::warn!("⚠️ SES inactivity email error {} ({} bytes) for {}", status, text.len(), masked_recipient);
         }
         Err(e) => {
-            tracing::warn!("⚠️ Failed to send SES inactivity email to {}: {}", recipient_email, e);
+            tracing::warn!("⚠️ Failed to send SES inactivity email to {}: {}", masked_recipient, e);
         }
     }
 
@@ -3065,7 +3076,7 @@ async fn sync_contact_to_zoho_campaigns(
         .map_err(|e| format!("Failed to call Zoho Campaigns listsubscribe endpoint: {}", e))?;
 
     let resp_text = resp.text().await.unwrap_or_default();
-    tracing::info!("📬 Zoho Campaigns listsubscribe response for {}: {}", email, resp_text);
+    tracing::info!("📬 Zoho Campaigns listsubscribe response for {} ({} bytes)", redact_email_for_log(email), resp_text.len());
 
     if resp_text.contains("<status>success</status>") || resp_text.contains("\"status\":\"success\"") || resp_text.contains("\"code\":\"0\"") || resp_text.contains("<code>0</code>") {
         Ok(resp_text)
@@ -3230,7 +3241,7 @@ async fn beta_signup_handler(
             tracing::error!("beta_signup insert failed: {}", e);
             (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": "Could not save your signup. Please try again." })))
         })?;
-    tracing::info!("📝 Beta waitlist signup saved: kind={} email={}", kind, email);
+    tracing::info!("📝 Beta waitlist signup saved: kind={} email={}", kind, redact_email_for_log(&email));
 
     let http_c = state.http_client.clone();
     let pg_c = state.pg_pool.clone();
@@ -3244,9 +3255,10 @@ async fn beta_signup_handler(
             "closed" => std::env::var("ZOHO_LIST_CLOSED").ok(),
             _ => std::env::var("ZOHO_LIST_OPEN").ok(),
         };
+        let masked_c = redact_email_for_log(&email_c);
         match sync_contact_to_zoho_campaigns(&http_c, &email_c, first_c.as_deref(), last_c.as_deref(), list_key.as_deref()).await {
-            Ok(resp_txt) => {
-                tracing::info!("✅ Zoho Campaigns sync succeeded for beta waitlist {}: {}", email_c, resp_txt);
+            Ok(_) => {
+                tracing::info!("✅ Zoho Campaigns sync succeeded for beta waitlist {}", masked_c);
                 if let Some(pg) = pg_c {
                     if let Ok(client) = pg.get().await {
                         let _ = client.execute(
@@ -3257,7 +3269,7 @@ async fn beta_signup_handler(
                 }
             }
             Err(e) => {
-                tracing::error!("❌ Zoho Campaigns sync failed for beta waitlist {}: {}", email_c, e);
+                tracing::error!("❌ Zoho Campaigns sync failed for beta waitlist {}: {}", masked_c, e);
                 if let Some(pg) = pg_c {
                     if let Ok(client) = pg.get().await {
                         let _ = client.execute(
@@ -3387,9 +3399,10 @@ async fn register_handler(
         let reg_name = payload.full_name.clone();
         tokio::spawn(async move {
             let (first, last) = split_full_name(&reg_name);
+            let masked_reg = redact_email_for_log(&reg_email);
             match sync_contact_to_zoho_campaigns(&http_reg, &reg_email, first.as_deref(), last.as_deref(), None).await {
-                Ok(resp) => tracing::info!("✅ Zoho Campaigns sync succeeded for registered user {}: {}", reg_email, resp),
-                Err(e) => tracing::warn!("⚠️ Zoho Campaigns sync error for registered user {}: {}", reg_email, e),
+                Ok(_) => tracing::info!("✅ Zoho Campaigns sync succeeded for registered user {}", masked_reg),
+                Err(e) => tracing::warn!("⚠️ Zoho Campaigns sync error for registered user {}: {}", masked_reg, e),
             }
         });
 
@@ -3952,9 +3965,10 @@ async fn google_auth_handler(
             let google_name = g_name.clone();
             tokio::spawn(async move {
                 let (first, last) = split_full_name(&google_name);
+                let masked_g = redact_email_for_log(&google_email);
                 match sync_contact_to_zoho_campaigns(&http_g, &google_email, first.as_deref(), last.as_deref(), None).await {
-                    Ok(resp) => tracing::info!("✅ Zoho Campaigns sync succeeded for new Google user {}: {}", google_email, resp),
-                    Err(e) => tracing::warn!("⚠️ Zoho Campaigns sync error for new Google user {}: {}", google_email, e),
+                    Ok(_) => tracing::info!("✅ Zoho Campaigns sync succeeded for new Google user {}", masked_g),
+                    Err(e) => tracing::warn!("⚠️ Zoho Campaigns sync error for new Google user {}: {}", masked_g, e),
                 }
             });
 
@@ -4580,14 +4594,38 @@ async fn perform_delete_account(state: &AppState, user_id: &str) -> Result<serde
                 if let Ok(body) = res.json::<serde_json::Value>().await {
                     if let Some(arr) = body.get("data").and_then(|d| d.as_array()) {
                         for item in arr {
-                            let c_owner = item.get("fields")
-                                .and_then(|f| f.as_array())
-                                .and_then(|f_arr| f_arr.iter().find(|field| field.get("name").and_then(|n| n.as_str()) == Some("_owner_user_id")))
-                                .and_then(|field| field.get("value").and_then(|v| v.as_str()));
-                            if c_owner == Some(user_id) {
+                            if is_vaultwarden_cipher_owned_by(item, user_id) {
                                 if let Some(cid) = item.get("id").and_then(|i| i.as_str()) {
                                     let _ = state.http_client
                                         .delete(format!("{}/api/ciphers/{}", vw_url, cid))
+                                        .header("Authorization", format!("Bearer {}", token))
+                                        .send()
+                                        .await;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // Also delete per-user namespaced Vaultwarden folders `[u:<user_id>] ...`
+        if let Ok(res) = state.http_client
+            .get(format!("{}/api/folders", vw_url))
+            .header("Authorization", format!("Bearer {}", token))
+            .send()
+            .await
+        {
+            if res.status().is_success() {
+                if let Ok(body) = res.json::<serde_json::Value>().await {
+                    if let Some(arr) = body.get("data").and_then(|d| d.as_array()) {
+                        for f in arr {
+                            if let (Some(fid), Some(fname)) = (
+                                f.get("id").and_then(|i| i.as_str()),
+                                f.get("name").and_then(|n| n.as_str()),
+                            ) {
+                                if strip_vaultwarden_user_folder_prefix(user_id, fname).is_some() {
+                                    let _ = state.http_client
+                                        .delete(format!("{}/api/folders/{}", vw_url, fid))
                                         .header("Authorization", format!("Bearer {}", token))
                                         .send()
                                         .await;
@@ -6845,7 +6883,7 @@ async fn contextualize_search_query(
                 .to_string();
 
             if !cleaned.is_empty() && cleaned.len() < 200 {
-                tracing::info!("🔍 [Query Rewriter] Contextualized search query from '{}' -> '{}'", trimmed, cleaned);
+                tracing::info!("🔍 [Query Rewriter] Contextualized search query (orig_len={} -> rewritten_len={})", trimmed.len(), cleaned.len());
                 cleaned
             } else {
                 trimmed.to_string()
@@ -7032,7 +7070,7 @@ async fn handle_chat_message(
         Tier::T3   => "T3",
     };
 
-    tracing::info!("▶ [{}] Routing to {}", &content[..content.len().min(60)], tier_label);
+    tracing::info!("▶ Routing request (content_len={}) to {}", content.len(), tier_label);
 
     let requires_confirmation = matches!(tier, Tier::T3) && !confirmed && !is_t3_cont;
 
@@ -7495,7 +7533,7 @@ async fn handle_chat_message(
                 if target_urls.is_empty() || !any_extraction_succeeded {
                     let search_query = contextualize_search_query(&state_bg, &history_bg, &content_bg).await;
                     let research_url = format!("{}/research", state_bg.research_api_url);
-                    tracing::info!("Querying Research API at {} with search query: '{}'...", research_url, search_query);
+                    tracing::info!("Querying Research API at {} (query_len={})...", research_url, search_query.len());
                     let mut search_body = json!({
                         "query": &search_query,
                         "tier": if is_deep { 2.5 } else { 2.0 },
@@ -7682,20 +7720,8 @@ async fn handle_chat_message(
                         let resp_id = Uuid::new_v4().to_string();
                         save_conversation_msg(&state_bg, &resp_id, &token_bg, &session_bg, "assistant", &filtered_research, "text", Some(json!({ "tier": label }))).await;
 
-                        // Log to Self-Improving Service
-                        let self_improving_url = format!("{}/log", state_bg.self_improving_url);
-                        let log_payload = json!({
-                            "query": &content_bg,
-                            "response": &filtered_research,
-                            "tier": if is_deep { 25 } else { 2 },
-                            "model": &subagent,
-                            "latency_ms": elapsed_ms as i32
-                        });
-                        let _ = state_bg.http_client.post(&self_improving_url)
-                            .header("X-Internal-Token", &state_bg.internal_service_token)
-                            .json(&log_payload)
-                            .send()
-                            .await;
+                        // Privacy Policy Sec. 3.D: Do NOT automatically log user prompts/responses to self-improving/feedback.db.
+                        // Only explicit user-submitted dashboard feedback is collected.
 
                         let mut guard = ws_bg.lock().await;
                         let _ = guard
@@ -7841,6 +7867,7 @@ async fn handle_chat_message(
                     project_id: project_id_opt.clone(),
                     mode: kanban_mode_bg.clone(),
                     workspace_path: workspace_path_bg.clone(),
+                    ephemeral: false,
                 };
 
                 let mut orch_task_id: Option<String> = None;
@@ -9140,6 +9167,70 @@ async fn get_vaultwarden_system_token(state: &AppState) -> Result<String, String
     Err("Failed to authenticate with Vaultwarden engine".to_string())
 }
 
+/// Encodes a per-user scoped Vaultwarden folder name so two users with the same project name never collide.
+fn vaultwarden_user_folder_name(user_id: &str, project_name: &str) -> String {
+    let clean = project_name.trim();
+    format!("[u:{}] {}", user_id, clean)
+}
+
+/// Returns `Some(display_name)` if `raw_name` is explicitly namespaced to `user_id`.
+fn strip_vaultwarden_user_folder_prefix(user_id: &str, raw_name: &str) -> Option<String> {
+    let prefix = format!("[u:{}] ", user_id);
+    raw_name.strip_prefix(&prefix).map(|s| s.to_string())
+}
+
+/// Returns `true` if `raw_name` belongs to a *different* user's `[u:<other>] ` namespace.
+fn is_other_user_vaultwarden_folder(user_id: &str, raw_name: &str) -> bool {
+    if !raw_name.starts_with("[u:") {
+        return false;
+    }
+    strip_vaultwarden_user_folder_prefix(user_id, raw_name).is_none()
+}
+
+/// Extracts `_owner_user_id` from a Vaultwarden cipher JSON object.
+fn vaultwarden_cipher_owner(cipher: &serde_json::Value) -> Option<&str> {
+    cipher
+        .get("fields")
+        .and_then(|f| f.as_array())
+        .and_then(|arr| {
+            arr.iter()
+                .find(|field| field.get("name").and_then(|n| n.as_str()) == Some("_owner_user_id"))
+        })
+        .and_then(|field| field.get("value").and_then(|v| v.as_str()))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+/// Strict deny-by-default cipher ownership check: rejects missing `_owner_user_id` AND other users' ciphers.
+fn is_vaultwarden_cipher_owned_by(cipher: &serde_json::Value, user_id: &str) -> bool {
+    vaultwarden_cipher_owner(cipher) == Some(user_id)
+}
+
+/// Filters raw Vaultwarden folders strictly to those belonging to `user_id`, restoring clean project names.
+fn filter_vaultwarden_folders_for_user(
+    folders_raw: &[(String, String)],
+    allowed_legacy_folder_ids: &std::collections::HashSet<String>,
+    user_id: &str,
+) -> Vec<serde_json::Value> {
+    let mut out = Vec::new();
+    for (id, raw_name) in folders_raw {
+        if let Some(display_name) = strip_vaultwarden_user_folder_prefix(user_id, raw_name) {
+            out.push(json!({
+                "id": id,
+                "name": display_name,
+            }));
+        } else if !is_other_user_vaultwarden_folder(user_id, raw_name)
+            && allowed_legacy_folder_ids.contains(id)
+        {
+            out.push(json!({
+                "id": id,
+                "name": raw_name,
+            }));
+        }
+    }
+    out
+}
+
 async fn perform_vaultwarden_sync(
     state: &AppState,
     user_id: &str,
@@ -9168,7 +9259,9 @@ async fn perform_vaultwarden_sync(
                 if let Some(arr) = body.get("data").and_then(|d| d.as_array()) {
                     for item in arr {
                         if let (Some(fid), Some(fname)) = (item.get("id").and_then(|i| i.as_str()), item.get("name").and_then(|n| n.as_str())) {
-                            folder_map.insert(fname.to_string(), fid.to_string());
+                            if strip_vaultwarden_user_folder_prefix(user_id, fname).is_some() {
+                                folder_map.insert(fname.to_string(), fid.to_string());
+                            }
                         }
                     }
                 }
@@ -9181,10 +9274,11 @@ async fn perform_vaultwarden_sync(
     let mut proj_id_to_vw_folder = std::collections::HashMap::<String, String>::new();
 
     for proj in &projects {
-        if let Some(existing_fid) = folder_map.get(&proj.name) {
+        let scoped_folder_name = vaultwarden_user_folder_name(user_id, &proj.name);
+        if let Some(existing_fid) = folder_map.get(&scoped_folder_name) {
             proj_id_to_vw_folder.insert(proj.id.clone(), existing_fid.clone());
         } else {
-            let folder_req = json!({ "name": proj.name });
+            let folder_req = json!({ "name": scoped_folder_name });
             if let Ok(res) = state.http_client
                 .post(format!("{}/api/folders", vw_url))
                 .header("Authorization", format!("Bearer {}", token))
@@ -9196,7 +9290,7 @@ async fn perform_vaultwarden_sync(
                     if let Ok(body) = res.json::<serde_json::Value>().await {
                         if let Some(fid) = body.get("id").and_then(|i| i.as_str()) {
                             proj_id_to_vw_folder.insert(proj.id.clone(), fid.to_string());
-                            folder_map.insert(proj.name.clone(), fid.to_string());
+                            folder_map.insert(scoped_folder_name, fid.to_string());
                             synced_folders += 1;
                         }
                     }
@@ -9263,16 +9357,9 @@ async fn perform_vaultwarden_sync(
             if processed_cipher_ids.contains(c_id) {
                 return false;
             }
-            // Check cipher ownership
-            let c_owner = c.get("fields")
-                .and_then(|f| f.as_array())
-                .and_then(|arr| arr.iter().find(|field| field.get("name").and_then(|n| n.as_str()) == Some("_owner_user_id")))
-                .and_then(|field| field.get("value").and_then(|v| v.as_str()));
-
-            if let Some(owner) = c_owner {
-                if owner != user_id {
-                    return false;
-                }
+            // Strict deny-by-default cipher ownership check (never match unowned or another user's cipher)
+            if !is_vaultwarden_cipher_owned_by(c, user_id) {
+                return false;
             }
 
             let c_name = c.get("name").and_then(|n| n.as_str()).unwrap_or("");
@@ -9315,16 +9402,11 @@ async fn perform_vaultwarden_sync(
         }
     }
 
-    // Explicit Deletion: Only delete ciphers explicitly requested in payload.deleted_credential_ids that belong to user_id
+    // Explicit Deletion: Strictly delete only ciphers explicitly owned by user_id
     if let Some(del_cids) = &payload.deleted_credential_ids {
         for del_id in del_cids {
             if let Some(matched_c) = existing_ciphers.iter().find(|c| c.get("id").and_then(|i| i.as_str()) == Some(del_id.as_str())) {
-                let c_owner = matched_c.get("fields")
-                    .and_then(|f| f.as_array())
-                    .and_then(|arr| arr.iter().find(|field| field.get("name").and_then(|n| n.as_str()) == Some("_owner_user_id")))
-                    .and_then(|field| field.get("value").and_then(|v| v.as_str()));
-
-                if c_owner == Some(user_id) || c_owner.is_none() {
+                if is_vaultwarden_cipher_owned_by(matched_c, user_id) {
                     tracing::info!("🗑️ Explicitly deleting cipher ID: {} for user {}", del_id, user_id);
                     let _ = state.http_client
                         .delete(format!("{}/api/ciphers/{}", vw_url, del_id))
@@ -9376,7 +9458,7 @@ async fn perform_vaultwarden_pull(
 
     let token = get_vaultwarden_system_token(state).await?;
 
-    let mut folders_res = Vec::new();
+    let mut folders_raw: Vec<(String, String)> = Vec::new();
     if let Ok(res) = state.http_client
         .get(format!("{}/api/folders", vw_url))
         .header("Authorization", format!("Bearer {}", token))
@@ -9388,10 +9470,7 @@ async fn perform_vaultwarden_pull(
                 if let Some(arr) = body.get("data").and_then(|d| d.as_array()) {
                     for f in arr {
                         if let (Some(id), Some(name)) = (f.get("id").and_then(|i| i.as_str()), f.get("name").and_then(|n| n.as_str())) {
-                            folders_res.push(json!({
-                                "id": id,
-                                "name": name,
-                            }));
+                            folders_raw.push((id.to_string(), name.to_string()));
                         }
                     }
                 }
@@ -9410,6 +9489,11 @@ async fn perform_vaultwarden_pull(
             if let Ok(body) = res.json::<serde_json::Value>().await {
                 if let Some(arr) = body.get("data").and_then(|d| d.as_array()) {
                     for c in arr {
+                        // Strict per-user deny-by-default filter: reject missing _owner_user_id and other users' ciphers
+                        if !is_vaultwarden_cipher_owned_by(c, user_id) {
+                            continue;
+                        }
+
                         let id = c.get("id").and_then(|i| i.as_str()).unwrap_or("");
                         let title = c.get("name").and_then(|n| n.as_str()).unwrap_or("");
                         let notes = c.get("notes").and_then(|n| n.as_str());
@@ -9420,7 +9504,6 @@ async fn perform_vaultwarden_pull(
                         let uris = login.and_then(|l| l.get("uris")).and_then(|u| u.as_array());
                         let url = uris.and_then(|arr| arr.first()).and_then(|u| u.get("uri")).and_then(|uri| uri.as_str());
 
-                        let mut cipher_owner: Option<String> = None;
                         let mut api_key = None;
                         let mut secret_key = None;
                         let mut custom_fields = std::collections::HashMap::new();
@@ -9430,7 +9513,7 @@ async fn perform_vaultwarden_pull(
                                 let f_name = f.get("name").and_then(|n| n.as_str()).unwrap_or("");
                                 let f_val = f.get("value").and_then(|v| v.as_str()).unwrap_or("");
                                 if f_name == "_owner_user_id" {
-                                    cipher_owner = Some(f_val.to_string());
+                                    continue;
                                 } else if f_name == "api_key" {
                                     api_key = Some(f_val.to_string());
                                 } else if f_name == "secret_key" {
@@ -9438,13 +9521,6 @@ async fn perform_vaultwarden_pull(
                                 } else if !f_name.is_empty() {
                                     custom_fields.insert(f_name.to_string(), f_val.to_string());
                                 }
-                            }
-                        }
-
-                        // Strict per-user security filter: ONLY include ciphers explicitly owned by user_id
-                        if let Some(owner) = &cipher_owner {
-                            if owner != user_id {
-                                continue;
                             }
                         }
 
@@ -9471,13 +9547,7 @@ async fn perform_vaultwarden_pull(
         .filter_map(|c| c.get("projectId").and_then(|p| p.as_str()).map(|s| s.to_string()))
         .collect();
 
-    let user_folders_res: Vec<serde_json::Value> = folders_res
-        .into_iter()
-        .filter(|f| {
-            let f_id = f.get("id").and_then(|i| i.as_str()).unwrap_or("");
-            allowed_folder_ids.contains(f_id)
-        })
-        .collect();
+    let user_folders_res = filter_vaultwarden_folders_for_user(&folders_raw, &allowed_folder_ids, user_id);
 
     Ok(json!({
         "success": true,
@@ -9629,7 +9699,7 @@ async fn api_chat_handler(
         Tier::T3   => "T3",
     };
 
-    tracing::info!("🎙️ [LiveKit Intercepted Query] (session={}) | Routa Classification: {} | Query: '{}'", session_id, tier_label, prompt);
+    tracing::info!("🎙️ [LiveKit Intercepted Query] (session={}) | Routa Classification: {} | query_len={}", session_id, tier_label, prompt.len());
 
     // 2. Save user query to database
     let msg_id = Uuid::new_v4().to_string();
@@ -9654,7 +9724,7 @@ async fn api_chat_handler(
                     if eval_res.status.eq_ignore_ascii_case("passed") || eval_res.filtered_content.is_empty() {
                         reply
                     } else {
-                        tracing::warn!("🛡️ [Guardrails Modified Response] original='{}' -> guardrailed='{}'", reply, eval_res.filtered_content);
+                        tracing::warn!("🛡️ [Guardrails Modified Response] orig_len={} -> guardrailed_len={}", reply.len(), eval_res.filtered_content.len());
                         eval_res.filtered_content
                     }
                 }
@@ -9665,7 +9735,7 @@ async fn api_chat_handler(
             };
             let final_reply = enforce_output_discipline(&effective_prompt, &guardrailed);
 
-            tracing::info!("🤖 [Nefertiti Backend Reply] (tier={}): '{}'", tier_label, final_reply);
+            tracing::info!("🤖 [Nefertiti Backend Reply] (tier={}, reply_len={})", tier_label, final_reply.len());
 
             // 4. Save assistant reply to database
             let resp_id = Uuid::new_v4().to_string();
@@ -10100,6 +10170,68 @@ mod tests {
             extract_proxy_error_message("   ", StatusCode::GATEWAY_TIMEOUT),
             "Upstream security service returned HTTP 504"
         );
+    }
+
+    #[test]
+    fn test_redact_email_for_log() {
+        assert_eq!(redact_email_for_log("alice@example.com"), "a***@example.com");
+        assert_eq!(redact_email_for_log("  bob.smith@corp.io "), "b***@corp.io");
+        assert_eq!(redact_email_for_log("not-an-email"), "<redacted>");
+        assert_eq!(redact_email_for_log("user@"), "<redacted>");
+    }
+
+    #[test]
+    fn test_vaultwarden_strict_multi_tenant_isolation() {
+        let owned = json!({
+            "id": "c1",
+            "fields": [{ "name": "_owner_user_id", "value": "user-a" }]
+        });
+        let other = json!({
+            "id": "c2",
+            "fields": [{ "name": "_owner_user_id", "value": "user-b" }]
+        });
+        let unowned = json!({
+            "id": "c3",
+            "fields": [{ "name": "api_key", "value": "sk-legacy" }]
+        });
+        let empty_owner = json!({
+            "id": "c4",
+            "fields": [{ "name": "_owner_user_id", "value": "   " }]
+        });
+
+        assert!(is_vaultwarden_cipher_owned_by(&owned, "user-a"));
+        assert!(!is_vaultwarden_cipher_owned_by(&owned, "user-b"));
+        assert!(!is_vaultwarden_cipher_owned_by(&other, "user-a"));
+        assert!(!is_vaultwarden_cipher_owned_by(&unowned, "user-a"));
+        assert!(!is_vaultwarden_cipher_owned_by(&empty_owner, "user-a"));
+
+        let f_a = vaultwarden_user_folder_name("user-a", "Production");
+        let f_b = vaultwarden_user_folder_name("user-b", "Production");
+        assert_ne!(f_a, f_b);
+        assert_eq!(
+            strip_vaultwarden_user_folder_prefix("user-a", &f_a).as_deref(),
+            Some("Production")
+        );
+        assert!(strip_vaultwarden_user_folder_prefix("user-a", &f_b).is_none());
+        assert!(is_other_user_vaultwarden_folder("user-a", &f_b));
+        assert!(!is_other_user_vaultwarden_folder("user-a", &f_a));
+
+        let raw_folders = vec![
+            ("fa".to_string(), f_a),
+            ("fb".to_string(), f_b),
+            ("flegacy_owned".to_string(), "LegacyProject".to_string()),
+            ("flegacy_unowned".to_string(), "SomeoneElsesLegacy".to_string()),
+        ];
+        let mut allowed_legacy = std::collections::HashSet::new();
+        allowed_legacy.insert("flegacy_owned".to_string());
+        allowed_legacy.insert("fb".to_string());
+
+        let visible = filter_vaultwarden_folders_for_user(&raw_folders, &allowed_legacy, "user-a");
+        assert_eq!(visible.len(), 2);
+        assert_eq!(visible[0]["id"], "fa");
+        assert_eq!(visible[0]["name"], "Production");
+        assert_eq!(visible[1]["id"], "flegacy_owned");
+        assert_eq!(visible[1]["name"], "LegacyProject");
     }
 }
 

@@ -80,7 +80,7 @@ class NeMoGuardrailsEngine:
             )
 
         # Step 2: Parallel Check Failed -> Intent Evaluator (Fast 1B Classifier)
-        logger.warning(f"Guardrail Step 1 Parallel Check: FAILED (flags={metrics.flags}) -> Triggering Intent Evaluator...")
+        logger.warning(f"Guardrail Step 1 Parallel Check: FAILED (flag_count={len(metrics.flags)}) -> Triggering Intent Evaluator...")
         intent_res: IntentVerificationResult = await self.intent_evaluator.evaluate_intent(request, metrics)
 
         elapsed_ms = (time.time() - start_time) * 1000.0

@@ -118,22 +118,102 @@ def get_vault_folders() -> List[Dict[str, Any]]:
         sys.stderr.write(f"Vaultwarden folder fetch error: {e}\n")
         return []
 
-def tool_list_preapproved_project_credentials(project_name: str) -> List[Dict[str, Any]]:
+def _cipher_owner_id(cipher: Dict[str, Any]) -> Optional[str]:
+    """Return the `_owner_user_id` custom field value for a cipher, or None if missing/blank."""
+    for f in cipher.get("fields", []) or []:
+        if f.get("name") == "_owner_user_id":
+            val = str(f.get("value") or "").strip()
+            if val:
+                return val
+    return None
+
+
+def _parse_scoped_folder_name(raw_name: str) -> tuple[Optional[str], str]:
+    """Parse `[u:<user_id>] <project_name>` -> `(user_id, project_name)` or `(None, raw_name)`."""
+    if raw_name.startswith("[u:"):
+        end_idx = raw_name.find("] ")
+        if end_idx > 3:
+            uid = raw_name[3:end_idx].strip()
+            proj = raw_name[end_idx + 2:].strip()
+            if uid and proj:
+                return uid, proj
+    return None, raw_name
+
+
+def _resolve_project_folder(
+    folders: List[Dict[str, Any]],
+    project_name: str,
+    owner_user_id: Optional[str] = None,
+) -> tuple[Optional[Dict[str, Any]], Optional[str]]:
+    """Resolve a project folder while preserving per-user `[u:<user_id>] ` multi-tenant isolation."""
+    target = (project_name or "").strip().lower()
+    if not target:
+        return None, "Project name is required."
+
+    if owner_user_id:
+        uid = owner_user_id.strip()
+        scoped_target = f"[u:{uid}] {target}"
+        scoped_match = next(
+            (f for f in folders if str(f.get("name", "")).strip().lower() == scoped_target),
+            None,
+        )
+        if scoped_match:
+            return scoped_match, None
+        legacy_match = next(
+            (
+                f for f in folders
+                if not str(f.get("name", "")).startswith("[u:")
+                and str(f.get("name", "")).strip().lower() == target
+            ),
+            None,
+        )
+        return legacy_match, None
+
+    exact_matches = [f for f in folders if str(f.get("name", "")).strip().lower() == target]
+    if len(exact_matches) == 1:
+        return exact_matches[0], None
+
+    scoped_matches = []
+    for f in folders:
+        _, parsed_proj = _parse_scoped_folder_name(str(f.get("name", "")))
+        if parsed_proj.lower() == target:
+            scoped_matches.append(f)
+
+    if len(scoped_matches) == 1:
+        return scoped_matches[0], None
+    if len(scoped_matches) > 1:
+        return None, f"Ambiguous project folder '{project_name}' across multiple users; owner_user_id is required."
+    return None, None
+
+
+def tool_list_preapproved_project_credentials(
+    project_name: str,
+    owner_user_id: Optional[str] = None,
+) -> List[Dict[str, Any]]:
     """List credential titles and types belonging to a preapproved project."""
     folders = get_vault_folders()
-    target_folder = next((f for f in folders if f.get("name", "").lower() == project_name.lower()), None)
-    
+    target_folder, err = _resolve_project_folder(folders, project_name, owner_user_id=owner_user_id)
+    if err:
+        return [{"status": "error", "message": err}]
+
     if not target_folder:
         return [{"status": "error", "message": f"Project folder '{project_name}' not found in vault."}]
-    
+
     folder_id = target_folder.get("id")
+    folder_owner, _ = _parse_scoped_folder_name(str(target_folder.get("name", "")))
+    effective_owner = (owner_user_id or folder_owner or "").strip() or None
+
     ciphers = get_vault_ciphers()
-    project_ciphers = [c for c in ciphers if c.get("folderId") == folder_id]
+    project_ciphers = [
+        c for c in ciphers
+        if c.get("folderId") == folder_id
+        and (effective_owner is None or _cipher_owner_id(c) == effective_owner)
+    ]
 
     results = []
     for c in project_ciphers:
         login_info = c.get("login", {})
-        fields = {f.get("name"): f.get("value") for f in c.get("fields", []) if f.get("name")}
+        fields = {f.get("name"): f.get("value") for f in c.get("fields", []) if f.get("name") and f.get("name") != "_owner_user_id"}
         results.append({
             "id": c.get("id"),
             "title": c.get("name"),
@@ -147,26 +227,38 @@ def tool_list_preapproved_project_credentials(project_name: str) -> List[Dict[st
 
     return results
 
-def tool_get_credential_secret(credential_id: str, project_name: str) -> Dict[str, Any]:
-    """Retrieve secret (password or API key) ONLY if cipher belongs to preapproved project."""
+def tool_get_credential_secret(
+    credential_id: str,
+    project_name: str,
+    owner_user_id: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Retrieve secret (password or API key) ONLY if cipher belongs to preapproved project and owner."""
     folders = get_vault_folders()
-    target_folder = next((f for f in folders if f.get("name", "").lower() == project_name.lower()), None)
-    
+    target_folder, err = _resolve_project_folder(folders, project_name, owner_user_id=owner_user_id)
+    if err:
+        return {"error": err}
+
     if not target_folder:
         return {"error": f"Access denied. Project folder '{project_name}' not found or not preapproved."}
-    
+
     folder_id = target_folder.get("id")
+    folder_owner, _ = _parse_scoped_folder_name(str(target_folder.get("name", "")))
+    effective_owner = (owner_user_id or folder_owner or "").strip() or None
+
     ciphers = get_vault_ciphers()
     cipher = next((c for c in ciphers if c.get("id") == credential_id), None)
 
     if not cipher:
         return {"error": f"Credential ID '{credential_id}' not found."}
-    
+
     if cipher.get("folderId") != folder_id:
         return {"error": f"Access denied. Credential '{cipher.get('name')}' is not preapproved under project '{project_name}'."}
 
+    if effective_owner is not None and _cipher_owner_id(cipher) != effective_owner:
+        return {"error": "Access denied. Credential ownership mismatch."}
+
     login_info = cipher.get("login", {})
-    fields_dict = {f.get("name"): f.get("value") for f in cipher.get("fields", []) if f.get("name")}
+    fields_dict = {f.get("name"): f.get("value") for f in cipher.get("fields", []) if f.get("name") and f.get("name") != "_owner_user_id"}
     api_key_val = fields_dict.get("api_key") or login_info.get("password")
     secret_key_val = fields_dict.get("secret_key")
 
@@ -191,7 +283,8 @@ def tool_add_project_credential(
     api_key: Optional[str] = None,
     secret_key: Optional[str] = None,
     notes: Optional[str] = None,
-    custom_fields: Optional[Dict[str, str]] = None
+    custom_fields: Optional[Dict[str, str]] = None,
+    owner_user_id: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Create or update a credential under a specific project folder in Vaultwarden."""
     try:
@@ -204,35 +297,40 @@ def tool_add_project_credential(
             "Content-Type": "application/json"
         }
 
-        # 1. Resolve or create project folder
+        # 1. Resolve or create project folder (scoped to owner_user_id when provided)
         folders = get_vault_folders()
-        target_folder = next((f for f in folders if f.get("name", "").lower() == project_name.lower()), None)
+        target_folder, err = _resolve_project_folder(folders, project_name, owner_user_id=owner_user_id)
+        if err:
+            return {"status": "error", "message": err}
         folder_id = None
+        resolved_owner = (owner_user_id or "").strip() or None
 
         if target_folder:
             folder_id = target_folder.get("id")
+            if not resolved_owner:
+                folder_owner, _ = _parse_scoped_folder_name(str(target_folder.get("name", "")))
+                resolved_owner = folder_owner
         else:
+            new_folder_name = f"[u:{resolved_owner}] {project_name.strip()}" if resolved_owner else project_name.strip()
             folder_resp = requests.post(
                 f"{VAULTWARDEN_URL}/api/folders",
                 headers=headers,
-                json={"name": project_name},
+                json={"name": new_folder_name},
                 timeout=5
             )
             if folder_resp.status_code in (200, 201):
                 folder_id = folder_resp.json().get("id")
 
         # 2. Build custom fields array and resolve project owner_user_id
-        owner_user_id = None
-        if folder_id:
+        owner_user_id = resolved_owner
+        if not owner_user_id and folder_id:
             all_ciphers = get_vault_ciphers()
             for c in all_ciphers:
                 if c.get("folderId") == folder_id:
-                    for f in c.get("fields", []):
-                        if f.get("name") == "_owner_user_id" and f.get("value"):
-                            owner_user_id = f.get("value")
-                            break
-                if owner_user_id:
-                    break
+                    found = _cipher_owner_id(c)
+                    if found:
+                        owner_user_id = found
+                        break
 
         fields = []
         if owner_user_id:

@@ -167,9 +167,19 @@ func main() {
 	cfg := loadConfig()
 
 	// 1. Initialize Repository Access Layer
-	repo, err := repository.NewSQLiteRepository("coordinator.db")
-	if err != nil {
-		log.Fatalf("Failed to initialize conversation repository: %v", err)
+	// Privacy Policy Sec. 3.B: Default to volatile RAM-only MemoryRepository (zero server disk persistence).
+	// Set COORDINATOR_PERSIST_DB=true with a strong SQLCIPHER_KEY (>=16 chars) only when disk persistence is explicitly required.
+	var repo repository.ConversationRepository
+	if strings.EqualFold(strings.TrimSpace(os.Getenv("COORDINATOR_PERSIST_DB")), "true") {
+		var err error
+		repo, err = repository.NewSQLiteRepository("coordinator.db")
+		if err != nil {
+			log.Fatalf("Failed to initialize encrypted conversation repository: %v", err)
+		}
+		log.Println("Coordinator conversation store: encrypted SQLCipher disk mode (COORDINATOR_PERSIST_DB=true)")
+	} else {
+		repo = repository.NewMemoryRepository()
+		log.Println("Coordinator conversation store: ephemeral RAM-only mode (zero disk persistence)")
 	}
 	defer repo.Close()
 

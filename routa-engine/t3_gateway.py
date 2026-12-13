@@ -290,6 +290,7 @@ class T3ExecutionRequest(BaseModel):
     security_callback_url: Optional[str] = Field(default=None, description="Optional callback URL for Security Trigger result return")
     finding_id: Optional[str] = Field(default=None, description="Optional security finding ID when trigger_source='security_trigger'")
     required_capabilities: Optional[List[str]] = Field(default=None, description="Optional explicit list of required skills/tools/agents to verify before execution")
+    ephemeral: bool = Field(default=False, description="Strict zero-retention mode (Paid PQ bridge): skip all t3_gateway.db and Routa Kanban writes, disable server Vaultwarden access, and suppress prompt/output logging.")
 
 class T3ExecutionResponse(BaseModel):
     task_id: str
@@ -301,6 +302,7 @@ class T3ExecutionResponse(BaseModel):
     iterations: int
     execution_time_ms: float
     mode: str = "live"
+    ephemeral: bool = False
     trigger_source: str = "tier3_request"
     plan_steps: Optional[List[Dict[str, Any]]] = None
     capabilities_verified: Optional[bool] = True
@@ -1246,6 +1248,7 @@ async def verify_system_capabilities(
     prompt: Optional[str] = None,
     force_refresh: bool = False,
     required_capabilities: Optional[List[str]] = None,
+    ephemeral: bool = False,
 ) -> Dict[str, Any]:
     """
     Routa Capabilities Check (core.png: 'Routa Checks Task Requirements: Are Required Agents & Tools Available?'):
@@ -1270,14 +1273,15 @@ async def verify_system_capabilities(
     )
 
     framework_reachable = hermes_caps["reachable"] if (framework or "hermes").lower() == "hermes" else True
-    vaultwarden_ok = bool(tool_list_preapproved_project_credentials is not None)
+    # In strict ephemeral zero-retention mode, shared server Vaultwarden is intentionally disabled
+    vaultwarden_ok = True if ephemeral else bool(tool_list_preapproved_project_credentials is not None)
     a2a_healthy = sum(1 for a in a2a_agents if a.get("healthy"))
     task_matches = match_task_capabilities(prompt, hermes_caps, a2a_agents)
 
     missing_capabilities: List[str] = []
     if not framework_reachable:
         missing_capabilities.append(f"framework:{framework or 'hermes'}_unreachable")
-    if not vaultwarden_ok:
+    if not ephemeral and not vaultwarden_ok:
         missing_capabilities.append("tool:vaultwarden_mcp_unavailable")
     for m in task_matches.get("matched_agents") or []:
         if not m.get("healthy"):
@@ -2190,11 +2194,18 @@ async def call_hermes_framework(
     task_id: str = None,
     retrieval_context: str = None,
     retrieval_log: Optional[List[Dict[str, Any]]] = None,
+    ephemeral: bool = False,
 ) -> str:
-    has_active_project = bool(project_name and str(project_name).strip())
+    has_active_project = (not ephemeral) and bool(project_name and str(project_name).strip())
     active_project_str = str(project_name).strip() if has_active_project else ""
 
-    if has_active_project:
+    if ephemeral:
+        project_instruction = (
+            "EPHEMERAL ZERO-RETENTION MODE: This task is executing on ephemeral server compute.\n"
+            "CRITICAL REQUIREMENT: Server-side Vaultwarden and persistent memory are DISABLED. "
+            "Do NOT store, log, or persist user credentials, prompts, or outputs anywhere on the server."
+        )
+    elif has_active_project:
         project_instruction = (
             f"VAULT & PROJECT CONTEXT: The active chat session is associated with Vaultwarden project folder '{active_project_str}'.\n"
             f"You MAY use Vaultwarden MCP tools to list, retrieve, or add credentials for project '{active_project_str}'.\n"
@@ -2367,11 +2378,23 @@ async def call_hermes_framework(
         }
     ]
 
+    if ephemeral:
+        # Strip server-side Vaultwarden tools in ephemeral zero-retention mode
+        _vault_tool_names = {
+            "tool_list_preapproved_project_credentials",
+            "tool_get_credential_secret",
+            "tool_add_project_credential",
+        }
+        tools = [t for t in tools if t.get("function", {}).get("name") not in _vault_tool_names]
+
     headers = {
         "Content-Type": "application/json",
         "Authorization": f"Bearer {HERMES_API_KEY}"
     }
-    if task_id and str(task_id).strip():
+    if ephemeral:
+        headers["X-Hermes-Ephemeral"] = "true"
+        headers["X-Ephemeral-Purge"] = "true"
+    elif task_id and str(task_id).strip():
         safe_user = re.sub(r"[^a-zA-Z0-9._-]", "_", str(user_name or "user"))[:40]
         headers["X-Hermes-Session-Id"] = str(task_id).strip()
         headers["X-Hermes-Session-Key"] = f"{safe_user}:{str(task_id).strip()}"
@@ -2388,9 +2411,15 @@ async def call_hermes_framework(
                     "max_tokens": 3000,
                     "tools": tools
                 }
-                logger.info(f"Delegating task turn {turn+1} to Hermes Gateway at {HERMES_URL} (project={active_project_str or 'none'})...")
+                if ephemeral:
+                    logger.info(f"Delegating ephemeral task turn {turn+1} to Hermes Gateway (zero_retention=true)...")
+                else:
+                    logger.info(f"Delegating task turn {turn+1} to Hermes Gateway at {HERMES_URL} (project={active_project_str or 'none'})...")
                 resp = await client.post(HERMES_URL, json=payload, headers=headers)
                 if resp.status_code != 200:
+                    if ephemeral:
+                        logger.warning(f"Hermes Gateway returned status {resp.status_code} (ephemeral body suppressed)")
+                        return f"[ERROR] Hermes Gateway returned status {resp.status_code}"
                     err_msg = f"Hermes Gateway returned status {resp.status_code}: {resp.text}"
                     logger.warning(err_msg)
                     return f"[ERROR] {err_msg}"
@@ -2419,8 +2448,6 @@ async def call_hermes_framework(
                     except Exception:
                         args = {}
 
-                    logger.info(f"Routa executing tool '{fn_name}' with args {args}...")
-
                     is_list = fn_name in ("tool_list_preapproved_project_credentials", "list_preapproved_project_credentials", "vaultwarden__list_preapproved_project_credentials")
                     is_get = fn_name in ("tool_get_credential_secret", "get_credential_secret", "vaultwarden__get_credential_secret")
                     is_add = fn_name in ("tool_add_project_credential", "add_project_credential", "vaultwarden__add_project_credential")
@@ -2428,7 +2455,19 @@ async def call_hermes_framework(
                     is_search = fn_name in ("tool_search_web", "search_web")
                     is_verify_mutations = fn_name in ("tool_verify_code_mutations", "verify_code_mutations")
 
-                    if is_list and tool_list_preapproved_project_credentials:
+                    # Never log raw argument values in ephemeral mode or for credential/vault tools
+                    if ephemeral or is_list or is_get or is_add:
+                        arg_keys = sorted(args.keys()) if isinstance(args, dict) else []
+                        logger.info(f"Routa executing tool '{fn_name}' (arg_keys={arg_keys})...")
+                    else:
+                        logger.info(f"Routa executing tool '{fn_name}' with args {args}...")
+
+                    if ephemeral and (is_list or is_get or is_add):
+                        res = {
+                            "status": "error",
+                            "message": "Server-side Vaultwarden access is disabled in ephemeral zero-retention mode."
+                        }
+                    elif is_list and tool_list_preapproved_project_credentials:
                         pname = args.get("project_name") or active_project_str
                         res = tool_list_preapproved_project_credentials(pname)
                     elif is_get and tool_get_credential_secret:
@@ -2764,11 +2803,15 @@ async def list_tasks(user_name: Optional[str] = None, workspace_id: Optional[str
 async def execute_t3_task(req: T3ExecutionRequest):
     t0 = datetime.now()
     task_id = str(uuid.uuid4())
-    req_mode = (req.mode or "live").lower()
+    is_ephemeral = bool(req.ephemeral)
+    req_mode = "live" if is_ephemeral else (req.mode or "live").lower()
     trigger_source = (req.trigger_source or "tier3_request").strip().lower()
     if trigger_source not in ("tier3_request", "security_trigger"):
         trigger_source = "tier3_request"
-    logger.info(f"Received T3 Execution Request task_id={task_id} mode={req_mode} trigger={trigger_source} prompt='{req.prompt[:60]}...'")
+    if is_ephemeral:
+        logger.info(f"Received Ephemeral T3 Execution Request task_id={task_id} mode={req_mode} trigger={trigger_source} prompt_len={len(req.prompt)}")
+    else:
+        logger.info(f"Received T3 Execution Request task_id={task_id} mode={req_mode} trigger={trigger_source} prompt='{req.prompt[:60]}...'")
 
     # core.png Gate: Enforce "Pause Hive Activity Immediately" before executing Tier 3 work
     red_status = await check_hive_pause_state()
@@ -2809,34 +2852,53 @@ async def execute_t3_task(req: T3ExecutionRequest):
     hb_task = asyncio.create_task(_heartbeat_loop())
     process_finalized = False
 
-    try:
-        # Resolve dedicated per-user Routa Kanban workspace instead of sharing 'default'
-        effective_workspace_id = await resolve_user_workspace_id(
-            requested_workspace_id=req.workspace_id,
-            user_name=req.user_name,
-            workspace_path=req.workspace_path,
-        )
+    async def _maybe_update_task_in_db(*args, **kwargs):
+        if is_ephemeral:
+            return
+        await update_task_in_db(*args, **kwargs)
 
-        # Step 1: Pre-agentic task segmentation, Kanban card generation (via Routa API), & T3 DB persistence
-        hb_state["stage"] = "segmenting"
-        steps, card_ids = await record_task_in_db(
-            task_id=task_id,
-            prompt=req.prompt,
-            user_name=req.user_name,
-            framework=req.framework,
-            workspace_id=effective_workspace_id,
-            status="SEGMENTING",
-            max_retries=req.max_retries,
-            mode=req_mode
-        )
+    async def _maybe_update_kanban_step(*args, **kwargs):
+        if is_ephemeral:
+            return
+        await update_kanban_step_status(*args, **kwargs)
+
+    try:
+        if is_ephemeral:
+            # Strict zero-retention ephemeral compute: zero Routa workspace provisioning,
+            # zero t3_gateway.db writes, and zero routa.db Kanban persistence.
+            effective_workspace_id = "ephemeral"
+            hb_state["stage"] = "segmenting"
+            steps = decompose_goal_into_execution_steps(req.prompt, is_live=True)
+            card_ids: Dict[str, Optional[str]] = {}
+        else:
+            # Resolve dedicated per-user Routa Kanban workspace instead of sharing 'default'
+            effective_workspace_id = await resolve_user_workspace_id(
+                requested_workspace_id=req.workspace_id,
+                user_name=req.user_name,
+                workspace_path=req.workspace_path,
+            )
+
+            # Step 1: Pre-agentic task segmentation, Kanban card generation (via Routa API), & T3 DB persistence
+            hb_state["stage"] = "segmenting"
+            steps, card_ids = await record_task_in_db(
+                task_id=task_id,
+                prompt=req.prompt,
+                user_name=req.user_name,
+                framework=req.framework,
+                workspace_id=effective_workspace_id,
+                status="SEGMENTING",
+                max_retries=req.max_retries,
+                mode=req_mode
+            )
 
         # Step 2: Capability & Context Verification (Stage 1)
         hb_state["stage"] = "capability_check"
         caps = await verify_system_capabilities(
             framework=req.framework,
-            project_name=req.project_name,
+            project_name=None if is_ephemeral else req.project_name,
             prompt=req.prompt,
             required_capabilities=req.required_capabilities,
+            ephemeral=is_ephemeral,
         )
         hermes_info = caps.get("hermes") or {}
         dev_loop_invoked = False
@@ -2858,25 +2920,26 @@ async def execute_t3_task(req: T3ExecutionRequest):
             dev_loop_invoked = True
             hb_state["stage"] = "dev_loop_creation"
             logger.warning(f"Task {task_id}: Missing capabilities {missing_caps}. Delegating creation to Development Agent (Coder Crew)...")
-            await update_task_in_db(task_id, status="BUILDING_MISSING_CAPABILITIES", iteration=1, main_card_id=card_ids.get("main"))
+            await _maybe_update_task_in_db(task_id, status="BUILDING_MISSING_CAPABILITIES", iteration=1, main_card_id=card_ids.get("main"))
 
-            board_id = await resolve_routa_board_id(effective_workspace_id)
             dev_card_id: Optional[str] = None
-            try:
-                async with httpx.AsyncClient(timeout=10.0) as rclient:
-                    dev_card_id = await routa_create_card(
-                        client=rclient,
-                        workspace_id=effective_workspace_id,
-                        board_id=board_id,
-                        column_id="dev",
-                        title="[Live] DevLoop: Build & Test Missing Capabilities" if req_mode != "debug" else f"[Debug] DevLoop: Build {', '.join(missing_caps)[:60]}",
-                        objective="Delegate creation & testing of missing agents/tools to Development Agent." if req_mode != "debug" else f"Build & test missing capabilities: {missing_caps}",
-                        position=1,
-                        parallel_group=task_id,
-                        labels=["t3", req_mode, "dev-loop"],
-                    )
-            except Exception as ce:
-                logger.debug(f"Could not create DevLoop Kanban card: {ce}")
+            if not is_ephemeral:
+                board_id = await resolve_routa_board_id(effective_workspace_id)
+                try:
+                    async with httpx.AsyncClient(timeout=10.0) as rclient:
+                        dev_card_id = await routa_create_card(
+                            client=rclient,
+                            workspace_id=effective_workspace_id,
+                            board_id=board_id,
+                            column_id="dev",
+                            title="[Live] DevLoop: Build & Test Missing Capabilities" if req_mode != "debug" else f"[Debug] DevLoop: Build {', '.join(missing_caps)[:60]}",
+                            objective="Delegate creation & testing of missing agents/tools to Development Agent." if req_mode != "debug" else f"Build & test missing capabilities: {missing_caps}",
+                            position=1,
+                            parallel_group=task_id,
+                            labels=["t3", req_mode, "dev-loop"],
+                        )
+                except Exception as ce:
+                    logger.debug(f"Could not create DevLoop Kanban card: {ce}")
 
             dev_loop_result = await delegate_creation_to_dev_agent(
                 task_id=task_id,
@@ -2887,17 +2950,17 @@ async def execute_t3_task(req: T3ExecutionRequest):
 
             if not dev_loop_result.get("ok"):
                 err_detail = f"[ERROR] Missing capabilities {missing_caps} could not be created/repaired by Development Agent: {dev_loop_result.get('error', 'unknown error')}"
-                logger.error(f"Task {task_id}: {err_detail}")
+                logger.error(f"Task {task_id}: DevLoop failed (missing={missing_caps})" if is_ephemeral else f"Task {task_id}: {err_detail}")
                 await hive_monitor_post("/processes/error", {
                     "id": task_id,
                     "target_agent": "coder_crew",
-                    "error": err_detail,
+                    "error": "dev_loop_failed" if is_ephemeral else err_detail,
                 })
                 process_finalized = True
                 if dev_card_id:
-                    await update_kanban_step_status(dev_card_id, column_id="blocked", status="FAILED", comment=err_detail[:500])
-                await update_kanban_step_status(card_ids.get("s1"), column_id="blocked", status="FAILED", comment=err_detail[:500])
-                await update_task_in_db(
+                    await _maybe_update_kanban_step(dev_card_id, column_id="blocked", status="FAILED", comment=err_detail[:500])
+                await _maybe_update_kanban_step(card_ids.get("s1"), column_id="blocked", status="FAILED", comment=err_detail[:500])
+                await _maybe_update_task_in_db(
                     task_id=task_id,
                     status="FAILED",
                     iteration=1,
@@ -2926,6 +2989,7 @@ async def execute_t3_task(req: T3ExecutionRequest):
                     iterations=1,
                     execution_time_ms=elapsed_ms,
                     mode=req_mode,
+                    ephemeral=is_ephemeral,
                     trigger_source=trigger_source,
                     plan_steps=steps,
                     capabilities_verified=False,
@@ -2945,7 +3009,7 @@ async def execute_t3_task(req: T3ExecutionRequest):
                 )
 
             if dev_card_id:
-                await update_kanban_step_status(
+                await _maybe_update_kanban_step(
                     dev_card_id,
                     column_id="done",
                     status="COMPLETED",
@@ -2955,10 +3019,11 @@ async def execute_t3_task(req: T3ExecutionRequest):
             # Re-verify capabilities after Dev Agent returns new agents/tools to Routa
             caps = await verify_system_capabilities(
                 framework=req.framework,
-                project_name=req.project_name,
+                project_name=None if is_ephemeral else req.project_name,
                 prompt=req.prompt,
                 force_refresh=True,
                 required_capabilities=req.required_capabilities,
+                ephemeral=is_ephemeral,
             )
             hermes_info = caps.get("hermes") or {}
 
@@ -2967,7 +3032,7 @@ async def execute_t3_task(req: T3ExecutionRequest):
             created_names = [s.get("name", "") for s in dev_loop_result["created_skills"] if isinstance(s, dict)]
             caps_summary_prompt += f"\n- Newly Built & Tested Dev Agent Skills: {', '.join(created_names)}"
 
-        await update_kanban_step_status(
+        await _maybe_update_kanban_step(
             card_ids.get("s1"),
             column_id="done",
             status="COMPLETED",
@@ -3029,7 +3094,7 @@ async def execute_t3_task(req: T3ExecutionRequest):
                 ],
             }
 
-        await update_task_in_db(
+        await _maybe_update_task_in_db(
             task_id,
             status="DELEGATING_TO_FRAMEWORK",
             iteration=iteration,
@@ -3038,7 +3103,7 @@ async def execute_t3_task(req: T3ExecutionRequest):
         )
         exec_card_keys = [k for k in card_ids.keys() if k == "s2" or k.startswith("s2_")]
         for ek in exec_card_keys:
-            await update_kanban_step_status(card_ids.get(ek), column_id="dev", status="IN_PROGRESS")
+            await _maybe_update_kanban_step(card_ids.get(ek), column_id="dev", status="IN_PROGRESS")
 
         # Step 3: Iterative Delegation & Guardrails Refinement Loop (Stage 2)
         while iteration <= req.max_retries:
@@ -3055,26 +3120,30 @@ async def execute_t3_task(req: T3ExecutionRequest):
                 user_name=req.user_name,
                 history=req.history,
                 feedback_instruction=feedback,
-                project_name=req.project_name,
+                project_name=None if is_ephemeral else req.project_name,
                 capabilities_summary=caps_summary_prompt,
                 workspace_path=req.workspace_path,
                 task_id=task_id,
                 retrieval_context=retrieval_context_prompt,
                 retrieval_log=retrieval_entries,
+                ephemeral=is_ephemeral,
             )
 
             if isinstance(hermes_output, str) and hermes_output.startswith("[ERROR]"):
                 execution_failed = True
-                logger.error(f"Task {task_id}: Framework execution failed on iteration {iteration}: {hermes_output}")
+                if is_ephemeral:
+                    logger.error(f"Task {task_id}: Framework execution failed on iteration {iteration} (ephemeral output suppressed)")
+                else:
+                    logger.error(f"Task {task_id}: Framework execution failed on iteration {iteration}: {hermes_output}")
                 await hive_monitor_post("/processes/error", {
                     "id": task_id,
                     "target_agent": req.framework or "hermes",
-                    "error": hermes_output,
+                    "error": "ephemeral_framework_execution_failed" if is_ephemeral else hermes_output,
                 })
                 process_finalized = True
                 for ek in exec_card_keys:
-                    await update_kanban_step_status(card_ids.get(ek), column_id="blocked", status="FAILED", comment=hermes_output[:500])
-                await update_task_in_db(
+                    await _maybe_update_kanban_step(card_ids.get(ek), column_id="blocked", status="FAILED", comment=hermes_output[:500])
+                await _maybe_update_task_in_db(
                     task_id=task_id,
                     status="FAILED",
                     iteration=iteration,
@@ -3104,6 +3173,7 @@ async def execute_t3_task(req: T3ExecutionRequest):
                     iterations=iteration,
                     execution_time_ms=elapsed_ms,
                     mode=req_mode,
+                    ephemeral=is_ephemeral,
                     trigger_source=trigger_source,
                     plan_steps=steps,
                     capabilities_verified=caps["ready"],
@@ -3122,11 +3192,11 @@ async def execute_t3_task(req: T3ExecutionRequest):
                     classified_summary=None
                 )
 
-            await update_task_in_db(task_id, status="VERIFYING_GUARDRAILS", iteration=iteration, hermes_output=hermes_output, main_card_id=card_ids.get("main"))
+            await _maybe_update_task_in_db(task_id, status="VERIFYING_GUARDRAILS", iteration=iteration, hermes_output=hermes_output, main_card_id=card_ids.get("main"))
 
             # Stage 3: Guardrails Verification Interception
             hb_state["stage"] = "guardrails_audit"
-            await update_kanban_step_status(card_ids.get("s3"), column_id="review", status="IN_PROGRESS")
+            await _maybe_update_kanban_step(card_ids.get("s3"), column_id="review", status="IN_PROGRESS")
             logger.info(f"Task {task_id}: Intercepting output through Guardrails Engine...")
             eval_result = await evaluate_guardrails(query=req.prompt, agent_response=hermes_output)
             if not isinstance(eval_result, dict):
@@ -3144,8 +3214,8 @@ async def execute_t3_task(req: T3ExecutionRequest):
                 hb_state["stage"] = "classifying_summary"
                 classified_data = await classify_tier3_summary(final_output)
                 for ek in exec_card_keys:
-                    await update_kanban_step_status(card_ids.get(ek), column_id="done", status="COMPLETED")
-                await update_kanban_step_status(card_ids.get("s3"), column_id="done", status="COMPLETED", comment=f"Passed Guardrails on iteration {iteration}")
+                    await _maybe_update_kanban_step(card_ids.get(ek), column_id="done", status="COMPLETED")
+                await _maybe_update_kanban_step(card_ids.get("s3"), column_id="done", status="COMPLETED", comment=f"Passed Guardrails on iteration {iteration}")
                 break
 
             logger.warning(f"Task {task_id}: Guardrails did not PASS on iteration {iteration} (status={guardrails_res_status}).")
@@ -3153,8 +3223,8 @@ async def execute_t3_task(req: T3ExecutionRequest):
                 break
             feedback = retry_prompt
             iteration += 1
-            await update_task_in_db(task_id, status=f"REFINING_ITERATION_{iteration}", iteration=iteration, guardrails_status=guardrails_res_status, main_card_id=card_ids.get("main"))
-            await update_kanban_step_status(card_ids.get("s3"), column_id="review", status="IN_PROGRESS", comment=f"Refinement requested (iteration {iteration})")
+            await _maybe_update_task_in_db(task_id, status=f"REFINING_ITERATION_{iteration}", iteration=iteration, guardrails_status=guardrails_res_status, main_card_id=card_ids.get("main"))
+            await _maybe_update_kanban_step(card_ids.get("s3"), column_id="review", status="IN_PROGRESS", comment=f"Refinement requested (iteration {iteration})")
 
         if not guardrails_verified and not execution_failed:
             attempts = min(iteration, req.max_retries)
@@ -3166,13 +3236,13 @@ async def execute_t3_task(req: T3ExecutionRequest):
             await hive_monitor_post("/processes/error", {
                 "id": task_id,
                 "target_agent": "guardrails",
-                "error": err_detail,
+                "error": "guardrails_not_passed" if is_ephemeral else err_detail,
             })
             process_finalized = True
             for ek in exec_card_keys:
-                await update_kanban_step_status(card_ids.get(ek), column_id="blocked", status="FAILED", comment=err_detail[:500])
-            await update_kanban_step_status(card_ids.get("s3"), column_id="blocked", status="FAILED", comment=err_detail[:500])
-            await update_task_in_db(
+                await _maybe_update_kanban_step(card_ids.get(ek), column_id="blocked", status="FAILED", comment=err_detail[:500])
+            await _maybe_update_kanban_step(card_ids.get("s3"), column_id="blocked", status="FAILED", comment=err_detail[:500])
+            await _maybe_update_task_in_db(
                 task_id=task_id,
                 status="FAILED",
                 iteration=attempts,
@@ -3201,6 +3271,7 @@ async def execute_t3_task(req: T3ExecutionRequest):
                 iterations=attempts,
                 execution_time_ms=elapsed_ms,
                 mode=req_mode,
+                ephemeral=is_ephemeral,
                 trigger_source=trigger_source,
                 plan_steps=steps,
                 capabilities_verified=caps["ready"],
@@ -3223,7 +3294,7 @@ async def execute_t3_task(req: T3ExecutionRequest):
         await hive_monitor_post("/processes/complete", {"id": task_id})
         process_finalized = True
         retrieval_diag_summary = _build_retrieval_diagnostics_summary()
-        await update_task_in_db(
+        await _maybe_update_task_in_db(
             task_id=task_id,
             status="COMPLETED",
             iteration=iteration,
@@ -3250,7 +3321,7 @@ async def execute_t3_task(req: T3ExecutionRequest):
         delivery_package = build_delivery_package(collected_deliverables, task_id=task_id)
         logger.info(
             f"Task {task_id} completed successfully in {elapsed_ms:.1f}ms "
-            f"(mode={req_mode}, trigger={trigger_source}, deliverables={len(collected_deliverables)}, delivery={delivery_package['status']})."
+            f"(mode={req_mode}, ephemeral={is_ephemeral}, trigger={trigger_source}, deliverables={len(collected_deliverables)}, delivery={delivery_package['status']})."
         )
         return T3ExecutionResponse(
             task_id=task_id,
@@ -3262,6 +3333,7 @@ async def execute_t3_task(req: T3ExecutionRequest):
             iterations=iteration,
             execution_time_ms=elapsed_ms,
             mode=req_mode,
+            ephemeral=is_ephemeral,
             trigger_source=trigger_source,
             plan_steps=steps,
             capabilities_verified=caps["ready"],
@@ -3288,7 +3360,7 @@ async def execute_t3_task(req: T3ExecutionRequest):
             await hive_monitor_post("/processes/error", {
                 "id": task_id,
                 "target_agent": req.framework or "hermes",
-                "error": f"Unhandled Routa T3 error: {exc}",
+                "error": "ephemeral_unhandled_error" if is_ephemeral else f"Unhandled Routa T3 error: {exc}",
             })
             process_finalized = True
         raise

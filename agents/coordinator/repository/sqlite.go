@@ -15,11 +15,34 @@ type SQLiteRepository struct {
 	db *sql.DB
 }
 
-// NewSQLiteRepository creates and initializes a new SQLite repository.
+// ValidateSQLCipherKey enforces a strong, non-placeholder SQLCIPHER_KEY when disk persistence is enabled.
+func ValidateSQLCipherKey(rawKey string) (string, error) {
+	key := strings.TrimSpace(rawKey)
+	if key == "" {
+		return "", fmt.Errorf("SQLCIPHER_KEY is required when disk persistence (COORDINATOR_PERSIST_DB=true) is enabled")
+	}
+	lower := strings.ToLower(key)
+	for _, forbidden := range []string{
+		"change-me-in-production",
+		"change-me-sqlcipher-key",
+		"your-sqlcipher-encryption-key-here",
+	} {
+		if lower == forbidden {
+			return "", fmt.Errorf("SQLCIPHER_KEY must not use a default/placeholder value")
+		}
+	}
+	if len(key) < 16 {
+		return "", fmt.Errorf("SQLCIPHER_KEY must be at least 16 characters long")
+	}
+	return key, nil
+}
+
+// NewSQLiteRepository creates and initializes a new encrypted SQLite/SQLCipher repository.
+// Fails closed if SQLCIPHER_KEY is unset, weak, or a known placeholder.
 func NewSQLiteRepository(dbPath string) (ConversationRepository, error) {
-	rawKey := strings.TrimSpace(os.Getenv("SQLCIPHER_KEY"))
-	if rawKey == "" {
-		rawKey = "change-me-in-production"
+	rawKey, err := ValidateSQLCipherKey(os.Getenv("SQLCIPHER_KEY"))
+	if err != nil {
+		return nil, err
 	}
 	key := url.QueryEscape(rawKey)
 	dsn := fmt.Sprintf("%s?_pragma_key=%s&_pragma_cipher_page_size=4096", dbPath, key)

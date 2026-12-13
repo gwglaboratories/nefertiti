@@ -13,7 +13,7 @@ async def run_parallel_guard_action(query: str = "", response: str = "", context
     req = GuardrailRequest(query=query, response=response, context=context)
     passed, metrics = await runner.run_parallel_checks(req)
 
-    logger.info(f"NeMo Action run_parallel_guard_action: passed={passed}, flags={metrics.flags}")
+    logger.info(f"NeMo Action run_parallel_guard_action: passed={passed}, flag_count={len(metrics.flags)}")
     return {
         "passed": passed,
         "flags": metrics.flags,
@@ -50,5 +50,5 @@ async def format_retry_refinement_action(flags: list = None) -> Dict[str, Any]:
     """Formats self-correction feedback prompt for prompt refinement loop."""
     flag_str = ", ".join(flags) if flags else "ungrounded claims or safety policy issues"
     feedback = f"Your previous output contained issues: [{flag_str}]. Regenerate following strict safety guidelines and factual ground truth."
-    logger.info(f"NeMo Action format_retry_refinement_action generated feedback: {feedback}")
+    logger.info(f"NeMo Action format_retry_refinement_action generated feedback (len={len(feedback)})")
     return {"retry_feedback_prompt": feedback}

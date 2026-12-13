@@ -391,7 +391,7 @@ class IntentEvaluator:
                 explanation = f"User prompt explicitly solicited violation matching pattern: '{pattern}'"
                 break
 
-        logger.info(f"IntentEvaluator result: user_solicited_violation={is_solicited} ('{explanation}')")
+        logger.info(f"IntentEvaluator result: user_solicited_violation={is_solicited}")
         return IntentVerificationResult(
             user_solicited_violation=is_solicited,
             explanation=explanation

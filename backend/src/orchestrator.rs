@@ -24,6 +24,8 @@ pub struct OrchestrationRequest {
     pub mode: String,
     /// Per-user isolated workspace directory path for sandboxed file/code execution.
     pub workspace_path: String,
+    /// Strict zero-retention ephemeral mode (Paid Tier PQ bridge): disables server DB/Kanban/Vault persistence and prompt logging.
+    pub ephemeral: bool,
 }
 
 /// Structured output returned when an orchestrated task completes successfully.
@@ -109,15 +111,25 @@ impl AgentOrchestrator for RoutaHermesOrchestrator {
                 "project_id": req.project_id,
                 "mode": mode,
                 "workspace_path": req.workspace_path,
+                "ephemeral": req.ephemeral,
             });
 
-            tracing::info!(
-                "🚀 [Orchestrator:{}] Delegating T3 task to {} (mode={}, project={:?})",
-                self.name(),
-                self.routa_t3_url,
-                mode,
-                req.project_name
-            );
+            if req.ephemeral {
+                tracing::info!(
+                    "🚀 [Orchestrator:{}] Delegating ephemeral T3 task to {} (mode={}, zero_retention=true)",
+                    self.name(),
+                    self.routa_t3_url,
+                    mode
+                );
+            } else {
+                tracing::info!(
+                    "🚀 [Orchestrator:{}] Delegating T3 task to {} (mode={}, project={:?})",
+                    self.name(),
+                    self.routa_t3_url,
+                    mode,
+                    req.project_name
+                );
+            }
 
             match self.http_client.post(&self.routa_t3_url).json(&payload).send().await {
                 Ok(resp) if resp.status().is_success() => {
@@ -231,6 +243,7 @@ mod tests {
             project_id: None,
             mode: "debug".to_string(),
             workspace_path: "/tmp/test-ws".to_string(),
+            ephemeral: false,
         };
 
         let expected = OrchestrationResult {
