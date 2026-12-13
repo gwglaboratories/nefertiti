@@ -73,6 +73,7 @@ export class HiveService {
           id: m.id || Date.now().toString(),
           role: m.role === 'ai' ? 'assistant' : m.role === 'user' ? 'user' : m.role || 'assistant',
           content: m.content || '',
+          tier: typeof m.tier === 'string' && m.tier.trim() ? m.tier.trim() : undefined,
           timestamp: typeof m.timestamp === 'number' ? new Date(m.timestamp).toISOString() : (m.timestamp || new Date().toISOString())
         }));
       }

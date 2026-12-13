@@ -76,6 +76,7 @@ export function useHive(isLiveKitActive: boolean = false) {
   const chatMlkemSessionRef = useRef<MlkemSession | null>(null);
   const mlkemRetriedRef = useRef<boolean>(false);
   const pendingAckMsgIdRef = useRef<string | null>(null);
+  const pendingTurnTierRef = useRef<string | undefined>(undefined);
 
   // Web Audio API Context Ref for unlocking autoplay
   const sharedAudioCtxRef = useRef<AudioContext | null>(null);
@@ -638,7 +639,14 @@ export function useHive(isLiveKitActive: boolean = false) {
         } else if (msg.type === 'error' && (msg.code === 'UNAUTHORIZED' || msg.code === 'MLKEM_REQUIRED')) {
           console.error('WebSocket authentication rejected:', msg.message);
           setStatus('disconnected');
+        } else if (msg.type === 'tier') {
+          if (typeof msg.tier === 'string' && msg.tier.trim()) {
+            pendingTurnTierRef.current = msg.tier.trim();
+          }
         } else if (msg.type === 'research.started') {
+          if (typeof msg.tier === 'string' && msg.tier.trim()) {
+            pendingTurnTierRef.current = msg.tier.trim();
+          }
           // Track the transient ack bubble (T2/T2.5/T3) so research.complete replaces it cleanly
           setMessages(prev => {
             const last = prev[prev.length - 1];
@@ -651,6 +659,8 @@ export function useHive(isLiveKitActive: boolean = false) {
           // Background task running
         } else if (msg.type === 'research.complete') {
           const researchContent = (msg.content || '').trim();
+          const resolvedTier = msg.tier || pendingTurnTierRef.current;
+          pendingTurnTierRef.current = undefined;
           if (researchContent) {
             const ackIdToReplace = pendingAckMsgIdRef.current;
             pendingAckMsgIdRef.current = null;
@@ -658,7 +668,7 @@ export function useHive(isLiveKitActive: boolean = false) {
               id: Date.now().toString(),
               role: 'assistant',
               content: researchContent,
-              tier: msg.tier,
+              tier: resolvedTier,
               agentName: msg.agentName,
               timestamp: new Date().toISOString(),
             };
@@ -681,20 +691,22 @@ export function useHive(isLiveKitActive: boolean = false) {
           }
         } else if (msg.type === 'research.error') {
           pendingAckMsgIdRef.current = null;
+          pendingTurnTierRef.current = undefined;
           // Research failed silently
-        } else if (msg.type === 'chunk') {
+        } else if (msg.type === 'chunk' || msg.type === 'token') {
           const content = msg.content || '';
+          const chunkTier = msg.tier || pendingTurnTierRef.current;
           setMessages(prev => {
             const last = prev[prev.length - 1];
             if (last && last.role === 'assistant') {
-              return [...prev.slice(0, -1), { ...last, content: last.content + content, tier: msg.tier || last.tier }];
+              return [...prev.slice(0, -1), { ...last, content: last.content + content, tier: chunkTier || last.tier }];
             }
             if (content) {
               const newMsg: Message = {
                 id: (Date.now() + 1).toString(),
                 role: 'assistant',
                 content: content,
-                tier: msg.tier,
+                tier: chunkTier,
                 timestamp: new Date().toISOString()
               };
               return [...prev, newMsg];
@@ -721,12 +733,15 @@ export function useHive(isLiveKitActive: boolean = false) {
               id: (Date.now() + 1).toString(),
               role: 'assistant',
               content: toolContent,
+              tier: pendingTurnTierRef.current,
               timestamp: new Date().toISOString()
             };
             return [...prev, newMsg];
           });
         } else if (msg.type === 'done') {
           setIsStreaming(false);
+          const doneTier = msg.tier || pendingTurnTierRef.current;
+          pendingTurnTierRef.current = undefined;
           if (ttsEnabledRef.current) {
             ttsFlush();
           } else if (userMicActiveRef.current && startListeningCycleRef.current) {
@@ -751,14 +766,14 @@ export function useHive(isLiveKitActive: boolean = false) {
             setMessages(prev => {
               const last = prev[prev.length - 1];
               if (last && last.role === 'assistant') {
-                return [...prev.slice(0, -1), { ...last, content: finalContent, tier: msg.tier || last.tier }];
+                return [...prev.slice(0, -1), { ...last, content: finalContent, tier: doneTier || last.tier }];
               }
               if (finalContent) {
                 const newMsg: Message = {
                   id: (Date.now() + 1).toString(),
                   role: 'assistant',
                   content: finalContent,
-                  tier: msg.tier,
+                  tier: doneTier,
                   timestamp: new Date().toISOString()
                 };
                 return [...prev, newMsg];
@@ -769,25 +784,36 @@ export function useHive(isLiveKitActive: boolean = false) {
             if (ttsEnabledRef.current && !isLiveKitActiveRef.current && finalContent) {
               HiveService.speakText(finalContent);
             }
+          } else if (doneTier) {
+            setMessages(prev => {
+              const last = prev[prev.length - 1];
+              if (last && last.role === 'assistant' && !last.tier) {
+                return [...prev.slice(0, -1), { ...last, tier: doneTier }];
+              }
+              return prev;
+            });
           }
           loadConversations();
         } else if (msg.type === 'error') {
           setIsStreaming(false);
+          pendingTurnTierRef.current = undefined;
           console.error('Agent error:', msg.message);
         } else if (msg.type === 'confirmation_required') {
           setIsStreaming(false);
+          const confirmTier = msg.tier || pendingTurnTierRef.current;
+          pendingTurnTierRef.current = undefined;
           if (ttsEnabledRef.current) ttsFlush();
           
           setMessages(prev => {
             const filtered = prev.filter(m => !(m.role === 'assistant' && m.content === ''));
-            const text = msg.tier === 'T3'
+            const text = confirmTier === 'T3'
               ? `This task requires complex hive orchestration. Would you like me to proceed?`
               : `This task requires deep research. Would you like me to proceed?`;
             const confirmMsg: Message = {
               id: Date.now().toString(),
               role: 'assistant',
               content: text,
-              tier: msg.tier,
+              tier: confirmTier,
               isConfirmation: true,
               originalContent: msg.originalContent,
               timestamp: new Date().toISOString(),
@@ -797,6 +823,7 @@ export function useHive(isLiveKitActive: boolean = false) {
           loadConversations();
         } else if (msg.type === 'aborted') {
           setIsStreaming(false);
+          pendingTurnTierRef.current = undefined;
         }
         } catch (e) {
           console.error('WebSocket message parse error:', e);
@@ -823,6 +850,7 @@ export function useHive(isLiveKitActive: boolean = false) {
     }
 
     setIsStreaming(true);
+    pendingTurnTierRef.current = undefined;
 
     if (confirmed) {
       // Immediately dismiss the confirmation prompt and set progress message

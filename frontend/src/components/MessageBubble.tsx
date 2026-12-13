@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { motion } from 'framer-motion';
 import type { Message, AgentRole } from '../types/hive.types';
 import { Bot, Search, User, ShieldCheck, Zap, ChevronDown, Check, Tag, RefreshCw } from 'lucide-react';
@@ -16,9 +16,15 @@ const sanitizeUrl = (url: string | undefined) => sanitizeExternalUrl(url, true);
 
 export function MessageBubble({ message, userPrompt, onConfirm }: Props) {
   const isUser = message.role === 'user';
-  const currentTier = (message.tier || 'T1').toUpperCase();
+  const currentTier = (message.tier || 'T1').trim().toUpperCase();
   const [selectedTier, setSelectedTier] = useState<string>(currentTier);
   const [feedbackStatus, setFeedbackStatus] = useState<'idle' | 'submitting' | 'confirmed' | 'corrected'>('idle');
+
+  useEffect(() => {
+    if (feedbackStatus === 'idle') {
+      setSelectedTier(currentTier);
+    }
+  }, [currentTier, feedbackStatus]);
 
   const getIcon = (role: AgentRole) => {
     switch (role) {

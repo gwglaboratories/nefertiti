@@ -5635,7 +5635,7 @@ async fn perform_get_conversation(
     if let Some(pg) = &state.pg_pool {
         let client = pg.get().await.map_err(|e| e.to_string())?;
         let rows = client.query(
-            "SELECT id, role, content, extract(epoch from created_at)::bigint FROM conversations WHERE session_id = $1 ORDER BY created_at ASC",
+            "SELECT id, role, content, extract(epoch from created_at)::bigint, metadata FROM conversations WHERE session_id = $1 ORDER BY created_at ASC",
             &[&session_id]
         ).await.map_err(|e| e.to_string())?;
 
@@ -5644,10 +5644,14 @@ async fn perform_get_conversation(
         let messages: Vec<serde_json::Value> = rows.iter().map(|r| {
             let role_str: String = r.get(1);
             let created_at: i64 = r.get(3);
+            let meta_val: Option<serde_json::Value> = r.get(4);
+            let tier = meta_val
+                .and_then(|m| m.get("tier").and_then(|t| t.as_str()).map(|s| s.to_string()));
             json!({
                 "id": r.get::<_, String>(0),
                 "role": if role_str == "assistant" { "ai" } else { "user" },
                 "content": r.get::<_, String>(2),
+                "tier": tier,
                 "timestamp": created_at * 1000
             })
         }).collect();
@@ -5658,15 +5662,22 @@ async fn perform_get_conversation(
     let conn = sqlite_pool.get().map_err(|e| e.to_string())?;
 
     let mut stmt = conn
-        .prepare("SELECT id, role, content, created_at FROM conversations WHERE session_id = ? ORDER BY created_at ASC")
+        .prepare("SELECT id, role, content, created_at, metadata FROM conversations WHERE session_id = ? ORDER BY created_at ASC")
         .map_err(|e| e.to_string())?;
 
     let rows = stmt
         .query_map(rusqlite::params![&session_id], |row| {
+            let meta_str: Option<String> = row.get(4)?;
+            let tier = meta_str.and_then(|s| {
+                serde_json::from_str::<serde_json::Value>(&s)
+                    .ok()
+                    .and_then(|v| v.get("tier").and_then(|t| t.as_str()).map(|s| s.to_string()))
+            });
             Ok(json!({
                 "id": row.get::<_, String>(0)?,
                 "role": if row.get::<_, String>(1)? == "assistant" { "ai" } else { "user" },
                 "content": row.get::<_, String>(2)?,
+                "tier": tier,
                 "timestamp": row.get::<_, i64>(3)? * 1000
             }))
         })
@@ -11189,6 +11200,40 @@ mod tests {
         assert_eq!(r3.status(), reqwest::StatusCode::CREATED);
         let dec3 = decrypt_test_envelope(&ss, &r3.json::<serde_json::Value>().await.unwrap());
         assert_eq!(dec3["username"], "alice_p4");
+
+        let _ = std::fs::remove_file(&db_file);
+    }
+
+    #[tokio::test]
+    async fn test_perform_get_conversation_returns_tier_from_metadata() {
+        let db_file = std::env::temp_dir().join(format!("nefertiti_conv_tier_{}.db", Uuid::new_v4()));
+        let mgr = SqliteConnectionManager::file(&db_file);
+        let pool = r2d2::Pool::new(mgr).unwrap();
+        {
+            let conn = pool.get().unwrap();
+            conn.execute_batch(
+                "CREATE TABLE conversations (
+                    id TEXT PRIMARY KEY,
+                    session_id TEXT,
+                    role TEXT,
+                    content TEXT,
+                    created_at INTEGER,
+                    metadata TEXT
+                );
+                INSERT INTO conversations VALUES ('m1', 'sess-1', 'user', 'hi', 100, '{\"tier\":\"T2.5\"}');
+                INSERT INTO conversations VALUES ('m2', 'sess-1', 'assistant', 'deep answer', 101, '{\"tier\":\"T2.5\"}');
+                INSERT INTO conversations VALUES ('m3', 'sess-1', 'assistant', 'legacy answer', 102, NULL);",
+            )
+            .unwrap();
+        }
+
+        let state = build_phase3_test_state(Some(pool), "http://127.0.0.1:1".to_string());
+        let res = perform_get_conversation(&state, "u1", "tok", "sess-1").await.unwrap();
+        let msgs = res["messages"].as_array().unwrap();
+        assert_eq!(msgs.len(), 3);
+        assert_eq!(msgs[0]["tier"], "T2.5");
+        assert_eq!(msgs[1]["tier"], "T2.5");
+        assert!(msgs[2]["tier"].is_null());
 
         let _ = std::fs::remove_file(&db_file);
     }
