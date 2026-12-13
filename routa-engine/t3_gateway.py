@@ -312,6 +312,7 @@ class T3ExecutionResponse(BaseModel):
     retrieval_diagnostics: Optional[Dict[str, Any]] = None
     task_workspace: Optional[str] = None
     deliverables: Optional[List[Dict[str, Any]]] = None
+    delivery_package: Optional[Dict[str, Any]] = None
 
 
 _SKIP_DELIVERABLE_DIRS = {"__pycache__", "node_modules", ".git", ".venv", "venv", "target"}
@@ -403,6 +404,49 @@ def collect_task_deliverables(task_workspace: Optional[str]) -> List[Dict[str, A
 
     deliverables.sort(key=lambda d: d["name"])
     return deliverables
+
+
+def _sanitize_delivery_items(deliverables: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    items: List[Dict[str, Any]] = []
+    for d in deliverables or []:
+        if not isinstance(d, dict):
+            continue
+        items.append({
+            "name": d.get("name"),
+            "file_type": d.get("file_type"),
+            "size_bytes": d.get("size_bytes"),
+            "description": d.get("description"),
+        })
+    return items
+
+
+def build_delivery_package(
+    deliverables: List[Dict[str, Any]],
+    authorized_recipients: Optional[List[str]] = None,
+    task_id: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Package completed outputs for authorized recipients without leaking local paths."""
+    recipients = [r.strip() for r in (authorized_recipients or []) if isinstance(r, str) and r.strip()]
+    items = _sanitize_delivery_items(deliverables)
+    if not items:
+        status = "no_deliverables"
+        reason = "No completed output artifacts available to package."
+    elif not recipients:
+        status = "blocked_no_authorized_recipients"
+        reason = "Deliverables packaged but no authorized recipients were specified."
+    else:
+        status = "ready_for_delivery"
+        reason = "Deliverables packaged for authorized recipients."
+
+    return {
+        "task_id": task_id,
+        "status": status,
+        "reason": reason,
+        "authorized_recipients": recipients,
+        "deliverable_count": len(items),
+        "deliverables": items,
+        "packaged_at": datetime.now(timezone.utc).isoformat(),
+    }
 
 # Helper Functions & Kanban Task Management Engine (via Routa HTTP API)
 async def resolve_routa_board_id(workspace_id: str) -> Optional[str]:
@@ -3203,9 +3247,10 @@ async def execute_t3_task(req: T3ExecutionRequest):
 
         task_ws_dir = compute_task_workspace(req.workspace_path, task_id)
         collected_deliverables = collect_task_deliverables(task_ws_dir)
+        delivery_package = build_delivery_package(collected_deliverables, task_id=task_id)
         logger.info(
             f"Task {task_id} completed successfully in {elapsed_ms:.1f}ms "
-            f"(mode={req_mode}, trigger={trigger_source}, deliverables={len(collected_deliverables)})."
+            f"(mode={req_mode}, trigger={trigger_source}, deliverables={len(collected_deliverables)}, delivery={delivery_package['status']})."
         )
         return T3ExecutionResponse(
             task_id=task_id,
@@ -3236,6 +3281,7 @@ async def execute_t3_task(req: T3ExecutionRequest):
             retrieval_diagnostics=retrieval_diag_summary,
             task_workspace=task_ws_dir,
             deliverables=collected_deliverables,
+            delivery_package=delivery_package,
         )
     except Exception as exc:
         if not process_finalized:
