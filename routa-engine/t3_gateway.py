@@ -14,6 +14,7 @@ import re
 import ssl
 import sys
 import uuid
+import hmac
 import hashlib
 import sqlite3
 import json
@@ -24,7 +25,7 @@ from typing import List, Dict, Any, Optional
 from urllib.parse import urlparse
 
 import httpx
-from fastapi import FastAPI, HTTPException, BackgroundTasks
+from fastapi import FastAPI, HTTPException, BackgroundTasks, Header
 from pydantic import BaseModel, Field
 
 # Setup logging
@@ -2761,6 +2762,36 @@ async def list_frameworks():
             }
         ]
     }
+
+@app.delete("/api/v1/t3/users/{user_name}")
+async def delete_user_t3_tasks(
+    user_name: str,
+    x_internal_token: Optional[str] = Header(default=None, alias="X-Internal-Token"),
+):
+    """Purge all non-ephemeral T3 delegated task records for a deleted user (Privacy Policy Sec. 6 & 7)."""
+    expected = (INTERNAL_SERVICE_TOKEN or "local-dev-token").strip()
+    provided = (x_internal_token or "").strip()
+    if not expected or not provided or not hmac.compare_digest(provided, expected):
+        raise HTTPException(status_code=401, detail="Unauthorized: valid X-Internal-Token required")
+
+    target = (user_name or "").strip()
+    if not target:
+        raise HTTPException(status_code=400, detail="Missing user_name")
+
+    try:
+        conn = _open_t3_db()
+        cursor = conn.cursor()
+        cursor.execute(
+            "DELETE FROM t3_delegated_tasks WHERE LOWER(user_name) = LOWER(?)",
+            (target,),
+        )
+        deleted_count = cursor.rowcount if cursor.rowcount is not None else 0
+        conn.commit()
+        conn.close()
+        logger.info(f"Purged {deleted_count} T3 task record(s) for deleted account.")
+        return {"success": True, "deleted_tasks": deleted_count}
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
 
 @app.get("/api/v1/t3/tasks")
 async def list_tasks(user_name: Optional[str] = None, workspace_id: Optional[str] = None):

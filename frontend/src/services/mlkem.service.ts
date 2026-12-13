@@ -279,7 +279,17 @@ export class MlkemService {
     });
 
     if (!res.ok) {
-      const initialErrData = await res.json().catch(() => ({}));
+      let initialErrData = await res.json().catch(() => ({}));
+      if (initialErrData.encrypted && initialErrData.response_ciphertext_hex && initialErrData.response_iv_hex) {
+        try {
+          const decryptedErr = await this.decryptWithCryptoKey(
+            session.cryptoKey,
+            initialErrData.response_ciphertext_hex,
+            initialErrData.response_iv_hex
+          );
+          initialErrData = JSON.parse(decryptedErr);
+        } catch (_) {}
+      }
       const initialErrMsg = String(initialErrData.error || initialErrData.message || '');
 
       if (isMlkemSessionMismatch(res.status, initialErrMsg)) {
@@ -297,7 +307,17 @@ export class MlkemService {
           }),
         });
         if (!retryRes.ok) {
-          const retryErrData = await retryRes.json().catch(() => ({}));
+          let retryErrData = await retryRes.json().catch(() => ({}));
+          if (retryErrData.encrypted && retryErrData.response_ciphertext_hex && retryErrData.response_iv_hex) {
+            try {
+              const decryptedRetryErr = await this.decryptWithCryptoKey(
+                freshSession.cryptoKey,
+                retryErrData.response_ciphertext_hex,
+                retryErrData.response_iv_hex
+              );
+              retryErrData = JSON.parse(decryptedRetryErr);
+            } catch (_) {}
+          }
           throw new MlkemApiError(
             retryErrData.error || retryErrData.message || `HTTP ${retryRes.status}`,
             retryRes.status,

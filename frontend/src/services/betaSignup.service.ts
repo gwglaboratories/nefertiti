@@ -8,6 +8,8 @@
  * Submissions are saved to Postgres (table `beta_waitlist`) via POST /api/public/beta-signup
  * and automatically synced to Zoho Campaigns server-side via OAuth refresh token.
  */
+import { MlkemService, MlkemApiError } from './mlkem.service';
+
 export type BetaKind = 'open' | 'closed';
 
 export interface BetaSignupPayload {
@@ -22,14 +24,10 @@ export interface BetaSignupPayload {
   agreeToTerms?: boolean;
 }
 
-const API_URL = import.meta.env.VITE_API_URL ?? '';
-
 export const BetaSignupService = {
   async submit(payload: BetaSignupPayload & { website?: string }): Promise<void> {
-    const res = await fetch(`${API_URL}/api/public/beta-signup`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
+    try {
+      await MlkemService.sendEncryptedApiRequest('/api/public/beta-signup', {
         kind: payload.kind,
         nickname: payload.nickname,
         email: payload.email,
@@ -40,11 +38,12 @@ export const BetaSignupService = {
         interests: payload.interests,
         agree_to_terms: payload.agreeToTerms,
         website: payload.website,
-      }),
-    });
-    if (!res.ok) {
-      const data = await res.json().catch(() => ({}));
-      throw new Error(data.error || 'Something went wrong. Please try again.');
+      });
+    } catch (err: any) {
+      if (err instanceof MlkemApiError) {
+        throw new Error(err.message || 'Something went wrong. Please try again.');
+      }
+      throw new Error(err instanceof Error ? err.message : 'Something went wrong. Please try again.');
     }
   },
 };

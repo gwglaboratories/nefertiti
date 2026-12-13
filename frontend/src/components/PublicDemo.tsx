@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { Send, Sparkles, Bot, User, ExternalLink, RefreshCw, Zap, ArrowDown } from 'lucide-react';
 import { useVisualViewport } from '../hooks/useVisualViewport';
 import { ResearchMarkdown } from './ResearchMarkdown';
+import { MlkemService } from '../services/mlkem.service';
 
 const DEMO_DRAFT_KEY = 'nefertiti_demo_draft';
 const DEMO_SCROLL_KEY = 'nefertiti_demo_scroll';
@@ -146,24 +147,12 @@ export function PublicDemo() {
     setLoading(true);
 
     try {
-      const response = await fetch('/api/chat', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-        },
-        body: JSON.stringify({
-          message: promptToSend,
-          session_id: sessionId || `demo-${Date.now()}`,
-          token: 'guest_demo_user',
-        }),
+      const data = await MlkemService.sendEncryptedApiRequest('/api/chat', {
+        message: promptToSend,
+        session_id: sessionId || `demo-${Date.now()}`,
+        token: 'guest_demo_user',
       });
-
-      if (!response.ok) {
-        throw new Error(`Server status ${response.status}`);
-      }
-
-      const data = await response.json();
-      const assistantReply = data.response || 'Thank you for testing Nefertiti Demo.';
+      const assistantReply = data?.response || 'Thank you for testing Nefertiti Demo.';
 
       const botMsg: DemoMessage = {
         id: `bot-${Date.now()}`,

@@ -1217,10 +1217,11 @@ fn verify_pq_paid_auth(
         return Ok(verified);
     }
 
-    if verify_ws_jwt(&candidate, &state.jwt_secret).is_ok() {
+    if let Ok(sub) = verify_ws_jwt(&candidate, &state.jwt_secret) {
         return Ok(pq_paid_bridge::VerifiedProductKey {
             tier: "JWT".to_string(),
             expires_at: None,
+            account_hash: pq_paid_bridge::hash_account_bucket(&sub),
         });
     }
 
@@ -1271,15 +1272,16 @@ async fn pq_issue_trial_key_handler(
     (StatusCode::OK, Json(format_mlkem_response_with_key(resp, &ss)))
 }
 
-// POST /api/pq/chat — Ephemeral No-Logs LLM API Pass-Through (ML-KEM-768 encrypted, zero DB/logs)
+// POST /api/pq/chat — Ephemeral No-Logs LLM API Pass-Through (ML-KEM-768 encrypted, RAM-only guardrails, zero DB/logs)
 async fn pq_ephemeral_chat_handler(
     State(state): State<AppState>,
     headers: HeaderMap,
     Json(raw_val): Json<Value>,
 ) -> impl IntoResponse {
-    if let Err(err_resp) = verify_pq_paid_auth(&headers, &state) {
-        return err_resp;
-    }
+    let verified = match verify_pq_paid_auth(&headers, &state) {
+        Ok(v) => v,
+        Err(err_resp) => return err_resp,
+    };
 
     let fallback_sid = extract_mlkem_header_session(&headers);
     let (payload, ss): (Value, [u8; 32]) =
@@ -1287,6 +1289,26 @@ async fn pq_ephemeral_chat_handler(
             Ok(v) => v,
             Err((code, msg)) => return (code, Json(json!({ "error": msg }))),
         };
+
+    // Privacy Policy Sec. 3.B: Account-level volatile RAM check for rapid repeated guardrail refusals
+    let now_ts = chrono::Utc::now().timestamp();
+    if let Some(remaining_secs) = state
+        .pq_fifo_queue
+        .check_guardrail_suspended(&verified.account_hash, now_ts)
+        .await
+    {
+        return (
+            StatusCode::TOO_MANY_REQUESTS,
+            Json(format_mlkem_response_with_key(
+                json!({
+                    "error": "Account temporarily suspended due to repeated automated safety guardrail triggers.",
+                    "retry_after_seconds": remaining_secs,
+                    "ephemeral_purged": true
+                }),
+                &ss,
+            )),
+        );
+    }
 
     let messages = payload
         .get("messages")
@@ -1302,6 +1324,15 @@ async fn pq_ephemeral_chat_handler(
             )),
         );
     }
+
+    // Extract latest user prompt purely in RAM for stateless in-memory guardrail evaluation
+    let mut last_user_prompt = messages
+        .iter()
+        .rev()
+        .find(|m| m.get("role").and_then(|r| r.as_str()) == Some("user"))
+        .and_then(|m| m.get("content").and_then(|c| c.as_str()))
+        .unwrap_or("")
+        .to_string();
 
     let requested_model = payload
         .get("model")
@@ -1341,6 +1372,7 @@ async fn pq_ephemeral_chat_handler(
     let upstream_resp = match req.send().await {
         Ok(r) => r,
         Err(e) => {
+            last_user_prompt.clear();
             return (
                 StatusCode::BAD_GATEWAY,
                 Json(format_mlkem_response_with_key(
@@ -1352,6 +1384,7 @@ async fn pq_ephemeral_chat_handler(
     };
 
     if !upstream_resp.status().is_success() {
+        last_user_prompt.clear();
         let code = upstream_resp.status().as_u16();
         return (
             StatusCode::BAD_GATEWAY,
@@ -1365,6 +1398,7 @@ async fn pq_ephemeral_chat_handler(
     let body: Value = match upstream_resp.json().await {
         Ok(v) => v,
         Err(e) => {
+            last_user_prompt.clear();
             return (
                 StatusCode::BAD_GATEWAY,
                 Json(format_mlkem_response_with_key(
@@ -1375,7 +1409,7 @@ async fn pq_ephemeral_chat_handler(
         }
     };
 
-    let reply_text = body
+    let mut reply_text = body
         .get("choices")
         .and_then(|c| c.get(0))
         .and_then(|c0| c0.get("message"))
@@ -1389,6 +1423,54 @@ async fn pq_ephemeral_chat_handler(
         .unwrap_or("")
         .to_string();
 
+    // Privacy Policy Sec. 3.B: Stateless in-memory NeMo Guardrails check (zero prompt/response logging)
+    let fail_closed = std::env::var("PQ_GUARDRAILS_FAIL_CLOSED")
+        .map(|v| v.eq_ignore_ascii_case("true") || v == "1")
+        .unwrap_or(false);
+
+    let guardrails_status = match evaluate_guardrails(&state, &last_user_prompt, &reply_text, None, "T1").await {
+        Ok(eval_res) => {
+            let st = eval_res.status.clone();
+            if eval_res.status.eq_ignore_ascii_case("REFUSAL") {
+                let refusal_now = chrono::Utc::now().timestamp();
+                let (_cnt, _suspended_rem) = state
+                    .pq_fifo_queue
+                    .record_guardrail_refusal(&verified.account_hash, refusal_now)
+                    .await;
+                reply_text = if !eval_res.filtered_content.trim().is_empty() {
+                    eval_res.filtered_content
+                } else {
+                    "I cannot fulfill this request as it violates safety and security usage policies.".to_string()
+                };
+            } else if !eval_res.status.eq_ignore_ascii_case("PASSED")
+                && !eval_res.filtered_content.trim().is_empty()
+            {
+                reply_text = eval_res.filtered_content;
+            }
+            st
+        }
+        Err(_) => {
+            if fail_closed {
+                last_user_prompt.clear();
+                reply_text.clear();
+                return (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    Json(format_mlkem_response_with_key(
+                        json!({
+                            "error": "Automated safety guardrails are temporarily unavailable.",
+                            "ephemeral_purged": true
+                        }),
+                        &ss,
+                    )),
+                );
+            }
+            "UNAVAILABLE".to_string()
+        }
+    };
+
+    // Flush user prompt from RAM immediately
+    last_user_prompt.clear();
+
     let resp_json = json!({
         "model": llm_cfg.model,
         "choices": [{
@@ -1399,6 +1481,7 @@ async fn pq_ephemeral_chat_handler(
             }
         }],
         "response": reply_text,
+        "guardrails_status": guardrails_status,
         "ephemeral_purged": true
     });
 
@@ -1945,6 +2028,15 @@ async fn handle_ws_mlkem_socket(mut socket: WebSocket, state: AppState) {
     }
 }
 
+async fn mlkem_required_handler() -> (StatusCode, Json<serde_json::Value>) {
+    (
+        StatusCode::FORBIDDEN,
+        Json(json!({
+            "error": "Plaintext REST access is disabled. This resource is strictly protected by ML-KEM-768 post-quantum encryption. Connect via /ws/mlkem with encapsulated ciphertext."
+        }))
+    )
+}
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
@@ -2212,15 +2304,6 @@ async fn security_headers_middleware(
     response
 }
 
-async fn mlkem_required_handler() -> (StatusCode, Json<serde_json::Value>) {
-    (
-        StatusCode::FORBIDDEN,
-        Json(json!({
-            "error": "Plaintext REST access is disabled. This resource is strictly protected by ML-KEM-768 post-quantum encryption. Connect via /ws/mlkem with encapsulated ciphertext."
-        }))
-    )
-}
-
     let app = Router::new()
         .route("/health", get(health_check))
         .route("/ws/chat", get(ws_router))
@@ -2243,9 +2326,9 @@ async fn mlkem_required_handler() -> (StatusCode, Json<serde_json::Value>) {
         .route("/api/profile", get(mlkem_required_handler).put(mlkem_required_handler).delete(mlkem_required_handler))
         .route("/api/auth/profile", get(mlkem_required_handler).put(mlkem_required_handler).delete(mlkem_required_handler))
         .route("/api/auth/account", delete(mlkem_required_handler))
-        .route("/api/billing/balance", get(get_balance_handler))
-        .route("/api/billing/topup", post(topup_handler))
-        .route("/api/billing/history", get(get_billing_history_handler))
+        .route("/api/billing/balance", get(mlkem_required_handler))
+        .route("/api/billing/topup", post(mlkem_required_handler))
+        .route("/api/billing/history", get(mlkem_required_handler))
         .route("/api/conversations", get(mlkem_required_handler))
         .route("/api/conversations/:id", get(mlkem_required_handler).delete(mlkem_required_handler))
         .route("/api/conversations/:id/project", get(mlkem_required_handler).post(mlkem_required_handler))
@@ -2263,11 +2346,11 @@ async fn mlkem_required_handler() -> (StatusCode, Json<serde_json::Value>) {
         .route("/download_version/:hash_value/:version", get(download_version_handler))
         .route("/get_versions/:hash_value", get(get_all_versions_handler))
         .route("/database/stats", get(database_stats_handler))
-        .route("/api/admin/users", get(admin_list_users_handler))
-        .route("/api/admin/users/:id", delete(admin_delete_user_handler))
-        .route("/api/admin/users/:id/role", post(admin_update_role_handler))
-        .route("/api/admin/users/:id/reset-idle", post(admin_reset_idle_handler))
-        .route("/api/admin/maintenance/check-inactivity", post(admin_check_inactivity_handler))
+        .route("/api/admin/users", get(mlkem_required_handler))
+        .route("/api/admin/users/:id", delete(mlkem_required_handler))
+        .route("/api/admin/users/:id/role", post(mlkem_required_handler))
+        .route("/api/admin/users/:id/reset-idle", post(mlkem_required_handler))
+        .route("/api/admin/maintenance/check-inactivity", post(mlkem_required_handler))
         .route("/api/admin/security/overview", get(admin_security_overview_handler))
         .route("/api/admin/security/scan", post(admin_security_scan_handler))
         .route("/api/admin/security/remediate", post(admin_security_remediate_handler))
@@ -3085,6 +3168,113 @@ async fn sync_contact_to_zoho_campaigns(
     }
 }
 
+/// Best-effort Zoho Campaigns unsubscribe across configured lists during account deletion (Privacy Policy Sec. 6 & 7).
+async fn unsubscribe_contact_from_zoho_campaigns(
+    http_client: &reqwest::Client,
+    email: &str,
+) {
+    let clean_email = email.trim();
+    if clean_email.is_empty() {
+        return;
+    }
+    let access_token = match get_zoho_access_token(http_client).await {
+        Ok(t) => t,
+        Err(_) => return, // Zoho not configured in this environment
+    };
+    let campaigns_url = std::env::var("ZOHO_CAMPAIGNS_URL")
+        .unwrap_or_else(|_| "https://campaigns.zoho.com".to_string());
+    let endpoint = format!(
+        "{}/api/v1.1/json/listunsubscribe",
+        campaigns_url.trim_end_matches('/')
+    );
+    let mut list_keys = Vec::new();
+    for env_key in ["ZOHO_LIST_KEY", "ZOHO_LIST_OPEN", "ZOHO_LIST_CLOSED"] {
+        if let Ok(v) = std::env::var(env_key) {
+            let t = v.trim().to_string();
+            if !t.is_empty() && !list_keys.contains(&t) {
+                list_keys.push(t);
+            }
+        }
+    }
+    let contact_info_str = json!({ "Contact Email": clean_email }).to_string();
+    let masked = redact_email_for_log(clean_email);
+    for lk in list_keys {
+        let params = [
+            ("resfmt", "JSON"),
+            ("listkey", lk.as_str()),
+            ("contactinfo", contact_info_str.as_str()),
+        ];
+        match http_client
+            .post(&endpoint)
+            .header("Authorization", format!("Zoho-oauthtoken {}", access_token))
+            .form(&params)
+            .timeout(std::time::Duration::from_secs(5))
+            .send()
+            .await
+        {
+            Ok(resp) => {
+                tracing::info!(
+                    "🗑️ Zoho Campaigns listunsubscribe HTTP {} for {}",
+                    resp.status(),
+                    masked
+                );
+            }
+            Err(e) => {
+                tracing::warn!(
+                    "⚠️ Zoho Campaigns listunsubscribe failed for {}: {}",
+                    masked,
+                    e
+                );
+            }
+        }
+    }
+}
+
+/// Derives Routa T3 gateway base URL from `ROUTA_ENGINE_URL` (e.g. `http://127.0.0.1:3211/api/v1/t3/execute` -> `http://127.0.0.1:3211`).
+fn resolve_routa_t3_base_url() -> String {
+    let raw = std::env::var("ROUTA_ENGINE_URL")
+        .unwrap_or_else(|_| "http://127.0.0.1:3211/api/v1/t3/execute".to_string());
+    let trimmed = raw.trim().trim_end_matches('/');
+    if let Some(idx) = trimmed.find("/api/v1/t3") {
+        trimmed[..idx].to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+/// Best-effort purge of non-ephemeral user task rows in `routa-engine/t3_gateway.db`.
+async fn purge_routa_t3_user_tasks(
+    http_client: &reqwest::Client,
+    internal_token: &str,
+    identifiers: &[String],
+) {
+    let base = resolve_routa_t3_base_url();
+    let mut seen = std::collections::HashSet::new();
+    for ident in identifiers {
+        let clean = ident.trim();
+        if clean.is_empty() || !seen.insert(clean.to_ascii_lowercase()) {
+            continue;
+        }
+        let encoded: String = clean
+            .bytes()
+            .map(|b| {
+                if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.') {
+                    (b as char).to_string()
+                } else {
+                    format!("%{:02X}", b)
+                }
+            })
+            .collect();
+        let url = format!("{}/api/v1/t3/users/{}", base, encoded);
+        let _ = http_client
+            .delete(&url)
+            .header("X-Internal-Token", internal_token)
+            .timeout(std::time::Duration::from_secs(5))
+            .send()
+            .await;
+    }
+}
+
 #[derive(serde::Deserialize)]
 struct BetaSignupRequest {
     kind: String,
@@ -3148,16 +3338,26 @@ fn check_sliding_window_limit(
     Ok(())
 }
 
-/// Public (unauthenticated) open/closed beta waitlist signup. Stored in Postgres (`beta_waitlist`).
+/// Public (unauthenticated) open/closed beta waitlist signup — strictly ML-KEM-768 post-quantum encrypted.
 async fn beta_signup_handler(
     State(state): State<AppState>,
     headers: HeaderMap,
-    Json(p): Json<BetaSignupRequest>,
-) -> Result<impl IntoResponse, (StatusCode, Json<serde_json::Value>)> {
-    let bad = |m: &str| (StatusCode::BAD_REQUEST, Json(json!({ "error": m })));
+    Json(raw_body): Json<serde_json::Value>,
+) -> impl IntoResponse {
+    let fallback_sid = extract_mlkem_header_session(&headers);
+    let (p, session_key) = match decrypt_mlkem_required::<BetaSignupRequest>(&state, &raw_body, fallback_sid).await {
+        Ok(v) => v,
+        Err((status, msg)) => return (status, Json(json!({ "error": msg }))).into_response(),
+    };
+
+    let enc_err = |status: StatusCode, body: serde_json::Value| {
+        (status, Json(format_mlkem_response_with_key(body, &session_key))).into_response()
+    };
+    let bad = |m: &str| enc_err(StatusCode::BAD_REQUEST, json!({ "error": m }));
+
     // Bots filling the honeypot get a silent success.
     if p.website.as_deref().map(|w| !w.trim().is_empty()).unwrap_or(false) {
-        return Ok(Json(json!({ "ok": true })));
+        return (StatusCode::OK, Json(format_mlkem_response_with_key(json!({ "ok": true }), &session_key))).into_response();
     }
 
     // Per-IP and per-email sliding-window rate limiting
@@ -3170,38 +3370,38 @@ async fn beta_signup_handler(
         let window = std::time::Duration::from_secs(BETA_SIGNUP_RATE_WINDOW_SECS);
         if let Err(retry_after) = check_sliding_window_limit(&mut limiter, &ip_key, BETA_SIGNUP_MAX_PER_IP, window, now) {
             tracing::warn!("🚦 Rate limit exceeded on /api/public/beta-signup for IP {}", client_ip);
-            return Err((
+            return enc_err(
                 StatusCode::TOO_MANY_REQUESTS,
-                Json(json!({
+                json!({
                     "error": "Too many signup attempts. Please try again later.",
                     "retry_after_seconds": retry_after
-                })),
-            ));
+                }),
+            );
         }
         if !p.email.trim().is_empty() {
             if let Err(retry_after) = check_sliding_window_limit(&mut limiter, &email_key, BETA_SIGNUP_MAX_PER_EMAIL, window, now) {
                 tracing::warn!("🚦 Email rate limit exceeded on /api/public/beta-signup");
-                return Err((
+                return enc_err(
                     StatusCode::TOO_MANY_REQUESTS,
-                    Json(json!({
+                    json!({
                         "error": "Too many signup attempts for this email. Please try again later.",
                         "retry_after_seconds": retry_after
-                    })),
-                ));
+                    }),
+                );
             }
         }
     }
     let kind = p.kind.trim().to_lowercase();
     if kind != "open" && kind != "closed" {
-        return Err(bad("Invalid signup type."));
+        return bad("Invalid signup type.");
     }
     let email = p.email.trim().to_string();
     let nickname = p.nickname.trim().to_string();
     if email.len() > 320 || !email.contains('@') || email.starts_with('@') || email.ends_with('@') || email.contains(' ') {
-        return Err(bad("Please enter a valid email address."));
+        return bad("Please enter a valid email address.");
     }
     if nickname.is_empty() || nickname.len() > 200 {
-        return Err(bad("Please enter a name."));
+        return bad("Please enter a name.");
     }
     let clip = |o: &Option<String>, n: usize| -> Option<String> {
         o.as_ref().map(|v| v.trim().chars().take(n).collect::<String>()).filter(|v| !v.is_empty())
@@ -3209,24 +3409,35 @@ async fn beta_signup_handler(
     let is_closed = kind == "closed";
     let (first, last) = (clip(&p.first_name, 200), clip(&p.last_name, 200));
     if is_closed && (first.is_none() || last.is_none()) {
-        return Err(bad("First and last name are required."));
+        return bad("First and last name are required.");
     }
     if is_closed && !p.agree_to_terms.unwrap_or(false) {
-        return Err(bad("You must agree to the terms to apply."));
+        return bad("You must agree to the terms to apply.");
     }
-    let pg = state.pg_pool.as_ref().ok_or((
-        StatusCode::SERVICE_UNAVAILABLE,
-        Json(json!({ "error": "Signups are temporarily unavailable." })),
-    ))?;
-    let client = pg.get().await.map_err(|e| {
-        tracing::error!("beta_signup db conn failed: {}", e);
-        (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": "Could not save your signup. Please try again." })))
-    })?;
+    let pg = match state.pg_pool.as_ref() {
+        Some(p) => p,
+        None => {
+            return enc_err(
+                StatusCode::SERVICE_UNAVAILABLE,
+                json!({ "error": "Signups are temporarily unavailable." }),
+            );
+        }
+    };
+    let client = match pg.get().await {
+        Ok(c) => c,
+        Err(e) => {
+            tracing::error!("beta_signup db conn failed: {}", e);
+            return enc_err(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                json!({ "error": "Could not save your signup. Please try again." }),
+            );
+        }
+    };
     let id = Uuid::new_v4().to_string();
     let agreed = p.agree_to_terms.unwrap_or(false);
     let (github, experience, interests) = (clip(&p.github, 500), clip(&p.experience, 100), clip(&p.interests, 4000));
     // Re-submitting the same email updates the existing entry instead of failing.
-    client
+    if let Err(e) = client
         .execute(
             "INSERT INTO beta_waitlist (id, kind, email, nickname, first_name, last_name, github, experience, interests, agreed_to_terms)
              VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)
@@ -3237,10 +3448,13 @@ async fn beta_signup_handler(
             &[&id, &kind, &email, &nickname, &first, &last, &github, &experience, &interests, &agreed],
         )
         .await
-        .map_err(|e| {
-            tracing::error!("beta_signup insert failed: {}", e);
-            (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": "Could not save your signup. Please try again." })))
-        })?;
+    {
+        tracing::error!("beta_signup insert failed: {}", e);
+        return enc_err(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            json!({ "error": "Could not save your signup. Please try again." }),
+        );
+    }
     tracing::info!("📝 Beta waitlist signup saved: kind={} email={}", kind, redact_email_for_log(&email));
 
     let http_c = state.http_client.clone();
@@ -3282,7 +3496,7 @@ async fn beta_signup_handler(
         }
     });
 
-    Ok(Json(json!({ "ok": true })))
+    (StatusCode::OK, Json(format_mlkem_response_with_key(json!({ "ok": true }), &session_key))).into_response()
 }
 
 async fn register_handler(
@@ -4638,14 +4852,19 @@ async fn perform_delete_account(state: &AppState, user_id: &str) -> Result<serde
         }
     }
 
-    // 2. Database cleanup (Postgres or SQLite)
-    if let Some(pg) = &state.pg_pool {
+    // 2. Database cleanup (Postgres or SQLite) — also captures username/email for cross-store erasure
+    let (deleted_username, deleted_email): (Option<String>, Option<String>) = if let Some(pg) = &state.pg_pool {
         let client = pg.get().await.map_err(|e| e.to_string())?;
 
-        let user_opt = client.query_opt("SELECT id FROM users WHERE id = $1", &[&user_id]).await.map_err(|e| e.to_string())?;
-        if user_opt.is_none() {
+        let user_opt = client
+            .query_opt("SELECT id, username, email FROM users WHERE id = $1", &[&user_id])
+            .await
+            .map_err(|e| e.to_string())?;
+        let Some(row) = user_opt else {
             return Err("User not found".to_string());
-        }
+        };
+        let uname = row.try_get::<_, String>(1).ok();
+        let uemail = row.try_get::<_, String>(2).ok();
 
         let _ = client.execute("DELETE FROM email_verifications WHERE user_id = $1", &[&user_id]).await;
         let _ = client.execute("DELETE FROM billing_transactions WHERE user_id = $1", &[&user_id]).await;
@@ -4655,33 +4874,57 @@ async fn perform_delete_account(state: &AppState, user_id: &str) -> Result<serde
         let _ = client.execute("DELETE FROM conversations WHERE device_id = $1", &[&user_id]).await;
         let _ = client.execute("DELETE FROM versions WHERE hash_value IN (SELECT hash_value FROM hashes WHERE user_id = $1)", &[&user_id]).await;
         let _ = client.execute("DELETE FROM hashes WHERE user_id = $1", &[&user_id]).await;
+        if let Some(ref em) = uemail {
+            let _ = client.execute("DELETE FROM beta_waitlist WHERE LOWER(email) = LOWER($1)", &[em]).await;
+        }
 
         client.execute("DELETE FROM users WHERE id = $1", &[&user_id]).await.map_err(|e| e.to_string())?;
+        (uname, uemail)
+    } else {
+        let sqlite_pool = state.db.as_ref().ok_or_else(|| "No database pool".to_string())?;
+        let conn = sqlite_pool.get().map_err(|e| e.to_string())?;
 
-        return Ok(json!({
-            "success": true,
-            "message": "User account and all associated data have been permanently purged."
-        }));
+        let found: Option<(String, String)> = conn
+            .query_row(
+                "SELECT username, email FROM users WHERE id = ?",
+                [user_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .ok();
+        let Some((uname, uemail)) = found else {
+            return Err("User not found".to_string());
+        };
+
+        let _ = conn.execute("DELETE FROM email_verifications WHERE user_id = ?", [user_id]);
+        let _ = conn.execute("DELETE FROM billing_transactions WHERE user_id = ?", [user_id]);
+        let _ = conn.execute("DELETE FROM billing_balances WHERE user_id = ?", [user_id]);
+        let _ = conn.execute("DELETE FROM session_projects WHERE user_id = ?", [user_id]);
+        let _ = conn.execute("DELETE FROM user_secrets WHERE user_id = ?", [user_id]);
+        let _ = conn.execute("DELETE FROM conversations WHERE device_id = ?", [user_id]);
+        let _ = conn.execute("DELETE FROM versions WHERE hash_value IN (SELECT hash_value FROM hashes WHERE user_id = ?)", [user_id]);
+        let _ = conn.execute("DELETE FROM hashes WHERE user_id = ?", [user_id]);
+        let _ = conn.execute("DELETE FROM beta_waitlist WHERE LOWER(email) = LOWER(?)", [&uemail]);
+
+        conn.execute("DELETE FROM users WHERE id = ?", [user_id]).map_err(|e| e.to_string())?;
+        (Some(uname), Some(uemail))
+    };
+
+    // 3. Cross-store erasure: purge non-ephemeral Routa T3 tasks & unsubscribe from Zoho Campaigns
+    let mut routa_idents = vec![user_id.to_string()];
+    if let Some(u) = deleted_username {
+        routa_idents.push(u);
     }
-
-    let sqlite_pool = state.db.as_ref().ok_or_else(|| "No database pool".to_string())?;
-    let conn = sqlite_pool.get().map_err(|e| e.to_string())?;
-
-    let exists: bool = conn.query_row("SELECT 1 FROM users WHERE id = ?", [user_id], |_| Ok(true)).unwrap_or(false);
-    if !exists {
-        return Err("User not found".to_string());
+    if let Some(ref em) = deleted_email {
+        routa_idents.push(em.clone());
     }
+    purge_routa_t3_user_tasks(&state.http_client, &state.internal_service_token, &routa_idents).await;
 
-    let _ = conn.execute("DELETE FROM email_verifications WHERE user_id = ?", [user_id]);
-    let _ = conn.execute("DELETE FROM billing_transactions WHERE user_id = ?", [user_id]);
-    let _ = conn.execute("DELETE FROM billing_balances WHERE user_id = ?", [user_id]);
-    let _ = conn.execute("DELETE FROM session_projects WHERE user_id = ?", [user_id]);
-    let _ = conn.execute("DELETE FROM user_secrets WHERE user_id = ?", [user_id]);
-    let _ = conn.execute("DELETE FROM conversations WHERE device_id = ?", [user_id]);
-    let _ = conn.execute("DELETE FROM versions WHERE hash_value IN (SELECT hash_value FROM hashes WHERE user_id = ?)", [user_id]);
-    let _ = conn.execute("DELETE FROM hashes WHERE user_id = ?", [user_id]);
-
-    conn.execute("DELETE FROM users WHERE id = ?", [user_id]).map_err(|e| e.to_string())?;
+    if let Some(em) = deleted_email {
+        let http_z = state.http_client.clone();
+        tokio::spawn(async move {
+            unsubscribe_contact_from_zoho_campaigns(&http_z, &em).await;
+        });
+    }
 
     Ok(json!({
         "success": true,
@@ -4924,6 +5167,7 @@ async fn perform_admin_trigger_inactivity_check(state: &AppState, caller_id: &st
     Ok(json!({ "success": true, "result": result }))
 }
 
+#[allow(dead_code)]
 async fn admin_list_users_handler(
     State(state): State<AppState>,
     AuthClaims(claims): AuthClaims,
@@ -5072,6 +5316,7 @@ async fn admin_security_remediate_handler(
     }
 }
 
+#[allow(dead_code)]
 async fn admin_delete_user_handler(
     State(state): State<AppState>,
     AuthClaims(claims): AuthClaims,
@@ -5086,6 +5331,7 @@ async fn admin_delete_user_handler(
     }
 }
 
+#[allow(dead_code)]
 async fn admin_update_role_handler(
     State(state): State<AppState>,
     AuthClaims(claims): AuthClaims,
@@ -5102,6 +5348,7 @@ async fn admin_update_role_handler(
     }
 }
 
+#[allow(dead_code)]
 async fn admin_reset_idle_handler(
     State(state): State<AppState>,
     AuthClaims(claims): AuthClaims,
@@ -5116,6 +5363,7 @@ async fn admin_reset_idle_handler(
     }
 }
 
+#[allow(dead_code)]
 async fn admin_check_inactivity_handler(
     State(state): State<AppState>,
     AuthClaims(claims): AuthClaims,
@@ -5196,6 +5444,7 @@ async fn perform_topup(_state: &AppState, user_id: &str, amount: f64, payment_me
     }))
 }
 
+#[allow(dead_code)]
 async fn get_balance_handler(
     State(state): State<AppState>,
     AuthClaims(claims): AuthClaims,
@@ -5207,6 +5456,7 @@ async fn get_balance_handler(
     }
 }
 
+#[allow(dead_code)]
 async fn topup_handler(
     State(state): State<AppState>,
     AuthClaims(claims): AuthClaims,
@@ -5219,6 +5469,7 @@ async fn topup_handler(
     }
 }
 
+#[allow(dead_code)]
 async fn get_billing_history_handler(
     State(state): State<AppState>,
     AuthClaims(claims): AuthClaims,
@@ -9674,18 +9925,79 @@ async fn get_livekit_token_handler(
     (StatusCode::OK, Json(final_resp)).into_response()
 }
 
+fn has_valid_internal_token(headers: &HeaderMap, expected: &str) -> bool {
+    let expected = expected.trim();
+    if expected.is_empty() {
+        return false;
+    }
+    let Some(provided) = headers
+        .get("x-internal-token")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+    else {
+        return false;
+    };
+    if provided.len() != expected.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&a, &b) in provided.as_bytes().iter().zip(expected.as_bytes().iter()) {
+        diff |= a ^ b;
+    }
+    diff == 0
+}
+
 async fn api_chat_handler(
     State(state): State<AppState>,
+    headers: HeaderMap,
     raw_body: Option<Json<serde_json::Value>>,
 ) -> impl IntoResponse {
     let raw_val = raw_body.map(|Json(v)| v).unwrap_or_else(|| json!({}));
-    let prompt = raw_val.get("message").and_then(|v| v.as_str()).unwrap_or("").trim();
-    let session_id = raw_val.get("session_id").and_then(|v| v.as_str()).unwrap_or("livekit-session");
-    let token = raw_val.get("token").and_then(|v| v.as_str()).unwrap_or("default_user");
-    let want_stream = raw_val.get("stream").and_then(|v| v.as_bool()).unwrap_or(false);
+
+    // /api/chat accepts either:
+    // 1. Trusted internal service calls (e.g. local LiveKit voice engine) authenticated via X-Internal-Token
+    // 2. Post-quantum ML-KEM-768 encrypted browser payloads (e.g. PublicDemo)
+    // Plaintext external requests are strictly rejected.
+    let (payload, mlkem_session_key): (serde_json::Value, Option<[u8; 32]>) =
+        if has_valid_internal_token(&headers, &state.internal_service_token) {
+            (raw_val, None)
+        } else {
+            let fallback_sid = extract_mlkem_header_session(&headers);
+            match decrypt_mlkem_required::<serde_json::Value>(&state, &raw_val, fallback_sid).await {
+                Ok((decrypted, ss)) => (decrypted, Some(ss)),
+                Err((status, msg)) => {
+                    return (
+                        status,
+                        Json(json!({
+                            "success": false,
+                            "error": format!("ML-KEM-768 post-quantum encryption or X-Internal-Token required on /api/chat: {}", msg)
+                        })),
+                    )
+                        .into_response();
+                }
+            }
+        };
+
+    let format_json = |status: StatusCode, body: serde_json::Value| -> axum::response::Response {
+        if let Some(ref ss) = mlkem_session_key {
+            (status, Json(format_mlkem_response_with_key(body, ss))).into_response()
+        } else {
+            (status, Json(body)).into_response()
+        }
+    };
+
+    let prompt = payload.get("message").and_then(|v| v.as_str()).unwrap_or("").trim();
+    let session_id = payload.get("session_id").and_then(|v| v.as_str()).unwrap_or("livekit-session");
+    let token = payload.get("token").and_then(|v| v.as_str()).unwrap_or("default_user");
+    let want_stream = mlkem_session_key.is_none()
+        && payload.get("stream").and_then(|v| v.as_bool()).unwrap_or(false);
+    let is_guest_demo = token == "guest_demo_user";
 
     if prompt.is_empty() {
-        return (StatusCode::BAD_REQUEST, Json(json!({ "success": false, "response": "Empty prompt provided" }))).into_response();
+        return format_json(
+            StatusCode::BAD_REQUEST,
+            json!({ "success": false, "response": "Empty prompt provided" }),
+        );
     }
 
     // 1. Routa FastFit Query Classification
@@ -9701,9 +10013,11 @@ async fn api_chat_handler(
 
     tracing::info!("🎙️ [LiveKit Intercepted Query] (session={}) | Routa Classification: {} | query_len={}", session_id, tier_label, prompt.len());
 
-    // 2. Save user query to database
+    // 2. Save user query to database (skip persistent DB writes for ephemeral guest demo)
     let msg_id = Uuid::new_v4().to_string();
-    save_conversation_msg(&state, &msg_id, token, session_id, "user", prompt, "text", None).await;
+    if !is_guest_demo {
+        save_conversation_msg(&state, &msg_id, token, session_id, "user", prompt, "text", None).await;
+    }
 
     let llm_config = resolve_llm_config(&state, None);
     let system_msg = json!({
@@ -9737,9 +10051,11 @@ async fn api_chat_handler(
 
             tracing::info!("🤖 [Nefertiti Backend Reply] (tier={}, reply_len={})", tier_label, final_reply.len());
 
-            // 4. Save assistant reply to database
+            // 4. Save assistant reply to database (skip persistent DB writes for ephemeral guest demo)
             let resp_id = Uuid::new_v4().to_string();
-            save_conversation_msg(&state, &resp_id, token, session_id, "assistant", &final_reply, "text", None).await;
+            if !is_guest_demo {
+                save_conversation_msg(&state, &resp_id, token, session_id, "assistant", &final_reply, "text", None).await;
+            }
 
             if want_stream {
                 let words: Vec<String> = final_reply
@@ -9754,11 +10070,17 @@ async fn api_chat_handler(
                     .into_response();
             }
 
-            (StatusCode::OK, Json(json!({ "success": true, "id": resp_id, "response": final_reply }))).into_response()
+            format_json(
+                StatusCode::OK,
+                json!({ "success": true, "id": resp_id, "tier": tier_label, "response": final_reply }),
+            )
         },
         Err(e) => {
             tracing::error!("api_chat_handler LLM error: {}", e);
-            (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "success": false, "response": format!("Error executing LLM: {}", e) }))).into_response()
+            format_json(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                json!({ "success": false, "response": format!("Error executing LLM: {}", e) }),
+            )
         }
     }
 }
@@ -10232,6 +10554,469 @@ mod tests {
         assert_eq!(visible[0]["name"], "Production");
         assert_eq!(visible[1]["id"], "flegacy_owned");
         assert_eq!(visible[1]["name"], "LegacyProject");
+    }
+
+    fn build_phase3_test_state(
+        db_pool: Option<r2d2::Pool<SqliteConnectionManager>>,
+        guardrails_url: String,
+    ) -> AppState {
+        let mut seed = [0u8; 64];
+        for (i, b) in seed.iter_mut().enumerate() {
+            *b = (i as u8).wrapping_mul(7).wrapping_add(3);
+        }
+        let decaps = DecapsulationKey::<MlKem768>::from_seed(seed.into());
+        let encaps = decaps.encapsulation_key().clone();
+        let http_client = reqwest::Client::new();
+        let orchestrator: Arc<dyn AgentOrchestrator> = Arc::new(RoutaHermesOrchestrator::new(
+            http_client.clone(),
+            "http://127.0.0.1:1/api/v1/t3/execute".to_string(),
+        ));
+        AppState {
+            db: db_pool,
+            pg_pool: None,
+            http_client,
+            hermes_url: "http://127.0.0.1:1".to_string(),
+            hermes_api_key: String::new(),
+            tts_url: "http://127.0.0.1:1".to_string(),
+            laya_url: "http://127.0.0.1:1".to_string(),
+            ollama_url: "http://127.0.0.1:1".to_string(),
+            ollama_api_key: None,
+            ollama_cloud_model: Some("mock-model".to_string()),
+            tier1_model: "mock-model".to_string(),
+            subagent_model: "mock-model".to_string(),
+            enable_ollama_cloud: false,
+            jwt_secret: "phase3-unit-test-jwt-secret-0123456789".to_string(),
+            research_api_url: "http://127.0.0.1:1".to_string(),
+            self_improving_url: "http://127.0.0.1:1".to_string(),
+            internal_service_token: "phase3-internal-token-secret".to_string(),
+            development: true,
+            s3_bucket_obj: None,
+            s3_bucket_name: String::new(),
+            aws_region: "us-east-2".to_string(),
+            enable_verification_email: false,
+            aws_ses_from_email: "no-reply@example.com".to_string(),
+            hive_base_url: "http://127.0.0.1".to_string(),
+            coordinator_url: "http://127.0.0.1:1".to_string(),
+            guardrails_engine_url: guardrails_url,
+            google_client_id: String::new(),
+            google_client_secret: String::new(),
+            google_redirect_uri: String::new(),
+            mlkem_decaps_key: Arc::new(decaps),
+            mlkem_encaps_key: Arc::new(encaps),
+            mlkem_sessions: Arc::new(tokio::sync::RwLock::new(std::collections::HashMap::new())),
+            beta_invitation_only: false,
+            admin_emails: vec![],
+            admin_usernames: vec![],
+            orchestrator,
+            beta_signup_limiter: Arc::new(TokioMutex::new(std::collections::HashMap::new())),
+            pq_fifo_queue: pq_paid_bridge::PqFifoQueueState::new(),
+            product_key_secret: "phase3-product-key-secret-0123456789".to_string(),
+            static_product_keys: vec![],
+        }
+    }
+
+    async fn spawn_phase3_router(state: AppState) -> String {
+        let app = Router::new()
+            .route("/api/mlkem/public-key", get(get_mlkem_public_key))
+            .route("/api/mlkem/exchange", post(handle_mlkem_exchange))
+            .route("/api/pq/trial/issue", post(pq_issue_trial_key_handler))
+            .route("/api/pq/chat", post(pq_ephemeral_chat_handler))
+            .route("/api/public/beta-signup", post(beta_signup_handler))
+            .route("/api/billing/balance", get(mlkem_required_handler))
+            .route("/api/billing/topup", post(mlkem_required_handler))
+            .route("/api/billing/history", get(mlkem_required_handler))
+            .route("/api/chat", post(api_chat_handler))
+            .route("/api/admin/users", get(mlkem_required_handler))
+            .route("/api/admin/users/:id", delete(mlkem_required_handler))
+            .route("/api/admin/users/:id/role", post(mlkem_required_handler))
+            .route("/api/admin/users/:id/reset-idle", post(mlkem_required_handler))
+            .route("/api/admin/maintenance/check-inactivity", post(mlkem_required_handler))
+            .with_state(state);
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        format!("http://{}", addr)
+    }
+
+    async fn establish_test_mlkem_session(
+        client: &reqwest::Client,
+        base_url: &str,
+    ) -> (String, [u8; 32]) {
+        let pk_val: serde_json::Value = client
+            .get(format!("{}/api/mlkem/public-key", base_url))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let pk_hex = pk_val["encapsulation_key_hex"].as_str().unwrap();
+        let pk_bytes = hex::decode(pk_hex).unwrap();
+        let ek = EncapsulationKey::<MlKem768>::new(pk_bytes.as_slice().try_into().unwrap()).unwrap();
+        let mut coins = [0u8; 32];
+        rand::RngCore::fill_bytes(&mut rand::thread_rng(), &mut coins);
+        let (ct, ss) = ek.encapsulate_deterministic(&coins.into());
+        let ex_val: serde_json::Value = client
+            .post(format!("{}/api/mlkem/exchange", base_url))
+            .json(&json!({ "ciphertext_hex": hex::encode(ct.as_slice()) }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let sid = ex_val["session_id"].as_str().unwrap().to_string();
+        let mut ss_arr = [0u8; 32];
+        ss_arr.copy_from_slice(ss.as_slice());
+        (sid, ss_arr)
+    }
+
+    fn encrypt_test_envelope(session_id: &str, ss: &[u8; 32], body: serde_json::Value) -> serde_json::Value {
+        let cipher = Aes256Gcm::new(ss.into());
+        let mut iv = [0u8; 12];
+        rand::RngCore::fill_bytes(&mut rand::thread_rng(), &mut iv);
+        let plain = serde_json::to_vec(&body).unwrap();
+        let ct = cipher.encrypt(Nonce::from_slice(&iv), plain.as_slice()).unwrap();
+        json!({
+            "session_id": session_id,
+            "ciphertext_hex": hex::encode(ct),
+            "iv_hex": hex::encode(iv),
+        })
+    }
+
+    fn decrypt_test_envelope(ss: &[u8; 32], resp_val: &serde_json::Value) -> serde_json::Value {
+        assert_eq!(resp_val["encrypted"], true, "expected encrypted envelope, got: {}", resp_val);
+        let ct = hex::decode(resp_val["response_ciphertext_hex"].as_str().unwrap()).unwrap();
+        let iv = hex::decode(resp_val["response_iv_hex"].as_str().unwrap()).unwrap();
+        let cipher = Aes256Gcm::new(ss.into());
+        let plain = cipher.decrypt(Nonce::from_slice(&iv), ct.as_slice()).unwrap();
+        serde_json::from_slice(&plain).unwrap()
+    }
+
+    #[tokio::test]
+    async fn test_phase3_plaintext_rest_billing_and_admin_rejected_with_426() {
+        let state = build_phase3_test_state(None, "http://127.0.0.1:1".to_string());
+        let base = spawn_phase3_router(state).await;
+        let client = reqwest::Client::new();
+
+        let checks = vec![
+            client.get(format!("{}/api/billing/balance", base)),
+            client.post(format!("{}/api/billing/topup", base)).json(&json!({"amount": 10})),
+            client.get(format!("{}/api/billing/history", base)),
+            client.get(format!("{}/api/admin/users", base)),
+            client.delete(format!("{}/api/admin/users/user-1", base)),
+            client.post(format!("{}/api/admin/users/user-1/role", base)).json(&json!({"role": "admin"})),
+            client.post(format!("{}/api/admin/users/user-1/reset-idle", base)),
+            client.post(format!("{}/api/admin/maintenance/check-inactivity", base)),
+        ];
+
+        for req in checks {
+            let resp = req.send().await.unwrap();
+            assert_eq!(resp.status(), reqwest::StatusCode::FORBIDDEN);
+            let body: serde_json::Value = resp.json().await.unwrap();
+            assert!(body["error"].as_str().unwrap().contains("ML-KEM-768"));
+        }
+    }
+
+    #[tokio::test]
+    async fn test_phase3_beta_signup_rejects_plaintext_and_accepts_mlkem_encrypted() {
+        let state = build_phase3_test_state(None, "http://127.0.0.1:1".to_string());
+        let base = spawn_phase3_router(state).await;
+        let client = reqwest::Client::new();
+
+        // 1. Plaintext request MUST be rejected
+        let plain_resp = client
+            .post(format!("{}/api/public/beta-signup", base))
+            .json(&json!({ "kind": "open", "email": "a@example.com", "nickname": "Alice" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(plain_resp.status(), reqwest::StatusCode::BAD_REQUEST);
+
+        // 2. ML-KEM-768 encrypted honeypot request succeeds with encrypted { ok: true }
+        let (sid, ss) = establish_test_mlkem_session(&client, &base).await;
+        let env_honeypot = encrypt_test_envelope(
+            &sid,
+            &ss,
+            json!({ "kind": "open", "email": "bot@example.com", "nickname": "Bot", "website": "http://spam.invalid" }),
+        );
+        let ok_resp = client
+            .post(format!("{}/api/public/beta-signup", base))
+            .json(&env_honeypot)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(ok_resp.status(), reqwest::StatusCode::OK);
+        let ok_dec = decrypt_test_envelope(&ss, &ok_resp.json::<serde_json::Value>().await.unwrap());
+        assert_eq!(ok_dec["ok"], true);
+
+        // 3. ML-KEM-768 encrypted invalid-email returns HTTP 400 with encrypted error payload
+        let env_bad = encrypt_test_envelope(
+            &sid,
+            &ss,
+            json!({ "kind": "open", "email": "not-valid-email", "nickname": "Alice" }),
+        );
+        let bad_resp = client
+            .post(format!("{}/api/public/beta-signup", base))
+            .json(&env_bad)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bad_resp.status(), reqwest::StatusCode::BAD_REQUEST);
+        let bad_dec = decrypt_test_envelope(&ss, &bad_resp.json::<serde_json::Value>().await.unwrap());
+        assert!(bad_dec["error"].as_str().unwrap().contains("valid email"));
+    }
+
+    #[tokio::test]
+    async fn test_phase3_api_chat_enforces_mlkem_or_internal_token() {
+        let state = build_phase3_test_state(None, "http://127.0.0.1:1".to_string());
+        let base = spawn_phase3_router(state).await;
+        let client = reqwest::Client::new();
+
+        // 1. Plaintext without X-Internal-Token rejected
+        let r1 = client
+            .post(format!("{}/api/chat", base))
+            .json(&json!({ "message": "hello" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r1.status(), reqwest::StatusCode::BAD_REQUEST);
+        let b1: serde_json::Value = r1.json().await.unwrap();
+        assert!(b1["error"].as_str().unwrap().contains("ML-KEM-768"));
+
+        // 2. Plaintext with wrong X-Internal-Token rejected
+        let r2 = client
+            .post(format!("{}/api/chat", base))
+            .header("X-Internal-Token", "wrong-token")
+            .json(&json!({ "message": "hello" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r2.status(), reqwest::StatusCode::BAD_REQUEST);
+
+        // 3. Valid X-Internal-Token passes auth gate (empty prompt -> business 400 "Empty prompt provided")
+        let r3 = client
+            .post(format!("{}/api/chat", base))
+            .header("X-Internal-Token", "phase3-internal-token-secret")
+            .json(&json!({ "message": "" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r3.status(), reqwest::StatusCode::BAD_REQUEST);
+        let b3: serde_json::Value = r3.json().await.unwrap();
+        assert_eq!(b3["response"], "Empty prompt provided");
+
+        // 4. ML-KEM-768 encrypted caller passes auth gate and receives encrypted JSON response
+        let (sid, ss) = establish_test_mlkem_session(&client, &base).await;
+        let env = encrypt_test_envelope(&sid, &ss, json!({ "message": "", "token": "guest_demo_user" }));
+        let r4 = client
+            .post(format!("{}/api/chat", base))
+            .json(&env)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r4.status(), reqwest::StatusCode::BAD_REQUEST);
+        let dec4 = decrypt_test_envelope(&ss, &r4.json::<serde_json::Value>().await.unwrap());
+        assert_eq!(dec4["response"], "Empty prompt provided");
+    }
+
+    #[tokio::test]
+    async fn test_phase3_pq_chat_guardrails_refusal_and_auto_suspension() {
+        // Spawn mock upstream LLM + mock Guardrails returning REFUSAL
+        let mock_llm_app = Router::new().route(
+            "/api/chat",
+            post(|| async { Json(json!({ "message": { "role": "assistant", "content": "RAW_UNSAFE_OUTPUT" } })) }),
+        );
+        let llm_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let llm_addr = llm_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(llm_listener, mock_llm_app).await;
+        });
+
+        let mock_gr_app = Router::new().route(
+            "/api/guardrails/evaluate",
+            post(|| async {
+                Json(json!({
+                    "status": "REFUSAL",
+                    "filtered_content": "I cannot fulfill this request as it violates safety and security usage policies.",
+                    "refusal_reason": "Policy violation",
+                    "retry_prompt": null,
+                    "metrics": {
+                        "toxicity_score": 0.99,
+                        "hallucination_score": 0.0,
+                        "intent_alignment_score": 0.0,
+                        "pii_detected": false,
+                        "flags": ["Safety Violation"]
+                    },
+                    "execution_time_ms": 1.2
+                }))
+            }),
+        );
+        let gr_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let gr_addr = gr_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(gr_listener, mock_gr_app).await;
+        });
+
+        let prev_cloud = std::env::var("CLOUD_OLLAMA_BASE_URL").ok();
+        unsafe { std::env::set_var("CLOUD_OLLAMA_BASE_URL", format!("http://{}", llm_addr)); }
+
+        let state = build_phase3_test_state(None, format!("http://{}", gr_addr));
+        let base = spawn_phase3_router(state).await;
+        let client = reqwest::Client::new();
+
+        let (sid, ss) = establish_test_mlkem_session(&client, &base).await;
+        let trial_env = encrypt_test_envelope(&sid, &ss, json!({}));
+        let trial_resp = client
+            .post(format!("{}/api/pq/trial/issue", base))
+            .json(&trial_env)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(trial_resp.status(), reqwest::StatusCode::OK);
+        let trial_dec = decrypt_test_envelope(&ss, &trial_resp.json::<serde_json::Value>().await.unwrap());
+        let product_key = trial_dec["product_key"].as_str().unwrap().to_string();
+
+        // First GUARDRAIL_ABUSE_MAX_REFUSALS calls are refused in-memory (never leaking raw LLM output)
+        for _ in 0..pq_paid_bridge::GUARDRAIL_ABUSE_MAX_REFUSALS {
+            let chat_env = encrypt_test_envelope(
+                &sid,
+                &ss,
+                json!({ "messages": [{ "role": "user", "content": "unsafe request" }] }),
+            );
+            let resp = client
+                .post(format!("{}/api/pq/chat", base))
+                .header("X-Nefertiti-Product-Key", &product_key)
+                .json(&chat_env)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), reqwest::StatusCode::OK);
+            let dec = decrypt_test_envelope(&ss, &resp.json::<serde_json::Value>().await.unwrap());
+            assert_eq!(dec["guardrails_status"], "REFUSAL");
+            assert!(!dec["response"].as_str().unwrap().contains("RAW_UNSAFE_OUTPUT"));
+            assert!(dec["response"].as_str().unwrap().contains("cannot fulfill"));
+        }
+
+        // Next call must be automatically suspended with HTTP 429
+        let chat_env = encrypt_test_envelope(
+            &sid,
+            &ss,
+            json!({ "messages": [{ "role": "user", "content": "another request" }] }),
+        );
+        let susp_resp = client
+            .post(format!("{}/api/pq/chat", base))
+            .header("X-Nefertiti-Product-Key", &product_key)
+            .json(&chat_env)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(susp_resp.status(), reqwest::StatusCode::TOO_MANY_REQUESTS);
+        let susp_dec = decrypt_test_envelope(&ss, &susp_resp.json::<serde_json::Value>().await.unwrap());
+        assert!(susp_dec["error"].as_str().unwrap().contains("temporarily suspended"));
+        assert!(susp_dec["retry_after_seconds"].as_i64().unwrap() > 0);
+
+        match prev_cloud {
+            Some(v) => unsafe { std::env::set_var("CLOUD_OLLAMA_BASE_URL", v) },
+            None => unsafe { std::env::remove_var("CLOUD_OLLAMA_BASE_URL") },
+        }
+    }
+
+    #[tokio::test]
+    async fn test_phase3_delete_account_purges_beta_waitlist_and_calls_routa_purge() {
+        let deleted_idents: Arc<TokioMutex<Vec<String>>> = Arc::new(TokioMutex::new(Vec::new()));
+        let deleted_idents_srv = Arc::clone(&deleted_idents);
+
+        let mock_routa_app = Router::new().route(
+            "/api/v1/t3/users/:ident",
+            delete(move |Path(ident): Path<String>, headers: HeaderMap| {
+                let store = Arc::clone(&deleted_idents_srv);
+                async move {
+                    let tok = headers
+                        .get("x-internal-token")
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("");
+                    if tok != "phase3-internal-token-secret" {
+                        return (StatusCode::UNAUTHORIZED, Json(json!({ "error": "unauthorized" })));
+                    }
+                    store.lock().await.push(ident);
+                    (StatusCode::OK, Json(json!({ "success": true, "deleted_tasks": 1 })))
+                }
+            }),
+        );
+        let routa_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let routa_addr = routa_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(routa_listener, mock_routa_app).await;
+        });
+
+        let prev_routa = std::env::var("ROUTA_ENGINE_URL").ok();
+        let prev_vw = std::env::var("VAULTWARDEN_URL").ok();
+        unsafe {
+            std::env::set_var("ROUTA_ENGINE_URL", format!("http://{}/api/v1/t3/execute", routa_addr));
+            std::env::set_var("VAULTWARDEN_URL", "http://127.0.0.1:1");
+        }
+
+        let db_file = std::env::temp_dir().join(format!("nefertiti_phase3_del_{}.db", Uuid::new_v4()));
+        let mgr = SqliteConnectionManager::file(&db_file);
+        let pool = r2d2::Pool::new(mgr).unwrap();
+        {
+            let conn = pool.get().unwrap();
+            conn.execute_batch(
+                "CREATE TABLE users (id TEXT PRIMARY KEY, username TEXT, email TEXT);
+                 CREATE TABLE email_verifications (token TEXT PRIMARY KEY, user_id TEXT);
+                 CREATE TABLE billing_transactions (id TEXT PRIMARY KEY, user_id TEXT);
+                 CREATE TABLE billing_balances (user_id TEXT PRIMARY KEY, balance REAL);
+                 CREATE TABLE session_projects (session_id TEXT PRIMARY KEY, user_id TEXT);
+                 CREATE TABLE user_secrets (id TEXT PRIMARY KEY, user_id TEXT);
+                 CREATE TABLE conversations (id TEXT PRIMARY KEY, device_id TEXT, content TEXT);
+                 CREATE TABLE hashes (hash_value TEXT PRIMARY KEY, user_id TEXT);
+                 CREATE TABLE versions (id TEXT PRIMARY KEY, hash_value TEXT);
+                 CREATE TABLE beta_waitlist (id TEXT PRIMARY KEY, email TEXT);
+                 INSERT INTO users VALUES ('u-del-1', 'alice_del', 'alice@example.com');
+                 INSERT INTO billing_balances VALUES ('u-del-1', 100.0);
+                 INSERT INTO conversations VALUES ('m1', 'u-del-1', 'secret chat');
+                 INSERT INTO beta_waitlist VALUES ('w1', 'ALICE@EXAMPLE.COM');
+                 INSERT INTO beta_waitlist VALUES ('w2', 'bob@example.com');",
+            )
+            .unwrap();
+        }
+
+        let state = build_phase3_test_state(Some(pool.clone()), "http://127.0.0.1:1".to_string());
+        let res = perform_delete_account(&state, "u-del-1").await.unwrap();
+        assert_eq!(res["success"], true);
+
+        // Verify primary DB + beta_waitlist purged (while bob@example.com remains untouched)
+        {
+            let conn = pool.get().unwrap();
+            let u_cnt: i64 = conn.query_row("SELECT COUNT(*) FROM users WHERE id = 'u-del-1'", [], |r| r.get(0)).unwrap();
+            let c_cnt: i64 = conn.query_row("SELECT COUNT(*) FROM conversations WHERE device_id = 'u-del-1'", [], |r| r.get(0)).unwrap();
+            let w_alice: i64 = conn.query_row("SELECT COUNT(*) FROM beta_waitlist WHERE LOWER(email) = 'alice@example.com'", [], |r| r.get(0)).unwrap();
+            let w_bob: i64 = conn.query_row("SELECT COUNT(*) FROM beta_waitlist WHERE LOWER(email) = 'bob@example.com'", [], |r| r.get(0)).unwrap();
+            assert_eq!(u_cnt, 0);
+            assert_eq!(c_cnt, 0);
+            assert_eq!(w_alice, 0);
+            assert_eq!(w_bob, 1);
+        }
+
+        // Verify mock Routa T3 received authenticated DELETE calls for id, username, and email
+        let idents = deleted_idents.lock().await.clone();
+        assert!(idents.contains(&"u-del-1".to_string()), "got: {:?}", idents);
+        assert!(idents.contains(&"alice_del".to_string()), "got: {:?}", idents);
+        assert!(idents.contains(&"alice@example.com".to_string()), "got: {:?}", idents);
+
+        let _ = std::fs::remove_file(&db_file);
+        match prev_routa {
+            Some(v) => unsafe { std::env::set_var("ROUTA_ENGINE_URL", v) },
+            None => unsafe { std::env::remove_var("ROUTA_ENGINE_URL") },
+        }
+        match prev_vw {
+            Some(v) => unsafe { std::env::set_var("VAULTWARDEN_URL", v) },
+            None => unsafe { std::env::remove_var("VAULTWARDEN_URL") },
+        }
     }
 }
 

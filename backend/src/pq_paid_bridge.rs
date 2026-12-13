@@ -20,7 +20,7 @@ use chrono::{Duration as ChronoDuration, Utc};
 use hmac::{Hmac, Mac};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use sha2::Sha256;
+use sha2::{Digest, Sha256};
 use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -31,11 +31,24 @@ type HmacSha256 = Hmac<Sha256>;
 
 const RESULT_TTL_SECS: i64 = 600; // 10 minutes max RAM retention if client never polls
 const MAX_QUEUED_JOBS: usize = 256;
+pub const GUARDRAIL_ABUSE_WINDOW_SECS: i64 = 600; // 10-minute sliding window
+pub const GUARDRAIL_ABUSE_MAX_REFUSALS: usize = 5; // Suspend after 5 rapid safety refusals
+pub const GUARDRAIL_ABUSE_SUSPEND_SECS: i64 = 900; // 15-minute temporary suspension
+
+/// Computes a non-reversible truncated SHA-256 bucket key for volatile RAM-only abuse throttling.
+pub fn hash_account_bucket(credential: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(b"nfrt-pq-abuse-v1:");
+    hasher.update(credential.trim().as_bytes());
+    let digest = hex::encode(hasher.finalize());
+    digest[..32].to_string()
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VerifiedProductKey {
     pub tier: String, // "TRIAL" | "PRO" | "ENT" | "ALLOWLIST" | "JWT"
     pub expires_at: Option<i64>,
+    pub account_hash: String,
 }
 
 /// Issues a cryptographically signed anonymous Product Key (e.g. `NFRT-TRIAL-<exp>-<nonce>-<sig>`).
@@ -71,6 +84,7 @@ pub fn verify_product_key(
             return Ok(VerifiedProductKey {
                 tier: tier.to_string(),
                 expires_at: None,
+                account_hash: hash_account_bucket(clean),
             });
         }
     }
@@ -96,6 +110,7 @@ pub fn verify_product_key(
         return Ok(VerifiedProductKey {
             tier,
             expires_at: Some(exp),
+            account_hash: hash_account_bucket(clean),
         });
     }
 
@@ -187,11 +202,18 @@ pub struct EphemeralEncryptedResult {
     pub updated_at: i64,
 }
 
+#[derive(Debug, Default)]
+struct GuardrailAbuseBucket {
+    refusals: VecDeque<i64>,
+    suspended_until: Option<i64>,
+}
+
 pub struct PqFifoQueueState {
     queue: TokioMutex<VecDeque<EphemeralFifoJob>>,
     results: RwLock<HashMap<String, EphemeralEncryptedResult>>,
     retained_capabilities: RwLock<Vec<String>>,
     trial_rate_limiter: TokioMutex<HashMap<String, i64>>,
+    guardrail_abuse: TokioMutex<HashMap<String, GuardrailAbuseBucket>>,
     notify: Notify,
 }
 
@@ -209,8 +231,69 @@ impl PqFifoQueueState {
                 "guardrails-verification".to_string(),
             ]),
             trial_rate_limiter: TokioMutex::new(HashMap::new()),
+            guardrail_abuse: TokioMutex::new(HashMap::new()),
             notify: Notify::new(),
         })
+    }
+
+    /// Checks whether a hashed account bucket is temporarily suspended due to rapid repeated guardrail refusals.
+    /// Operates strictly in RAM; zero prompts, outputs, or plaintext keys are stored.
+    pub async fn check_guardrail_suspended(&self, account_hash: &str, now_ts: i64) -> Option<i64> {
+        let mut map = self.guardrail_abuse.lock().await;
+        Self::prune_abuse_locked(&mut map, now_ts);
+        let bucket = map.get(account_hash)?;
+        bucket
+            .suspended_until
+            .filter(|&until| until > now_ts)
+            .map(|until| until - now_ts)
+    }
+
+    /// Records a guardrail refusal event in volatile RAM and returns `(refusals_in_window, suspended_remaining_secs)`.
+    pub async fn record_guardrail_refusal(
+        &self,
+        account_hash: &str,
+        now_ts: i64,
+    ) -> (usize, Option<i64>) {
+        let mut map = self.guardrail_abuse.lock().await;
+        Self::prune_abuse_locked(&mut map, now_ts);
+        let bucket = map.entry(account_hash.to_string()).or_default();
+        while let Some(&front) = bucket.refusals.front() {
+            if now_ts - front >= GUARDRAIL_ABUSE_WINDOW_SECS {
+                bucket.refusals.pop_front();
+            } else {
+                break;
+            }
+        }
+        bucket.refusals.push_back(now_ts);
+        let count = bucket.refusals.len();
+        if count >= GUARDRAIL_ABUSE_MAX_REFUSALS {
+            let until = now_ts + GUARDRAIL_ABUSE_SUSPEND_SECS;
+            bucket.suspended_until = Some(until);
+            return (count, Some(GUARDRAIL_ABUSE_SUSPEND_SECS));
+        }
+        let rem = bucket
+            .suspended_until
+            .filter(|&until| until > now_ts)
+            .map(|until| until - now_ts);
+        (count, rem)
+    }
+
+    fn prune_abuse_locked(map: &mut HashMap<String, GuardrailAbuseBucket>, now_ts: i64) {
+        map.retain(|_, b| {
+            while let Some(&front) = b.refusals.front() {
+                if now_ts - front >= GUARDRAIL_ABUSE_WINDOW_SECS {
+                    b.refusals.pop_front();
+                } else {
+                    break;
+                }
+            }
+            if let Some(until) = b.suspended_until {
+                if until <= now_ts {
+                    b.suspended_until = None;
+                }
+            }
+            !b.refusals.is_empty() || b.suspended_until.is_some()
+        });
     }
 
     pub async fn allow_trial_issue(&self, bucket_key: &str) -> bool {
@@ -568,5 +651,50 @@ mod tests {
         assert!(first_read.unwrap().user_data_purged);
         // Second read must return None — purged immediately after delivery!
         assert!(fifo.poll_and_purge_if_done(&j1).await.is_none());
+    }
+
+    #[tokio::test]
+    async fn test_volatile_guardrail_abuse_tracker_suspends_and_expires() {
+        let state = PqFifoQueueState::new();
+        let raw_key = "NFRT-PRO-TEST-ABUSE-KEY";
+        let bucket = hash_account_bucket(raw_key);
+        assert_eq!(bucket.len(), 32);
+        assert!(!bucket.contains("NFRT"));
+
+        let t0 = 1_700_000_000i64;
+        assert!(state.check_guardrail_suspended(&bucket, t0).await.is_none());
+
+        for i in 0..(GUARDRAIL_ABUSE_MAX_REFUSALS - 1) {
+            let (cnt, susp) = state.record_guardrail_refusal(&bucket, t0 + i as i64).await;
+            assert_eq!(cnt, i + 1);
+            assert!(susp.is_none());
+        }
+
+        // Threshold refusal triggers suspension
+        let (cnt, susp) = state
+            .record_guardrail_refusal(&bucket, t0 + GUARDRAIL_ABUSE_MAX_REFUSALS as i64)
+            .await;
+        assert_eq!(cnt, GUARDRAIL_ABUSE_MAX_REFUSALS);
+        assert_eq!(susp, Some(GUARDRAIL_ABUSE_SUSPEND_SECS));
+        assert!(state
+            .check_guardrail_suspended(&bucket, t0 + GUARDRAIL_ABUSE_MAX_REFUSALS as i64 + 10)
+            .await
+            .is_some());
+
+        // Different account bucket is unaffected
+        let other = hash_account_bucket("NFRT-PRO-OTHER-USER");
+        assert!(state
+            .check_guardrail_suspended(&other, t0 + GUARDRAIL_ABUSE_MAX_REFUSALS as i64 + 10)
+            .await
+            .is_none());
+
+        // Suspension expires cleanly after cooldown window
+        assert!(state
+            .check_guardrail_suspended(
+                &bucket,
+                t0 + GUARDRAIL_ABUSE_MAX_REFUSALS as i64 + GUARDRAIL_ABUSE_SUSPEND_SECS + 1
+            )
+            .await
+            .is_none());
     }
 }

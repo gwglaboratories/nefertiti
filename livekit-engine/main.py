@@ -6,6 +6,7 @@ import aiohttp
 from dotenv import load_dotenv
 
 load_dotenv()
+load_dotenv(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", ".env"), override=False)
 
 from livekit import rtc
 from livekit.agents import (
@@ -88,18 +89,22 @@ class NefertitiLLMStream(llm.LLMStream):
         if not user_message:
             return
 
-        print(f"[NefertitiLLM] Routing user query to Rust backend (SSE streaming): '{user_message}'")
+        print(f"[NefertitiLLM] Routing user query to Rust backend (SSE streaming, query_len={len(user_message)})")
         session_id = self._room.name if (self._room and hasattr(self._room, "name") and self._room.name) else "livekit-session"
         msg_id = f"lk-{uuid.uuid4().hex[:12]}"
         accumulated = []
         streamed_any = False
+        internal_token = os.environ.get("INTERNAL_SERVICE_TOKEN", "local-dev-token")
 
         try:
             async with aiohttp.ClientSession() as session:
                 async with session.post(
                     self._backend_url,
                     json={"message": user_message, "session_id": session_id, "token": "default_user", "stream": True},
-                    headers={"Accept": "text/event-stream"},
+                    headers={
+                        "Accept": "text/event-stream",
+                        "X-Internal-Token": internal_token,
+                    },
                     timeout=aiohttp.ClientTimeout(total=30)
                 ) as resp:
                     if resp.status == 200:

@@ -113,6 +113,55 @@ class TestEphemeralZeroRetention(unittest.TestCase):
                 else:
                     os.environ["ROUTA_T3_DB_PATH"] = prev_db
 
+    def test_delete_user_t3_tasks_requires_internal_token_and_purges_only_target_user(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            db_path = os.path.join(tmpdir, "purge_test_t3.db")
+            prev_db = os.environ.get("ROUTA_T3_DB_PATH")
+            prev_tok = os.environ.get("INTERNAL_SERVICE_TOKEN")
+            os.environ["ROUTA_T3_DB_PATH"] = db_path
+            os.environ["INTERNAL_SERVICE_TOKEN"] = "phase3-secret-token"
+            try:
+                t3 = _load_module("t3_gateway_purge_test", ROOT / "t3_gateway.py")
+                conn = sqlite3.connect(db_path)
+                conn.execute(
+                    "INSERT INTO t3_delegated_tasks (task_id, workspace_id, prompt, user_name, framework, status, created_at, updated_at) "
+                    "VALUES ('t1', 'w1', 'alice secret task', 'Alice', 'hermes', 'COMPLETED', '2026-12-13', '2026-12-13')"
+                )
+                conn.execute(
+                    "INSERT INTO t3_delegated_tasks (task_id, workspace_id, prompt, user_name, framework, status, created_at, updated_at) "
+                    "VALUES ('t2', 'w2', 'bob task', 'bob', 'hermes', 'COMPLETED', '2026-12-13', '2026-12-13')"
+                )
+                conn.commit()
+                conn.close()
+
+                # Unauthorized calls must fail with 401
+                with self.assertRaises(t3.HTTPException) as ctx:
+                    asyncio.run(t3.delete_user_t3_tasks("alice", x_internal_token="wrong-token"))
+                self.assertEqual(ctx.exception.status_code, 401)
+
+                with self.assertRaises(t3.HTTPException) as ctx2:
+                    asyncio.run(t3.delete_user_t3_tasks("alice", x_internal_token=None))
+                self.assertEqual(ctx2.exception.status_code, 401)
+
+                # Valid internal token purges only alice (case-insensitive) and preserves bob
+                res = asyncio.run(t3.delete_user_t3_tasks("alice", x_internal_token="phase3-secret-token"))
+                self.assertTrue(res["success"])
+                self.assertEqual(res["deleted_tasks"], 1)
+
+                conn = sqlite3.connect(db_path)
+                remaining = conn.execute("SELECT task_id, user_name FROM t3_delegated_tasks").fetchall()
+                conn.close()
+                self.assertEqual(remaining, [("t2", "bob")])
+            finally:
+                if prev_db is None:
+                    os.environ.pop("ROUTA_T3_DB_PATH", None)
+                else:
+                    os.environ["ROUTA_T3_DB_PATH"] = prev_db
+                if prev_tok is None:
+                    os.environ.pop("INTERNAL_SERVICE_TOKEN", None)
+                else:
+                    os.environ["INTERNAL_SERVICE_TOKEN"] = prev_tok
+
 
 class TestVaultwardenMultiTenantMcp(unittest.TestCase):
     def test_mcp_folder_and_cipher_isolation(self):
