@@ -258,6 +258,44 @@ pub struct RoutaStatus {
     pub error: Option<String>,
 }
 
+// ============================================================
+// Local Guardrails & Laya Sidecars + Opt-in Laya Model Downloader
+// ============================================================
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EngineSidecarStatus {
+    pub name: String, // "guardrails-engine" | "laya-engine"
+    pub mode: String, // "bundled_sidecar" | "existing_local" | "stopped" | "not_bundled"
+    pub running: bool,
+    pub api_url: String,
+    pub binary_path: Option<String>,
+    pub bundled_sidecar: bool,
+    pub engine_ready: bool,
+    pub detail: Option<String>,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LayaModelStatus {
+    pub installed: bool,
+    pub downloading: bool,
+    pub state: String, // "not_installed" | "downloading" | "verifying" | "extracting" | "installed" | "cancelled" | "error"
+    pub model_dir: String,
+    pub release_url: String,
+    pub downloaded_bytes: u64,
+    pub total_bytes: Option<u64>,
+    pub percent: f32,
+    pub speed_mbps: f32,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LocalEnginesSnapshot {
+    pub guardrails: EngineSidecarStatus,
+    pub laya: EngineSidecarStatus,
+    pub laya_model: LayaModelStatus,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct KanbanBoardSnapshot {
     pub status: RoutaStatus,
@@ -319,6 +357,15 @@ pub struct AppSettings {
     // Local Routa sidecar configuration
     pub local_routa_url: String,
     pub local_routa_binary: String,
+    // Bundled NeMo Guardrails & Laya Decision Engine sidecars (127.0.0.1 loopback)
+    #[serde(default = "default_local_guardrails_url")]
+    pub local_guardrails_url: String,
+    #[serde(default = "default_local_laya_url")]
+    pub local_laya_url: String,
+    #[serde(default = "default_laya_model_release_url")]
+    pub laya_model_release_url: String,
+    #[serde(default)]
+    pub laya_model_sha256: String,
     // Paid Plan (Opt-in only)
     pub paid_plan_enabled: bool,
     pub hive_backend_url: String,
@@ -333,6 +380,18 @@ pub struct AppSettings {
     pub notification_email: String,
 }
 
+fn default_local_guardrails_url() -> String {
+    "http://127.0.0.1:8000".to_string()
+}
+
+fn default_local_laya_url() -> String {
+    "http://127.0.0.1:8088".to_string()
+}
+
+pub fn default_laya_model_release_url() -> String {
+    "https://github.com/gwglaboratories/nefertiti/releases/download/laya-models-v1/laya-model-v1.tar.gz".to_string()
+}
+
 impl Default for AppSettings {
     fn default() -> Self {
         Self {
@@ -344,6 +403,10 @@ impl Default for AppSettings {
             local_llm_model: "llama3.2".to_string(),
             local_routa_url: "http://127.0.0.1:3210".to_string(),
             local_routa_binary: String::new(),
+            local_guardrails_url: default_local_guardrails_url(),
+            local_laya_url: default_local_laya_url(),
+            laya_model_release_url: default_laya_model_release_url(),
+            laya_model_sha256: String::new(),
             paid_plan_enabled: false,
             hive_backend_url: "https://www.nefertitiai.com".to_string(),
             hosted_llm_api_url: String::new(),

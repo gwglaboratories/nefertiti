@@ -16,12 +16,16 @@ on:
       - main
     paths:
       - "hive-gui/**"
+      - "guardrails-engine/**"
+      - "laya-engine/**"
       - ".github/workflows/build-hive-gui.yml"
     tags:
       - "hive-gui-v*"
   pull_request:
     paths:
       - "hive-gui/**"
+      - "guardrails-engine/**"
+      - "laya-engine/**"
       - ".github/workflows/build-hive-gui.yml"
 
 permissions:
@@ -59,7 +63,7 @@ jobs:
             bundles: app
             dmg_arch: aarch64
           - platform: macos-x64
-            os: macos-15
+            os: macos-15-intel
             target_triple: x86_64-apple-darwin
             routa_pkg: routa-cli-darwin-x64
             routa_bin: routa
@@ -88,6 +92,16 @@ jobs:
         uses: actions/setup-node@v4
         with:
           node-version: "22"
+
+      - name: Setup Python 3.12 & uv (for Guardrails & Laya sidecars)
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
 
       - name: Setup Rust stable toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -169,15 +183,237 @@ jobs:
           }
           Get-Item $destBin
 
+      - name: Build & bundle Guardrails and Laya sidecars (Linux & macOS)
+        if: matrix.platform != 'windows-x64'
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p hive-gui/manager/binaries \
+                   hive-gui/manager/resources/guardrails-config \
+                   hive-gui/manager/resources/laya-vector-store \
+                   hive-gui/manager/resources/laya-trainingdata
+
+          BUILD_ROOT="$(mktemp -d)"
+
+          # 1. Build guardrails-engine single-file sidecar
+          uv venv --python 3.12 "${BUILD_ROOT}/guardrails-venv"
+          uv pip install --python "${BUILD_ROOT}/guardrails-venv/bin/python" \
+            "nemoguardrails>=0.24.0" "fastapi>=0.110.0" "uvicorn>=0.28.0" pyinstaller
+          "${BUILD_ROOT}/guardrails-venv/bin/pyinstaller" \
+            --onefile \
+            --name guardrails-engine \
+            --paths guardrails-engine/src \
+            --distpath "${BUILD_ROOT}/dist" \
+            --workpath "${BUILD_ROOT}/work-guardrails" \
+            --specpath "${BUILD_ROOT}/spec" \
+            --add-data "guardrails-engine/config:config" \
+            --hidden-import guardrails_engine \
+            --hidden-import guardrails_engine.api \
+            --hidden-import guardrails_engine.core.engine \
+            --hidden-import guardrails_engine.core.evaluator \
+            --hidden-import guardrails_engine.core.actions \
+            --hidden-import guardrails_engine.models.schemas \
+            --hidden-import uvicorn.logging \
+            --hidden-import uvicorn.loops \
+            --hidden-import uvicorn.loops.auto \
+            --hidden-import uvicorn.protocols \
+            --hidden-import uvicorn.protocols.http \
+            --hidden-import uvicorn.protocols.http.auto \
+            --hidden-import uvicorn.protocols.websockets \
+            --hidden-import uvicorn.protocols.websockets.auto \
+            --hidden-import uvicorn.lifespan \
+            --hidden-import uvicorn.lifespan.on \
+            --collect-submodules nemoguardrails \
+            --collect-data nemoguardrails \
+            --collect-data lark \
+            --collect-data fastembed \
+            --copy-metadata nemoguardrails \
+            --copy-metadata fastembed \
+            --copy-metadata onnxruntime \
+            --copy-metadata tokenizers \
+            --copy-metadata huggingface-hub \
+            --noconfirm \
+            guardrails-engine/main.py
+          cp "${BUILD_ROOT}/dist/guardrails-engine" "hive-gui/manager/binaries/guardrails-engine-${{ matrix.target_triple }}"
+          chmod +x "hive-gui/manager/binaries/guardrails-engine-${{ matrix.target_triple }}"
+          rm -rf "${BUILD_ROOT}/guardrails-venv" "${BUILD_ROOT}/work-guardrails"
+
+          # 2. Build laya-engine single-file sidecar (CPU-only PyTorch on Linux to avoid 4GB CUDA bloat)
+          uv venv --python 3.12 "${BUILD_ROOT}/laya-venv"
+          if [[ "${{ matrix.platform }}" == linux-* ]]; then
+            uv pip install --python "${BUILD_ROOT}/laya-venv/bin/python" \
+              --index-url https://download.pytorch.org/whl/cpu torch
+          else
+            uv pip install --python "${BUILD_ROOT}/laya-venv/bin/python" torch
+          fi
+          uv pip install --python "${BUILD_ROOT}/laya-venv/bin/python" \
+            -r laya-engine/requirements.txt pyinstaller
+          "${BUILD_ROOT}/laya-venv/bin/pyinstaller" \
+            --onefile \
+            --name laya-engine \
+            --paths laya-engine \
+            --distpath "${BUILD_ROOT}/dist" \
+            --workpath "${BUILD_ROOT}/work-laya" \
+            --specpath "${BUILD_ROOT}/spec" \
+            --hidden-import uvicorn.logging \
+            --hidden-import uvicorn.loops \
+            --hidden-import uvicorn.loops.auto \
+            --hidden-import uvicorn.protocols \
+            --hidden-import uvicorn.protocols.http \
+            --hidden-import uvicorn.protocols.http.auto \
+            --hidden-import uvicorn.protocols.websockets \
+            --hidden-import uvicorn.protocols.websockets.auto \
+            --hidden-import uvicorn.lifespan \
+            --hidden-import uvicorn.lifespan.on \
+            --collect-submodules laya \
+            --collect-data laya \
+            --collect-data transformers \
+            --collect-data kernels \
+            --copy-metadata torch \
+            --copy-metadata transformers \
+            --copy-metadata tokenizers \
+            --copy-metadata huggingface-hub \
+            --copy-metadata safetensors \
+            --copy-metadata laya \
+            --copy-metadata kernels \
+            --noconfirm \
+            laya-engine/service.py
+          cp "${BUILD_ROOT}/dist/laya-engine" "hive-gui/manager/binaries/laya-engine-${{ matrix.target_triple }}"
+          chmod +x "hive-gui/manager/binaries/laya-engine-${{ matrix.target_triple }}"
+          rm -rf "${BUILD_ROOT}"
+
+          # 3. Copy lightweight runtime config & data resources (804 MB Laya weights stay opt-in via GitHub Releases)
+          if [ -d "guardrails-engine/config" ]; then
+            cp -a guardrails-engine/config/. hive-gui/manager/resources/guardrails-config/
+          else
+            touch hive-gui/manager/resources/guardrails-config/.keep
+          fi
+          if [ -d "laya-engine/vector_store" ]; then
+            cp -a laya-engine/vector_store/. hive-gui/manager/resources/laya-vector-store/
+          else
+            touch hive-gui/manager/resources/laya-vector-store/.keep
+          fi
+          if [ -d "trainingdata" ]; then
+            cp -a trainingdata/. hive-gui/manager/resources/laya-trainingdata/
+          else
+            touch hive-gui/manager/resources/laya-trainingdata/.keep
+          fi
+          ls -lh hive-gui/manager/binaries/
+
+      - name: Build & bundle Guardrails and Laya sidecars (Windows)
+        if: matrix.platform == 'windows-x64'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          New-Item -ItemType Directory -Force -Path "hive-gui\manager\binaries" | Out-Null
+          New-Item -ItemType Directory -Force -Path "hive-gui\manager\resources\guardrails-config" | Out-Null
+          New-Item -ItemType Directory -Force -Path "hive-gui\manager\resources\laya-vector-store" | Out-Null
+          New-Item -ItemType Directory -Force -Path "hive-gui\manager\resources\laya-trainingdata" | Out-Null
+
+          $buildRoot = Join-Path $env:RUNNER_TEMP "py-sidecars"
+          New-Item -ItemType Directory -Force -Path $buildRoot | Out-Null
+
+          # 1. Build guardrails-engine single-file sidecar
+          $gVenv = Join-Path $buildRoot "guardrails-venv"
+          uv venv --python 3.12 $gVenv
+          uv pip install --python "$gVenv\Scripts\python.exe" "nemoguardrails>=0.24.0" "fastapi>=0.110.0" "uvicorn>=0.28.0" pyinstaller
+          & "$gVenv\Scripts\pyinstaller.exe" `
+            --onefile `
+            --name guardrails-engine `
+            --paths guardrails-engine\src `
+            --distpath "$buildRoot\dist" `
+            --workpath "$buildRoot\work-guardrails" `
+            --specpath "$buildRoot\spec" `
+            --add-data "guardrails-engine\config;config" `
+            --hidden-import guardrails_engine `
+            --hidden-import guardrails_engine.api `
+            --hidden-import guardrails_engine.core.engine `
+            --hidden-import guardrails_engine.core.evaluator `
+            --hidden-import guardrails_engine.core.actions `
+            --hidden-import guardrails_engine.models.schemas `
+            --hidden-import uvicorn.logging `
+            --hidden-import uvicorn.loops `
+            --hidden-import uvicorn.loops.auto `
+            --hidden-import uvicorn.protocols `
+            --hidden-import uvicorn.protocols.http `
+            --hidden-import uvicorn.protocols.http.auto `
+            --hidden-import uvicorn.protocols.websockets `
+            --hidden-import uvicorn.protocols.websockets.auto `
+            --hidden-import uvicorn.lifespan `
+            --hidden-import uvicorn.lifespan.on `
+            --collect-submodules nemoguardrails `
+            --collect-data nemoguardrails `
+            --collect-data lark `
+            --collect-data fastembed `
+            --copy-metadata nemoguardrails `
+            --copy-metadata fastembed `
+            --copy-metadata onnxruntime `
+            --copy-metadata tokenizers `
+            --copy-metadata huggingface-hub `
+            --noconfirm `
+            guardrails-engine\main.py
+          Copy-Item -Force "$buildRoot\dist\guardrails-engine.exe" "hive-gui\manager\binaries\guardrails-engine-${{ matrix.target_triple }}.exe"
+          Remove-Item -Recurse -Force $gVenv, "$buildRoot\work-guardrails"
+
+          # 2. Build laya-engine single-file sidecar (CPU-only PyTorch)
+          $lVenv = Join-Path $buildRoot "laya-venv"
+          uv venv --python 3.12 $lVenv
+          uv pip install --python "$lVenv\Scripts\python.exe" --index-url https://download.pytorch.org/whl/cpu torch
+          uv pip install --python "$lVenv\Scripts\python.exe" -r laya-engine\requirements.txt pyinstaller
+          & "$lVenv\Scripts\pyinstaller.exe" `
+            --onefile `
+            --name laya-engine `
+            --paths laya-engine `
+            --distpath "$buildRoot\dist" `
+            --workpath "$buildRoot\work-laya" `
+            --specpath "$buildRoot\spec" `
+            --hidden-import uvicorn.logging `
+            --hidden-import uvicorn.loops `
+            --hidden-import uvicorn.loops.auto `
+            --hidden-import uvicorn.protocols `
+            --hidden-import uvicorn.protocols.http `
+            --hidden-import uvicorn.protocols.http.auto `
+            --hidden-import uvicorn.protocols.websockets `
+            --hidden-import uvicorn.protocols.websockets.auto `
+            --hidden-import uvicorn.lifespan `
+            --hidden-import uvicorn.lifespan.on `
+            --collect-submodules laya `
+            --collect-data laya `
+            --collect-data transformers `
+            --collect-data kernels `
+            --copy-metadata torch `
+            --copy-metadata transformers `
+            --copy-metadata tokenizers `
+            --copy-metadata huggingface-hub `
+            --copy-metadata safetensors `
+            --copy-metadata laya `
+            --copy-metadata kernels `
+            --noconfirm `
+            laya-engine\service.py
+          Copy-Item -Force "$buildRoot\dist\laya-engine.exe" "hive-gui\manager\binaries\laya-engine-${{ matrix.target_triple }}.exe"
+          Remove-Item -Recurse -Force $buildRoot
+
+          # 3. Copy lightweight runtime config & data resources
+          if (Test-Path "guardrails-engine\config") {
+            Copy-Item -Recurse -Force "guardrails-engine\config\*" "hive-gui\manager\resources\guardrails-config\"
+          } else {
+            New-Item -ItemType File -Force -Path "hive-gui\manager\resources\guardrails-config\.keep" | Out-Null
+          }
+          if (Test-Path "laya-engine\vector_store") {
+            Copy-Item -Recurse -Force "laya-engine\vector_store\*" "hive-gui\manager\resources\laya-vector-store\"
+          } else {
+            New-Item -ItemType File -Force -Path "hive-gui\manager\resources\laya-vector-store\.keep" | Out-Null
+          }
+          if (Test-Path "trainingdata") {
+            Copy-Item -Recurse -Force "trainingdata\*" "hive-gui\manager\resources\laya-trainingdata\"
+          } else {
+            New-Item -ItemType File -Force -Path "hive-gui\manager\resources\laya-trainingdata\.keep" | Out-Null
+          }
+          Get-ChildItem "hive-gui\manager\binaries"
+
       - name: Run Rust unit tests (native host)
-        if: matrix.platform != 'macos-x64'
         working-directory: hive-gui/manager
         run: cargo test
-
-      - name: Type-check Rust cross-target (macOS x64)
-        if: matrix.platform == 'macos-x64'
-        working-directory: hive-gui/manager
-        run: cargo check --target "${{ matrix.target_triple }}"
 
       - name: Build Tauri installers (Linux .deb & .AppImage)
         if: matrix.platform == 'linux-x64'
@@ -338,7 +574,7 @@ jobs:
             - **macOS (Intel x64):** Download the `x64.dmg` installer (or `macos-x64.app.tar.gz`)
             - **Verification:** Checksums included in `SHA256SUMS.txt`
 
-            Includes the bundled native `routa` sidecar, Auditable Network Packet Monitor (`Ctrl+F` + scrollbar), Local Encrypted Credential Vault (with pre-built Subscription Product Key container), Offline-by-Default Chat, Kanban Board, and ML-KEM-768 Post-Quantum Paid Bridge.
+            Includes bundled native sidecars (`routa`, `guardrails-engine` / NeMo Guardrails, and `laya-engine` with opt-in background Laya model download from GitHub Releases), Automated Cloud Plan Task Execution, Auditable Network Packet Monitor (`Ctrl+F` + scrollbar), Local Encrypted Credential Vault (with pre-built Subscription Product Key container), Offline-by-Default Chat, Kanban Board, and ML-KEM-768 Post-Quantum Paid Bridge.
           draft: false
           prerelease: false
           make_latest: true

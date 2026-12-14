@@ -1,8 +1,10 @@
-import React from 'react';
+import React, { useState } from 'react';
 import {
   Activity,
   AlertTriangle,
   CheckCircle2,
+  Cpu,
+  Download,
   Globe,
   Kanban,
   KeyRound,
@@ -11,11 +13,14 @@ import {
   RefreshCw,
   Shield,
   ShieldAlert,
+  ShieldCheck,
+  X,
 } from 'lucide-react';
 import type {
   AppTab,
   HiveConnectionStatus,
   HiveOverviewData,
+  LocalEnginesSnapshot,
   NetworkSnapshot,
   PacketCaptureStatus,
   PostureReport,
@@ -28,11 +33,14 @@ interface Props {
   network: NetworkSnapshot | null;
   packetStatus: PacketCaptureStatus | null;
   routaStatus: RoutaStatus | null;
+  enginesStatus: LocalEnginesSnapshot | null;
   vaultStatus: VaultStatus | null;
   hiveStatus: HiveConnectionStatus;
   hiveOverview: HiveOverviewData | null;
   scanning: boolean;
   onScan: () => void;
+  onStartLayaDownload: () => void;
+  onCancelLayaDownload: () => void;
   onNavigate: (tab: AppTab) => void;
 }
 
@@ -41,13 +49,19 @@ export const OverviewPanel: React.FC<Props> = ({
   network,
   packetStatus,
   routaStatus,
+  enginesStatus,
   vaultStatus,
   hiveStatus,
   hiveOverview,
   scanning,
   onScan,
+  onStartLayaDownload,
+  onCancelLayaDownload,
   onNavigate,
 }) => {
+  const [dismissedModelBanner, setDismissedModelBanner] = useState(false);
+  const layaModel = enginesStatus?.laya_model ?? null;
+  const formatMb = (bytes: number) => `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
   const score = posture?.posture_score ?? 100;
   const scoreColor = score >= 85 ? '#34d399' : score >= 60 ? '#fbbf24' : '#f87171';
   const openLocal = (posture?.findings ?? []).filter((f) => f.status !== 'remediated').length;
@@ -209,7 +223,125 @@ export const OverviewPanel: React.FC<Props> = ({
             {openLocal} on this PC{hiveStatus.connected ? ` · ${openHive} in cloud` : ''}
           </div>
         </div>
+
+        <div className="card" style={{ cursor: 'pointer' }} onClick={() => onNavigate('settings')}>
+          <div style={{ fontSize: '0.73rem', color: '#94a3b8', textTransform: 'uppercase' }}>
+            NeMo Guardrails
+          </div>
+          <div
+            style={{
+              fontSize: '1.2rem',
+              fontWeight: 800,
+              marginTop: '0.45rem',
+              color: enginesStatus?.guardrails.running ? '#34d399' : '#94a3b8',
+            }}
+          >
+            {enginesStatus?.guardrails.running ? 'READY' : 'STANDBY'}
+          </div>
+          <div style={{ fontSize: '0.75rem', color: '#94a3b8', marginTop: '0.25rem', display: 'flex', alignItems: 'center', gap: '0.3rem' }}>
+            <ShieldCheck size={12} />
+            <span>{enginesStatus?.guardrails.detail ?? 'Local loopback safety filter'}</span>
+          </div>
+        </div>
+
+        <div className="card" style={{ cursor: 'pointer' }} onClick={() => onNavigate('settings')}>
+          <div style={{ fontSize: '0.73rem', color: '#94a3b8', textTransform: 'uppercase' }}>
+            Laya Decision Engine
+          </div>
+          <div
+            style={{
+              fontSize: '1.2rem',
+              fontWeight: 800,
+              marginTop: '0.45rem',
+              color: enginesStatus?.laya.engine_ready
+                ? '#c0fd12'
+                : enginesStatus?.laya.running
+                ? '#38bdf8'
+                : '#94a3b8',
+            }}
+          >
+            {enginesStatus?.laya.engine_ready
+              ? 'NEURAL READY'
+              : enginesStatus?.laya.running
+              ? 'CACHE MODE'
+              : 'STANDBY'}
+          </div>
+          <div style={{ fontSize: '0.75rem', color: '#94a3b8', marginTop: '0.25rem', display: 'flex', alignItems: 'center', gap: '0.3rem' }}>
+            <Cpu size={12} />
+            <span>
+              {layaModel?.installed
+                ? 'Local model installed'
+                : 'Offline heuristics (opt-in model available)'}
+            </span>
+          </div>
+        </div>
       </div>
+
+      {/* Opt-In Background Laya Neural Model Download Banner (Strictly Offline Until Clicked) */}
+      {layaModel && !layaModel.installed && !dismissedModelBanner && (
+        <div
+          className="card"
+          style={{
+            borderColor: 'rgba(56, 189, 248, 0.38)',
+            background: 'rgba(15, 23, 42, 0.72)',
+            display: 'flex',
+            flexDirection: 'column',
+            gap: '0.65rem',
+          }}
+        >
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '0.75rem' }}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: '0.65rem' }}>
+              <Download size={18} color="#38bdf8" />
+              <div>
+                <div style={{ fontWeight: 700, fontSize: '0.9rem', color: '#f8fafc' }}>
+                  {layaModel.downloading
+                    ? `Downloading Laya Neural Model (${layaModel.state})...`
+                    : 'Optional: Download Laya Local Neural Model (~804 MB)'}
+                </div>
+                <div style={{ fontSize: '0.79rem', color: '#94a3b8', marginTop: '0.12rem' }}>
+                  {layaModel.downloading
+                    ? `${formatMb(layaModel.downloaded_bytes)}${layaModel.total_bytes ? ` / ${formatMb(layaModel.total_bytes)}` : ''} · ${layaModel.percent.toFixed(1)}%${layaModel.speed_mbps > 0 ? ` · ${layaModel.speed_mbps.toFixed(1)} MB/s` : ''}`
+                    : 'Downloads in the background from GitHub Releases into your local app data folder (resumable, stays offline until you click).'}
+                </div>
+              </div>
+            </div>
+
+            <div style={{ display: 'flex', gap: '0.45rem', flexWrap: 'wrap' }}>
+              {layaModel.downloading ? (
+                <button className="btn btn-danger" onClick={onCancelLayaDownload}>
+                  <X size={14} />
+                  <span>Pause / Cancel</span>
+                </button>
+              ) : (
+                <>
+                  <button className="btn btn-lime" onClick={onStartLayaDownload}>
+                    <Download size={14} />
+                    <span>
+                      {layaModel.downloaded_bytes > 0 ? 'Resume Background Download' : 'Download in Background'}
+                    </span>
+                  </button>
+                  <button className="btn" onClick={() => setDismissedModelBanner(true)}>
+                    <span>Stay Offline</span>
+                  </button>
+                </>
+              )}
+            </div>
+          </div>
+
+          {layaModel.downloading && (
+            <div style={{ height: '7px', width: '100%', borderRadius: '999px', background: '#1e293b', overflow: 'hidden' }}>
+              <div
+                style={{
+                  height: '100%',
+                  width: `${Math.max(2, Math.min(100, layaModel.percent))}%`,
+                  background: 'linear-gradient(90deg, #38bdf8, #c0fd12)',
+                  transition: 'width 200ms ease',
+                }}
+              />
+            </div>
+          )}
+        </div>
+      )}
 
       {/* Connected Cloud Summary */}
       {hiveStatus.connected && hiveOverview && (

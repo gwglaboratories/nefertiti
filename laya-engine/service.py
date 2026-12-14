@@ -209,7 +209,41 @@ def batch_classify_endpoint(req: BatchClassifyRequest):
     return {"results": results, "count": len(results)}
 
 
+class ReloadModelRequest(BaseModel):
+    model_path: str = Field(..., description="Absolute path to a local downloaded Laya model directory.")
+
+
+@app.post("/reload-model")
+def reload_model_endpoint(req: ReloadModelRequest):
+    if not engine:
+        raise HTTPException(status_code=503, detail="Laya engine not initialized")
+    res = engine.reload_model(req.model_path)
+    if res.get("status") != "ok":
+        raise HTTPException(status_code=500, detail=res.get("message", "Failed to reload Laya model"))
+    return res
+
+
 if __name__ == "__main__":
+    import argparse
     import uvicorn
-    uvicorn.run(app, host="0.0.0.0", port=8088)
+
+    parser = argparse.ArgumentParser(description="Nefertiti Hive - Laya Decision Engine HTTP Service")
+    parser.add_argument("--host", default=os.getenv("LAYA_HOST", "0.0.0.0"))
+    parser.add_argument("--port", type=int, default=int(os.getenv("LAYA_PORT", "8088")))
+    parser.add_argument("--model-path", default=os.getenv("LAYA_MODEL_PATH", ""))
+    parser.add_argument("--feedback-db", default=os.getenv("LAYA_FEEDBACK_DB", ""))
+    parser.add_argument("--vector-store-dir", default=os.getenv("LAYA_VECTOR_STORE_DIR", ""))
+    parser.add_argument("--training-data-dir", default=os.getenv("LAYA_TRAINING_DATA_DIR", ""))
+    args, _ = parser.parse_known_args()
+
+    if args.model_path:
+        os.environ["LAYA_MODEL_PATH"] = args.model_path
+    if args.feedback_db:
+        os.environ["LAYA_FEEDBACK_DB"] = args.feedback_db
+    if args.vector_store_dir:
+        os.environ["LAYA_VECTOR_STORE_DIR"] = args.vector_store_dir
+    if args.training_data_dir:
+        os.environ["LAYA_TRAINING_DATA_DIR"] = args.training_data_dir
+
+    uvicorn.run(app, host=args.host, port=args.port)
 

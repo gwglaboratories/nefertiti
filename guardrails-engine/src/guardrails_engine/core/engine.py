@@ -1,3 +1,5 @@
+import os
+import sys
 import time
 import re
 import asyncio
@@ -41,7 +43,17 @@ class NeMoGuardrailsEngine:
     """
 
     def __init__(self, config_path: str = None, enable_nemo: bool = True):
-        self.config_path = config_path or str(Path(__file__).parent.parent.parent.parent / "config")
+        env_config = os.getenv("GUARDRAILS_CONFIG_DIR", "").strip()
+        if config_path:
+            resolved_config = config_path
+        elif env_config:
+            resolved_config = env_config
+        elif getattr(sys, "frozen", False) and hasattr(sys, "_MEIPASS"):
+            resolved_config = str(Path(sys._MEIPASS) / "config")
+        else:
+            resolved_config = str(Path(__file__).parent.parent.parent.parent / "config")
+
+        self.config_path = resolved_config
         self.parallel_runner = ParallelGuardRunner()
         self.intent_evaluator = IntentEvaluator()
         self.nemo_rails = None

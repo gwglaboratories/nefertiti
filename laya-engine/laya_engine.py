@@ -43,11 +43,13 @@ class LayaDecisionEngine:
 
     def __init__(
         self,
-        model_id: str = "convaiinnovations/laya",
+        model_id: Optional[str] = None,
         fallback_tier: str = "T1",
         db_path: Optional[str] = None
     ):
-        self.model_id = model_id
+        env_model_path = os.getenv("LAYA_MODEL_PATH", "").strip()
+        env_model_id = os.getenv("LAYA_MODEL_ID", "").strip()
+        self.model_id = model_id or env_model_path or env_model_id or "convaiinnovations/laya"
         self.fallback_tier = fallback_tier
         self.db_path = db_path or os.getenv(
             "LAYA_FEEDBACK_DB",
@@ -65,16 +67,47 @@ class LayaDecisionEngine:
         self._initialize_vector_store()
 
     def _initialize_agent(self):
-        if laya is not None:
-            try:
-                logger.info("Initializing Laya Agent with model_id=%s...", self.model_id)
-                self._agent = laya.Agent(self.model_id)
-                self._embed_fn = laya.embed_fn_from_agent(self._agent)
-                logger.info("Laya Agent and embedding encoder initialized successfully.")
-            except Exception as err:
-                logger.error("Failed to initialize Laya Agent: %s", err)
-                self._agent = None
-                self._embed_fn = None
+        if laya is None:
+            return
+
+        # Respect offline-by-default desktop mode: if LAYA_OFFLINE_ONLY=1 and no local model
+        # directory is present, skip remote HuggingFace downloads and operate via cache/heuristics.
+        offline_only = os.getenv("LAYA_OFFLINE_ONLY", "").strip().lower() in ("1", "true", "yes")
+        if offline_only and not os.path.isdir(self.model_id):
+            os.environ.setdefault("HF_HUB_OFFLINE", "1")
+            os.environ.setdefault("TRANSFORMERS_OFFLINE", "1")
+            if not os.path.exists(self.model_id):
+                logger.info(
+                    "LAYA_OFFLINE_ONLY is active and local model directory '%s' is not installed yet; "
+                    "checking local HF cache only (no outbound network requests).",
+                    self.model_id,
+                )
+
+        try:
+            logger.info("Initializing Laya Agent with model_id=%s...", self.model_id)
+            self._agent = laya.Agent(self.model_id)
+            self._embed_fn = laya.embed_fn_from_agent(self._agent)
+            logger.info("Laya Agent and embedding encoder initialized successfully.")
+        except Exception as err:
+            logger.error("Failed to initialize Laya Agent: %s", err)
+            self._agent = None
+            self._embed_fn = None
+
+    def reload_model(self, model_path: str) -> Dict[str, Any]:
+        """Hot-reload the Laya Agent from a newly downloaded local model directory."""
+        clean = (model_path or "").strip()
+        if not clean or not os.path.isdir(clean):
+            return {"status": "error", "message": f"Model directory not found: {clean}"}
+        self.model_id = clean
+        self._agent = None
+        self._embed_fn = None
+        self._initialize_agent()
+        ready = self._agent is not None
+        return {
+            "status": "ok" if ready else "error",
+            "model_id": self.model_id,
+            "engine_ready": ready,
+        }
 
     def _initialize_db(self):
         """Initialize the SQLite database for feedback caching and continuous active learning."""
@@ -238,7 +271,8 @@ class LayaDecisionEngine:
 
     def _initialize_vector_store(self):
         """Load in-memory 1024-dimensional vectors and compute mean-centered normalized matrix to eliminate embedding anisotropy."""
-        vec_dir = os.path.join(os.path.dirname(os.path.abspath(self.db_path)), "vector_store")
+        custom_vec_dir = os.getenv("LAYA_VECTOR_STORE_DIR", "").strip()
+        vec_dir = custom_vec_dir if custom_vec_dir else os.path.join(os.path.dirname(os.path.abspath(self.db_path)), "vector_store")
         vec_path = os.path.join(vec_dir, "vectors.npy")
         meta_path = os.path.join(vec_dir, "metadata.json")
 

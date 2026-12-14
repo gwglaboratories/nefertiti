@@ -191,6 +191,37 @@ export interface RoutaStatus {
   error: string | null;
 }
 
+export interface EngineSidecarStatus {
+  name: string;
+  mode: string;
+  running: boolean;
+  api_url: string;
+  binary_path: string | null;
+  bundled_sidecar: boolean;
+  engine_ready: boolean;
+  detail: string | null;
+  error: string | null;
+}
+
+export interface LayaModelStatus {
+  installed: boolean;
+  downloading: boolean;
+  state: string;
+  model_dir: string;
+  release_url: string;
+  downloaded_bytes: number;
+  total_bytes: number | null;
+  percent: number;
+  speed_mbps: number;
+  error: string | null;
+}
+
+export interface LocalEnginesSnapshot {
+  guardrails: EngineSidecarStatus;
+  laya: EngineSidecarStatus;
+  laya_model: LayaModelStatus;
+}
+
 export interface KanbanBoardSnapshot {
   status: RoutaStatus;
   columns: KanbanColumn[];
@@ -237,6 +268,10 @@ export interface AppSettings {
   local_llm_model: string;
   local_routa_url: string;
   local_routa_binary: string;
+  local_guardrails_url: string;
+  local_laya_url: string;
+  laya_model_release_url: string;
+  laya_model_sha256: string;
   paid_plan_enabled: boolean;
   hive_backend_url: string;
   hosted_llm_api_url: string;

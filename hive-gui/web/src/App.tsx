@@ -25,6 +25,8 @@ import type {
   HiveConnectionStatus,
   HiveOverviewData,
   HostedMcpCapabilities,
+  LayaModelStatus,
+  LocalEnginesSnapshot,
   LocalFinding,
   NetworkSnapshot,
   PacketCaptureStatus,
@@ -44,6 +46,11 @@ const DEFAULT_SETTINGS: AppSettings = {
   local_llm_model: 'llama3.2',
   local_routa_url: 'http://127.0.0.1:3210',
   local_routa_binary: '',
+  local_guardrails_url: 'http://127.0.0.1:8000',
+  local_laya_url: 'http://127.0.0.1:8088',
+  laya_model_release_url:
+    'https://github.com/gwglaboratories/nefertiti/releases/download/laya-models-v1/laya-model-v1.tar.gz',
+  laya_model_sha256: '',
   paid_plan_enabled: false,
   hive_backend_url: 'https://www.nefertitiai.com',
   hosted_llm_api_url: '',
@@ -81,6 +88,7 @@ export const App: React.FC = () => {
   const [network, setNetwork] = useState<NetworkSnapshot | null>(null);
   const [packetStatus, setPacketStatus] = useState<PacketCaptureStatus | null>(null);
   const [routaStatus, setRoutaStatus] = useState<RoutaStatus | null>(null);
+  const [enginesStatus, setEnginesStatus] = useState<LocalEnginesSnapshot | null>(null);
   const [vaultStatus, setVaultStatus] = useState<VaultStatus | null>(null);
   const [subKeyStatus, setSubKeyStatus] = useState<SubscriptionKeyStatus | null>(null);
   const [resources, setResources] = useState<SystemResourceMetrics | null>(null);
@@ -115,16 +123,18 @@ export const App: React.FC = () => {
   const refreshNetwork = useCallback(async () => {
     if (!isTauriRuntime()) return;
     try {
-      const [snap, pktStatus, rStatus, vStatus, skStatus] = await Promise.all([
+      const [snap, pktStatus, rStatus, engStatus, vStatus, skStatus] = await Promise.all([
         SecurityBridge.getNetworkSnapshot(),
         SecurityBridge.getPacketStatus(),
         SecurityBridge.routaStatus(),
+        SecurityBridge.enginesStatus().catch(() => null),
         SecurityBridge.vaultStatus(),
         SecurityBridge.vaultGetSubscriptionKeyStatus(),
       ]);
       setNetwork(snap);
       setPacketStatus(pktStatus);
       setRoutaStatus(rStatus);
+      if (engStatus) setEnginesStatus(engStatus);
       setVaultStatus(vStatus);
       setSubKeyStatus(skStatus);
     } catch (e: unknown) {
@@ -184,6 +194,21 @@ export const App: React.FC = () => {
         await SecurityBridge.onCloudJobUpdated((upd) => {
           if (upd.is_final_job_result) {
             setUnreadChatResults((prev) => prev + 1);
+          }
+        })
+      );
+      unlisteners.push(
+        await SecurityBridge.onLayaModelProgress((mStatus: LayaModelStatus) => {
+          setEnginesStatus((prev) =>
+            prev ? { ...prev, laya_model: mStatus } : prev
+          );
+          if (mStatus.state === 'installed') {
+            setBanner('Laya AI neural model downloaded, verified, and activated locally.');
+            SecurityBridge.enginesStatus()
+              .then((snap) => setEnginesStatus(snap))
+              .catch(() => {});
+          } else if (mStatus.state === 'error' && mStatus.error) {
+            setError(`Laya model download failed: ${mStatus.error}`);
           }
         })
       );
@@ -318,6 +343,47 @@ export const App: React.FC = () => {
     setSettings(saved);
     setBanner('Local Hive GUI settings saved.');
     await Promise.all([runScan(), refreshNetwork()]);
+  };
+
+  const handleStartLayaDownload = async () => {
+    setError(null);
+    setBanner(null);
+    try {
+      const mStatus = await SecurityBridge.layaModelStartDownload(
+        settings.laya_model_release_url,
+        settings.laya_model_sha256 || null
+      );
+      setEnginesStatus((prev) => (prev ? { ...prev, laya_model: mStatus } : prev));
+      setBanner('Started downloading the Laya AI model in the background from GitHub Releases.');
+    } catch (e: unknown) {
+      setError(e instanceof Error ? e.message : String(e));
+    }
+  };
+
+  const handleCancelLayaDownload = async () => {
+    setError(null);
+    try {
+      const mStatus = await SecurityBridge.layaModelCancelDownload();
+      setEnginesStatus((prev) => (prev ? { ...prev, laya_model: mStatus } : prev));
+    } catch (e: unknown) {
+      setError(e instanceof Error ? e.message : String(e));
+    }
+  };
+
+  const handleImportLayaArchive = async (archivePath: string) => {
+    setError(null);
+    setBanner(null);
+    try {
+      const mStatus = await SecurityBridge.layaModelImportArchive(
+        archivePath,
+        settings.laya_model_sha256 || null
+      );
+      setEnginesStatus((prev) => (prev ? { ...prev, laya_model: mStatus } : prev));
+      setBanner('Imported offline Laya AI model pack and reloaded the local Laya engine.');
+      await refreshNetwork();
+    } catch (e: unknown) {
+      setError(e instanceof Error ? e.message : String(e));
+    }
   };
 
   const handleTrialSnooze = async () => {
@@ -531,11 +597,14 @@ export const App: React.FC = () => {
             network={network}
             packetStatus={packetStatus}
             routaStatus={routaStatus}
+            enginesStatus={enginesStatus}
             vaultStatus={vaultStatus}
             hiveStatus={hiveStatus}
             hiveOverview={hiveOverview}
             scanning={scanning}
             onScan={runScan}
+            onStartLayaDownload={handleStartLayaDownload}
+            onCancelLayaDownload={handleCancelLayaDownload}
             onNavigate={setTab}
           />
         )}
@@ -586,7 +655,16 @@ export const App: React.FC = () => {
             onNavigate={setTab}
           />
         )}
-        {tab === 'settings' && <SettingsPanel settings={settings} onSave={handleSaveSettings} />}
+        {tab === 'settings' && (
+          <SettingsPanel
+            settings={settings}
+            enginesStatus={enginesStatus}
+            onSave={handleSaveSettings}
+            onStartLayaDownload={handleStartLayaDownload}
+            onCancelLayaDownload={handleCancelLayaDownload}
+            onImportLayaArchive={handleImportLayaArchive}
+          />
+        )}
       </main>
 
       {trialModalMetrics && !hiveStatus.paid_plan_enabled && (

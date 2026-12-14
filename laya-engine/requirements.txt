@@ -1,0 +1,8 @@
+# Core runtime dependencies for Nefertiti Laya Decision Engine.
+# Note: For desktop/CI CPU-only builds, install PyTorch from the CPU wheel index first:
+#   pip install --index-url https://download.pytorch.org/whl/cpu torch
+laya>=0.3.21
+numpy>=1.26.0
+fastapi>=0.110.0
+uvicorn>=0.28.0
+pydantic>=2.0.0

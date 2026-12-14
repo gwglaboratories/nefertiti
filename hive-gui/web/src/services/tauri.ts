@@ -13,6 +13,8 @@ import type {
   HostedMcpCapabilities,
   KanbanBoardSnapshot,
   KanbanCard,
+  LayaModelStatus,
+  LocalEnginesSnapshot,
   LocalFinding,
   NetworkSnapshot,
   PacketBatchResponse,
@@ -112,6 +114,40 @@ export const SecurityBridge = {
   },
   async routaStop(): Promise<RoutaStatus> {
     return invoke<RoutaStatus>('routa_stop');
+  },
+  // Bundled Guardrails & Laya Sidecars + Opt-In Laya Model Downloader
+  async enginesStatus(): Promise<LocalEnginesSnapshot> {
+    return invoke<LocalEnginesSnapshot>('engines_status');
+  },
+  async enginesStartOrConnect(): Promise<LocalEnginesSnapshot> {
+    return invoke<LocalEnginesSnapshot>('engines_start_or_connect');
+  },
+  async enginesStop(): Promise<LocalEnginesSnapshot> {
+    return invoke<LocalEnginesSnapshot>('engines_stop');
+  },
+  async layaModelStatus(): Promise<LayaModelStatus> {
+    return invoke<LayaModelStatus>('laya_model_status');
+  },
+  async layaModelStartDownload(
+    releaseUrl?: string | null,
+    expectedSha256?: string | null
+  ): Promise<LayaModelStatus> {
+    return invoke<LayaModelStatus>('laya_model_start_download', {
+      releaseUrl: releaseUrl ?? null,
+      expectedSha256: expectedSha256 ?? null,
+    });
+  },
+  async layaModelCancelDownload(): Promise<LayaModelStatus> {
+    return invoke<LayaModelStatus>('laya_model_cancel_download');
+  },
+  async layaModelImportArchive(
+    archivePath: string,
+    expectedSha256?: string | null
+  ): Promise<LayaModelStatus> {
+    return invoke<LayaModelStatus>('laya_model_import_archive', {
+      archivePath,
+      expectedSha256: expectedSha256 ?? null,
+    });
   },
   async kanbanGetBoard(): Promise<KanbanBoardSnapshot> {
     return invoke<KanbanBoardSnapshot>('kanban_get_board');
@@ -236,5 +272,11 @@ export const SecurityBridge = {
       return () => {};
     }
     return listen<CloudJobUpdate>('kanban:cloud_job_updated', (event) => cb(event.payload));
+  },
+  async onLayaModelProgress(cb: (status: LayaModelStatus) => void): Promise<UnlistenFn> {
+    if (!isTauriRuntime()) {
+      return () => {};
+    }
+    return listen<LayaModelStatus>('engines:laya_model_progress', (event) => cb(event.payload));
   },
 };

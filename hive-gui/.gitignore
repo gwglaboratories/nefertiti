@@ -12,11 +12,14 @@ manager/gen/
 *.msi
 *.dmg
 
-# Bundled sidecar binaries & generated Routa static assets
-# (Re-populated before release builds via ./scripts/prepare-sidecars.sh)
+# Bundled sidecar binaries & generated static assets
+# (Re-populated before release builds via ./scripts/prepare-sidecars.sh or GitHub Actions)
 manager/binaries/
 manager/resources/routa-frontend/
 manager/resources/routa-flows/
+manager/resources/guardrails-config/
+manager/resources/laya-vector-store/
+manager/resources/laya-trainingdata/
 
 # Local runtime state, encrypted vaults, databases & logs
 *.enc

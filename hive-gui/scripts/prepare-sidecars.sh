@@ -11,7 +11,10 @@ TRIPLE="$(rustc -vV | awk '/^host:/ {print $2}')"
 
 mkdir -p "${HIVE_GUI_DIR}/manager/binaries" \
          "${HIVE_GUI_DIR}/manager/resources/routa-frontend" \
-         "${HIVE_GUI_DIR}/manager/resources/routa-flows"
+         "${HIVE_GUI_DIR}/manager/resources/routa-flows" \
+         "${HIVE_GUI_DIR}/manager/resources/guardrails-config" \
+         "${HIVE_GUI_DIR}/manager/resources/laya-vector-store" \
+         "${HIVE_GUI_DIR}/manager/resources/laya-trainingdata"
 
 # Locate native routa binary for current host
 ROUTA_SRC=""
@@ -49,4 +52,31 @@ fi
 if [ -d "${REPO_ROOT}/routa-engine/resources/flows" ]; then
   cp -a "${REPO_ROOT}/routa-engine/resources/flows/." "${HIVE_GUI_DIR}/manager/resources/routa-flows/"
   echo "Bundled Routa flows -> manager/resources/routa-flows/"
+fi
+
+if [ -d "${REPO_ROOT}/guardrails-engine/config" ]; then
+  cp -a "${REPO_ROOT}/guardrails-engine/config/." "${HIVE_GUI_DIR}/manager/resources/guardrails-config/"
+  echo "Bundled Guardrails config -> manager/resources/guardrails-config/"
+fi
+
+if [ -d "${REPO_ROOT}/laya-engine/vector_store" ]; then
+  cp -a "${REPO_ROOT}/laya-engine/vector_store/." "${HIVE_GUI_DIR}/manager/resources/laya-vector-store/"
+  echo "Bundled Laya vector store -> manager/resources/laya-vector-store/"
+fi
+
+if [ -d "${REPO_ROOT}/trainingdata" ]; then
+  cp -a "${REPO_ROOT}/trainingdata/." "${HIVE_GUI_DIR}/manager/resources/laya-trainingdata/"
+  echo "Bundled Laya training data -> manager/resources/laya-trainingdata/"
+fi
+
+if [ -n "${GUARDRAILS_BIN:-}" ] && [ -f "${GUARDRAILS_BIN}" ]; then
+  cp "${GUARDRAILS_BIN}" "${HIVE_GUI_DIR}/manager/binaries/guardrails-engine-${TRIPLE}${EXT}"
+  chmod +x "${HIVE_GUI_DIR}/manager/binaries/guardrails-engine-${TRIPLE}${EXT}"
+  echo "Bundled guardrails-engine binary -> manager/binaries/guardrails-engine-${TRIPLE}${EXT}"
+fi
+
+if [ -n "${LAYA_BIN:-}" ] && [ -f "${LAYA_BIN}" ]; then
+  cp "${LAYA_BIN}" "${HIVE_GUI_DIR}/manager/binaries/laya-engine-${TRIPLE}${EXT}"
+  chmod +x "${HIVE_GUI_DIR}/manager/binaries/laya-engine-${TRIPLE}${EXT}"
+  echo "Bundled laya-engine binary -> manager/binaries/laya-engine-${TRIPLE}${EXT}"
 fi

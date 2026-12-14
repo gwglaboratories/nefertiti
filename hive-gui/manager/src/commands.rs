@@ -1,4 +1,5 @@
 use crate::chat_router::route_chat_message;
+use crate::engines_manager::{default_engines_data_dir, LocalEnginesManager};
 use crate::hive_bridge::{
     delegate_finding_to_hive, dispatch_card_to_fifo_queue, fetch_overview_from_hive, mark_synced,
     poll_fifo_job_status, request_anonymous_trial_key, send_final_result_email,
@@ -8,9 +9,9 @@ use crate::local_vault::LocalVault;
 use crate::models::{
     AppSettings, ChatMessage, ChatReply, CloudJobUpdate, DelegateResult, FifoDispatchResult,
     GoalConfirmationRequest, HiveConnectionStatus, HostedMcpCapabilities, KanbanBoardSnapshot,
-    KanbanCard, LocalFinding, NetworkSnapshot, PacketBatchResponse, PacketCaptureStatus,
-    PostureReport, PqTunnelStatus, RoutaStatus, SubscriptionKeyStatus, SystemResourceMetrics,
-    VaultEntryInput, VaultEntrySummary, VaultStatus,
+    KanbanCard, LayaModelStatus, LocalEnginesSnapshot, LocalFinding, NetworkSnapshot,
+    PacketBatchResponse, PacketCaptureStatus, PostureReport, PqTunnelStatus, RoutaStatus,
+    SubscriptionKeyStatus, SystemResourceMetrics, VaultEntryInput, VaultEntrySummary, VaultStatus,
 };
 use crate::net_monitor::capture_network_snapshot;
 use crate::packet_monitor::{PacketCaptureEngine, DEFAULT_PACKET_BUFFER_CAPACITY};
@@ -20,8 +21,9 @@ use crate::routa_manager::{build_goal_confirmation, LocalRoutaManager};
 use chrono::Utc;
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
 use std::sync::Arc;
-use tauri::State;
+use tauri::{AppHandle, Emitter, State};
 use tokio::sync::RwLock;
 use uuid::Uuid;
 
@@ -100,6 +102,7 @@ pub struct ManagerState {
     pub packet_engine: Arc<PacketCaptureEngine>,
     pub vault: RwLock<LocalVault>,
     pub routa: RwLock<LocalRoutaManager>,
+    pub engines: RwLock<LocalEnginesManager>,
     pub resource_monitor: RwLock<ResourceMonitor>,
     pub chat_history: RwLock<Vec<ChatMessage>>,
     pub committed_goal_ids: RwLock<HashSet<String>>,
@@ -122,6 +125,12 @@ impl ManagerState {
             default_settings.local_routa_binary.clone(),
             LocalRoutaManager::default_data_dir(),
         );
+        let engines = LocalEnginesManager::new(
+            default_settings.local_guardrails_url.clone(),
+            default_settings.local_laya_url.clone(),
+            default_settings.laya_model_release_url.clone(),
+            default_engines_data_dir(),
+        );
         Self {
             settings: RwLock::new(default_settings),
             hive: RwLock::new(HiveBridgeState::new_local_only()),
@@ -130,6 +139,7 @@ impl ManagerState {
             packet_engine,
             vault: RwLock::new(vault),
             routa: RwLock::new(routa),
+            engines: RwLock::new(engines),
             resource_monitor: RwLock::new(ResourceMonitor::new()),
             chat_history: RwLock::new(Vec::new()),
             committed_goal_ids: RwLock::new(HashSet::new()),
@@ -227,6 +237,7 @@ pub async fn export_audit_json(state: State<'_, SharedManagerState>) -> Result<S
     let hive = state.hive.read().await.status();
     let packet_status = state.packet_engine.status();
     let routa = state.routa.read().await.status();
+    let engines = state.engines.read().await.snapshot();
     let vault = state.vault.read().await.status();
     let resources = state.resource_monitor.read().await.last_metrics();
     let payload = json!({
@@ -234,6 +245,7 @@ pub async fn export_audit_json(state: State<'_, SharedManagerState>) -> Result<S
         "exported_at": Utc::now().to_rfc3339(),
         "hive_bridge": hive,
         "routa_engine": routa,
+        "local_engines": engines,
         "local_vault": vault,
         "system_resources": resources,
         "posture_report": posture,
@@ -367,6 +379,146 @@ pub async fn routa_stop(state: State<'_, SharedManagerState>) -> Result<RoutaSta
     let mut guard = state.routa.write().await;
     guard.stop_sidecar();
     Ok(guard.status())
+}
+
+// ============================================================
+// Bundled Guardrails & Laya Sidecars + Opt-In Laya Model Downloader
+// ============================================================
+
+#[tauri::command]
+pub async fn engines_status(
+    state: State<'_, SharedManagerState>,
+) -> Result<LocalEnginesSnapshot, String> {
+    Ok(state.engines.read().await.snapshot())
+}
+
+#[tauri::command]
+pub async fn engines_start_or_connect(
+    state: State<'_, SharedManagerState>,
+) -> Result<LocalEnginesSnapshot, String> {
+    let mut guard = state.engines.write().await;
+    Ok(guard.ensure_ready(&state.http_client).await)
+}
+
+#[tauri::command]
+pub async fn engines_stop(
+    state: State<'_, SharedManagerState>,
+) -> Result<LocalEnginesSnapshot, String> {
+    let mut guard = state.engines.write().await;
+    guard.stop_all();
+    Ok(guard.snapshot())
+}
+
+#[tauri::command]
+pub async fn laya_model_status(
+    state: State<'_, SharedManagerState>,
+) -> Result<LayaModelStatus, String> {
+    let downloader = state.engines.read().await.model_downloader.clone();
+    Ok(downloader.status())
+}
+
+/// Starts an opt-in background download of the Laya neural model archive from GitHub Releases.
+/// Emits live `engines:laya_model_progress` events so the UI shows real-time progress without blocking.
+#[tauri::command]
+pub async fn laya_model_start_download(
+    app: AppHandle,
+    state: State<'_, SharedManagerState>,
+    release_url: Option<String>,
+    expected_sha256: Option<String>,
+) -> Result<LayaModelStatus, String> {
+    let (downloader, laya_url) = {
+        let guard = state.engines.read().await;
+        (guard.model_downloader.clone(), guard.laya_api_url())
+    };
+    let current = downloader.status();
+    if current.downloading {
+        return Ok(current);
+    }
+
+    let settings = state.settings.read().await.clone();
+    let effective_url = release_url
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            let s = settings.laya_model_release_url.trim();
+            if s.is_empty() {
+                None
+            } else {
+                Some(s.to_string())
+            }
+        });
+    let effective_sha = expected_sha256
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            let s = settings.laya_model_sha256.trim();
+            if s.is_empty() {
+                None
+            } else {
+                Some(s.to_string())
+            }
+        });
+
+    let client = state.http_client.clone();
+    let state_arc = Arc::clone(state.inner());
+    let dl_clone = Arc::clone(&downloader);
+    let app_handle = app.clone();
+
+    tokio::spawn(async move {
+        let res = dl_clone
+            .download_and_install(
+                &client,
+                effective_url,
+                effective_sha,
+                &laya_url,
+                |progress| {
+                    let _ = app_handle.emit("engines:laya_model_progress", &progress);
+                },
+            )
+            .await;
+
+        if res.is_ok() {
+            // Re-probe local laya-engine health so the UI reflects neural model ready state
+            let mut engines = state_arc.engines.write().await;
+            let _ = engines.ensure_ready(&state_arc.http_client).await;
+        }
+    });
+
+    Ok(downloader.status())
+}
+
+#[tauri::command]
+pub async fn laya_model_cancel_download(
+    state: State<'_, SharedManagerState>,
+) -> Result<LayaModelStatus, String> {
+    let downloader = state.engines.read().await.model_downloader.clone();
+    downloader.request_cancel();
+    Ok(downloader.status())
+}
+
+#[tauri::command]
+pub async fn laya_model_import_archive(
+    app: AppHandle,
+    state: State<'_, SharedManagerState>,
+    archive_path: String,
+    expected_sha256: Option<String>,
+) -> Result<LayaModelStatus, String> {
+    let (downloader, laya_url) = {
+        let guard = state.engines.read().await;
+        (guard.model_downloader.clone(), guard.laya_api_url())
+    };
+    let status = downloader
+        .import_local_archive(
+            &state.http_client,
+            &PathBuf::from(archive_path.trim()),
+            expected_sha256.as_deref(),
+            &laya_url,
+        )
+        .await?;
+    let _ = app.emit("engines:laya_model_progress", &status);
+    {
+        let mut engines = state.engines.write().await;
+        let _ = engines.ensure_ready(&state.http_client).await;
+    }
+    Ok(status)
 }
 
 #[tauri::command]
@@ -1127,6 +1279,11 @@ pub async fn update_settings(
     state.routa.write().await.update_config(
         sanitized.local_routa_url.clone(),
         sanitized.local_routa_binary.clone(),
+    );
+    state.engines.write().await.update_config(
+        sanitized.local_guardrails_url.clone(),
+        sanitized.local_laya_url.clone(),
+        sanitized.laya_model_release_url.clone(),
     );
     {
         let mut hive = state.hive.write().await;

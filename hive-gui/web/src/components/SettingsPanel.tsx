@@ -1,13 +1,24 @@
 import React, { useEffect, useState } from 'react';
-import { Save, Settings } from 'lucide-react';
-import type { AppSettings } from '../types/security';
+import { Download, FolderUp, Save, Settings, X } from 'lucide-react';
+import type { AppSettings, LocalEnginesSnapshot } from '../types/security';
 
 interface Props {
   settings: AppSettings;
+  enginesStatus: LocalEnginesSnapshot | null;
   onSave: (next: AppSettings) => Promise<void>;
+  onStartLayaDownload: () => Promise<void>;
+  onCancelLayaDownload: () => Promise<void>;
+  onImportLayaArchive: (archivePath: string) => Promise<void>;
 }
 
-export const SettingsPanel: React.FC<Props> = ({ settings, onSave }) => {
+export const SettingsPanel: React.FC<Props> = ({
+  settings,
+  enginesStatus,
+  onSave,
+  onStartLayaDownload,
+  onCancelLayaDownload,
+  onImportLayaArchive,
+}) => {
   const [scanInterval, setScanInterval] = useState(settings.scan_interval_sec);
   const [trustedText, setTrustedText] = useState(settings.trusted_hosts.join('\n'));
   const [pathsText, setPathsText] = useState(settings.extra_scan_paths.join('\n'));
@@ -15,6 +26,12 @@ export const SettingsPanel: React.FC<Props> = ({ settings, onSave }) => {
   const [localLlmModel, setLocalLlmModel] = useState(settings.local_llm_model);
   const [localRoutaUrl, setLocalRoutaUrl] = useState(settings.local_routa_url);
   const [localRoutaBinary, setLocalRoutaBinary] = useState(settings.local_routa_binary);
+  const [localGuardrailsUrl, setLocalGuardrailsUrl] = useState(settings.local_guardrails_url);
+  const [localLayaUrl, setLocalLayaUrl] = useState(settings.local_laya_url);
+  const [layaModelReleaseUrl, setLayaModelReleaseUrl] = useState(settings.laya_model_release_url);
+  const [layaModelSha256, setLayaModelSha256] = useState(settings.laya_model_sha256);
+  const [offlineArchivePath, setOfflineArchivePath] = useState('');
+  const [importingArchive, setImportingArchive] = useState(false);
   const [hostedLlmModel, setHostedLlmModel] = useState(settings.hosted_llm_model);
   const [emailFinalResults, setEmailFinalResults] = useState(settings.email_final_results);
   const [notificationEmail, setNotificationEmail] = useState(settings.notification_email);
@@ -28,6 +45,10 @@ export const SettingsPanel: React.FC<Props> = ({ settings, onSave }) => {
     setLocalLlmModel(settings.local_llm_model);
     setLocalRoutaUrl(settings.local_routa_url);
     setLocalRoutaBinary(settings.local_routa_binary);
+    setLocalGuardrailsUrl(settings.local_guardrails_url);
+    setLocalLayaUrl(settings.local_laya_url);
+    setLayaModelReleaseUrl(settings.laya_model_release_url);
+    setLayaModelSha256(settings.laya_model_sha256);
     setHostedLlmModel(settings.hosted_llm_model);
     setEmailFinalResults(settings.email_final_results);
     setNotificationEmail(settings.notification_email);
@@ -52,6 +73,10 @@ export const SettingsPanel: React.FC<Props> = ({ settings, onSave }) => {
         local_llm_model: localLlmModel.trim() || 'llama3.2',
         local_routa_url: localRoutaUrl.trim() || 'http://127.0.0.1:3210',
         local_routa_binary: localRoutaBinary.trim(),
+        local_guardrails_url: localGuardrailsUrl.trim() || 'http://127.0.0.1:8000',
+        local_laya_url: localLayaUrl.trim() || 'http://127.0.0.1:8088',
+        laya_model_release_url: layaModelReleaseUrl.trim(),
+        laya_model_sha256: layaModelSha256.trim(),
         hosted_llm_model: hostedLlmModel.trim() || 'nefertiti-no-logs',
         email_final_results: emailFinalResults,
         notification_email: notificationEmail.trim(),
@@ -60,6 +85,19 @@ export const SettingsPanel: React.FC<Props> = ({ settings, onSave }) => {
       setSaving(false);
     }
   };
+
+  const handleImportArchive = async () => {
+    if (!offlineArchivePath.trim()) return;
+    setImportingArchive(true);
+    try {
+      await onImportLayaArchive(offlineArchivePath.trim());
+      setOfflineArchivePath('');
+    } finally {
+      setImportingArchive(false);
+    }
+  };
+
+  const layaModel = enginesStatus?.laya_model ?? null;
 
   const textareaStyle: React.CSSProperties = {
     width: '100%',
@@ -109,6 +147,14 @@ export const SettingsPanel: React.FC<Props> = ({ settings, onSave }) => {
             />
           </label>
           <label style={{ display: 'flex', flexDirection: 'column', gap: '0.3rem', fontSize: '0.8rem', color: '#cbd5e1' }}>
+            <span>Local Guardrails Engine Address</span>
+            <input type="text" value={localGuardrailsUrl} onChange={(e) => setLocalGuardrailsUrl(e.target.value)} />
+          </label>
+          <label style={{ display: 'flex', flexDirection: 'column', gap: '0.3rem', fontSize: '0.8rem', color: '#cbd5e1' }}>
+            <span>Local Laya Engine Address</span>
+            <input type="text" value={localLayaUrl} onChange={(e) => setLocalLayaUrl(e.target.value)} />
+          </label>
+          <label style={{ display: 'flex', flexDirection: 'column', gap: '0.3rem', fontSize: '0.8rem', color: '#cbd5e1' }}>
             <span>Cloud Plan AI Model</span>
             <input type="text" value={hostedLlmModel} onChange={(e) => setHostedLlmModel(e.target.value)} />
           </label>
@@ -116,6 +162,94 @@ export const SettingsPanel: React.FC<Props> = ({ settings, onSave }) => {
             <span>Security Check Interval (seconds)</span>
             <input type="number" min={15} value={scanInterval} onChange={(e) => setScanInterval(Number(e.target.value))} />
           </label>
+        </div>
+
+        {/* Bundled Laya AI Neural Model (Opt-In GitHub Release Download / Offline Archive Import) */}
+        <div
+          style={{
+            padding: '0.85rem',
+            borderRadius: '0.65rem',
+            background: '#0d111b',
+            border: '1px solid rgba(56,189,248,0.28)',
+            display: 'flex',
+            flexDirection: 'column',
+            gap: '0.65rem',
+          }}
+        >
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '0.5rem' }}>
+            <div>
+              <div style={{ fontSize: '0.86rem', fontWeight: 700, color: '#f8fafc' }}>
+                Laya Local AI Model ({layaModel?.installed ? 'Installed' : layaModel?.downloading ? `${layaModel.percent.toFixed(1)}%` : 'Not Downloaded'})
+              </div>
+              <div style={{ fontSize: '0.75rem', color: '#94a3b8' }}>
+                Bundled Laya sidecar runs offline via cache/heuristics by default. Download the neural model in the background from GitHub Releases or import an offline `.tar.gz` pack.
+              </div>
+            </div>
+            <div style={{ display: 'flex', gap: '0.45rem' }}>
+              {layaModel?.downloading ? (
+                <button type="button" className="btn btn-danger" onClick={onCancelLayaDownload}>
+                  <X size={14} />
+                  <span>Cancel Download</span>
+                </button>
+              ) : (
+                <button type="button" className="btn btn-lime" onClick={onStartLayaDownload}>
+                  <Download size={14} />
+                  <span>{layaModel?.installed ? 'Re-Download Model' : 'Download in Background'}</span>
+                </button>
+              )}
+            </div>
+          </div>
+
+          {layaModel?.downloading && (
+            <div style={{ height: '6px', width: '100%', borderRadius: '999px', background: '#1e293b', overflow: 'hidden' }}>
+              <div
+                style={{
+                  height: '100%',
+                  width: `${Math.max(2, Math.min(100, layaModel.percent))}%`,
+                  background: 'linear-gradient(90deg, #38bdf8, #c0fd12)',
+                }}
+              />
+            </div>
+          )}
+
+          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(260px, 1fr))', gap: '0.65rem' }}>
+            <label style={{ display: 'flex', flexDirection: 'column', gap: '0.25rem', fontSize: '0.77rem', color: '#cbd5e1' }}>
+              <span>GitHub Release Model URL (.tar.gz)</span>
+              <input
+                type="text"
+                value={layaModelReleaseUrl}
+                onChange={(e) => setLayaModelReleaseUrl(e.target.value)}
+              />
+            </label>
+            <label style={{ display: 'flex', flexDirection: 'column', gap: '0.25rem', fontSize: '0.77rem', color: '#cbd5e1' }}>
+              <span>Optional Expected SHA-256 Checksum</span>
+              <input
+                type="text"
+                value={layaModelSha256}
+                onChange={(e) => setLayaModelSha256(e.target.value)}
+                placeholder="64-char hex digest (recommended for verification)"
+              />
+            </label>
+          </div>
+
+          <div style={{ display: 'flex', gap: '0.5rem', alignItems: 'center', flexWrap: 'wrap' }}>
+            <input
+              type="text"
+              value={offlineArchivePath}
+              onChange={(e) => setOfflineArchivePath(e.target.value)}
+              placeholder="Air-gapped install: paste local path to laya-model-v1.tar.gz..."
+              style={{ flex: '1 1 280px' }}
+            />
+            <button
+              type="button"
+              className="btn"
+              disabled={!offlineArchivePath.trim() || importingArchive}
+              onClick={handleImportArchive}
+            >
+              <FolderUp size={14} />
+              <span>{importingArchive ? 'Importing...' : 'Import Local Archive'}</span>
+            </button>
+          </div>
         </div>
 
         {/* Optional Final-Result Email Delivery */}

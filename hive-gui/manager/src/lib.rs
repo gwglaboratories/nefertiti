@@ -1,5 +1,6 @@
 pub mod chat_router;
 pub mod commands;
+pub mod engines_manager;
 pub mod hive_bridge;
 pub mod local_vault;
 pub mod models;
@@ -13,16 +14,18 @@ pub mod routa_manager;
 use commands::{
     activate_free_14_day_trial, chat_clear_history, chat_get_history, chat_send_message,
     clear_packet_buffer, connect_hive, delegate_remediation_to_hive, disconnect_hive,
-    dismiss_trial_offer, establish_pq_tunnel, export_audit_json, export_packets_csv,
-    export_packets_json, fetch_hive_overview, get_hive_status, get_hosted_mcp_capabilities,
-    get_network_snapshot, get_packet_status, get_packets, get_settings, get_system_resources,
-    kanban_commit_goal, kanban_create_card, kanban_delegate_next_backlog_fifo, kanban_delete_card,
-    kanban_get_board, kanban_move_card, kanban_poll_cloud_jobs, poll_active_cloud_jobs_inner,
-    routa_start_or_connect, routa_status, routa_stop, run_posture_scan, set_packet_capture_paused,
-    sync_hosted_mcp, update_settings, vault_clear_subscription_key, vault_delete,
-    vault_get_subscription_key_status, vault_list, vault_lock, vault_reveal,
-    vault_set_subscription_key, vault_status, vault_unlock, vault_upsert, ManagerState,
-    SharedManagerState,
+    dismiss_trial_offer, engines_start_or_connect, engines_status, engines_stop,
+    establish_pq_tunnel, export_audit_json, export_packets_csv, export_packets_json,
+    fetch_hive_overview, get_hive_status, get_hosted_mcp_capabilities, get_network_snapshot,
+    get_packet_status, get_packets, get_settings, get_system_resources, kanban_commit_goal,
+    kanban_create_card, kanban_delegate_next_backlog_fifo, kanban_delete_card, kanban_get_board,
+    kanban_move_card, kanban_poll_cloud_jobs, laya_model_cancel_download,
+    laya_model_import_archive, laya_model_start_download, laya_model_status,
+    poll_active_cloud_jobs_inner, routa_start_or_connect, routa_status, routa_stop,
+    run_posture_scan, set_packet_capture_paused, sync_hosted_mcp, update_settings,
+    vault_clear_subscription_key, vault_delete, vault_get_subscription_key_status, vault_list,
+    vault_lock, vault_reveal, vault_set_subscription_key, vault_status, vault_unlock,
+    vault_upsert, ManagerState, SharedManagerState,
 };
 use net_monitor::capture_network_snapshot;
 use std::sync::Arc;
@@ -33,6 +36,7 @@ pub fn run() {
     let shared_state: SharedManagerState = Arc::new(ManagerState::new());
     let bg_state = Arc::clone(&shared_state);
     let routa_boot_state = Arc::clone(&shared_state);
+    let engines_boot_state = Arc::clone(&shared_state);
     let res_state = Arc::clone(&shared_state);
     let cloud_poll_state = Arc::clone(&shared_state);
 
@@ -44,10 +48,18 @@ pub fn run() {
 
             // 2. Connect or spawn bundled local Routa Kanban sidecar strictly on 127.0.0.1
             let resource_dir = app.path().resource_dir().ok();
+            let engines_res_dir = resource_dir.clone();
             tauri::async_runtime::spawn(async move {
                 let mut routa = routa_boot_state.routa.write().await;
                 routa.set_resource_dir(resource_dir);
                 let _ = routa.ensure_ready(&routa_boot_state.http_client).await;
+            });
+
+            // 2b. Connect or spawn bundled Guardrails & Laya sidecars strictly on 127.0.0.1 (100% offline)
+            tauri::async_runtime::spawn(async move {
+                let mut engines = engines_boot_state.engines.write().await;
+                engines.set_resource_dir(engines_res_dir);
+                let _ = engines.ensure_ready(&engines_boot_state.http_client).await;
             });
 
             // 3. Periodic 2s OS socket snapshot & process index refresh
@@ -128,6 +140,14 @@ pub fn run() {
             routa_status,
             routa_start_or_connect,
             routa_stop,
+            // Bundled NeMo Guardrails & Laya Sidecars + Opt-In Laya Model Downloader
+            engines_status,
+            engines_start_or_connect,
+            engines_stop,
+            laya_model_status,
+            laya_model_start_download,
+            laya_model_cancel_download,
+            laya_model_import_archive,
             kanban_get_board,
             kanban_create_card,
             kanban_move_card,

@@ -28,11 +28,16 @@
     "active": true,
     "targets": "all",
     "externalBin": [
-      "binaries/routa"
+      "binaries/routa",
+      "binaries/guardrails-engine",
+      "binaries/laya-engine"
     ],
     "resources": {
       "resources/routa-frontend": "routa-frontend",
-      "resources/routa-flows": "routa-flows"
+      "resources/routa-flows": "routa-flows",
+      "resources/guardrails-config": "guardrails-config",
+      "resources/laya-vector-store": "laya-vector-store",
+      "resources/laya-trainingdata": "laya-trainingdata"
     },
     "linux": {
       "deb": {
