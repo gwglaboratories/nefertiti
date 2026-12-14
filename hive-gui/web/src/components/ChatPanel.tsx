@@ -90,9 +90,12 @@ export const ChatPanel: React.FC<Props> = ({
       if (!isTauriRuntime()) {
         throw new Error('Launch via the native Nefertiti Hive GUI binary to chat.');
       }
-      await SecurityBridge.chatSendMessage(text, forceHiveGoal);
+      const reply = await SecurityBridge.chatSendMessage(text, forceHiveGoal);
       const updated = await SecurityBridge.chatGetHistory();
       setMessages(updated);
+      if (reply.message.route === 'cloud_goal_auto_started') {
+        onGoalCommitted(1);
+      }
     } catch (e: unknown) {
       setError(e instanceof Error ? e.message : String(e));
       setInput(text);
@@ -240,6 +243,19 @@ export const ChatPanel: React.FC<Props> = ({
                         Final Result
                       </span>
                     )}
+                    {m.route === 'cloud_goal_auto_started' && (
+                      <span
+                        className="pill"
+                        style={{
+                          fontSize: '0.64rem',
+                          background: 'rgba(56,189,248,0.16)',
+                          border: '1px solid rgba(56,189,248,0.42)',
+                          color: '#38bdf8',
+                        }}
+                      >
+                        Auto-Running in Cloud
+                      </span>
+                    )}
                     {m.route === 'cloud_task_error' && (
                       <span
                         className="pill"
@@ -262,7 +278,21 @@ export const ChatPanel: React.FC<Props> = ({
                     {m.content}
                   </div>
                 ) : (
-                  <SafeMarkdown content={m.content} />
+                  <>
+                    <SafeMarkdown content={m.content} />
+                    {m.route === 'cloud_goal_auto_started' && (
+                      <div style={{ marginTop: '0.65rem', display: 'flex', gap: '0.5rem', flexWrap: 'wrap' }}>
+                        <button
+                          className="btn btn-lime"
+                          style={{ padding: '0.32rem 0.68rem', fontSize: '0.75rem' }}
+                          onClick={() => onNavigate('kanban')}
+                        >
+                          <Kanban size={13} />
+                          <span>Track Progress on Task Board</span>
+                        </button>
+                      </div>
+                    )}
+                  </>
                 )}
 
                 {/* Queen Goal Confirmation Card */}
@@ -340,8 +370,12 @@ export const ChatPanel: React.FC<Props> = ({
                         <Kanban size={14} />
                         <span>
                           {committingId === proposal.goal_id
-                            ? 'Adding Tasks...'
-                            : 'Add Steps to Task Board'}
+                            ? isPaid
+                              ? 'Adding & Starting in Cloud...'
+                              : 'Adding Tasks...'
+                            : isPaid
+                              ? 'Add Steps & Run in Cloud'
+                              : 'Add Steps to Task Board'}
                         </span>
                       </button>
                     )}
@@ -370,9 +404,18 @@ export const ChatPanel: React.FC<Props> = ({
           style={{ flex: '1 1 320px' }}
           disabled={sending}
         />
-        <button className="btn" onClick={() => send(true)} disabled={sending || !input.trim()} title="Break this request into tasks on your Task Board">
+        <button
+          className="btn"
+          onClick={() => send(true)}
+          disabled={sending || !input.trim()}
+          title={
+            isPaid
+              ? 'Break this request into tasks and automatically run them in Nefertiti Cloud'
+              : 'Break this request into tasks on your Task Board'
+          }
+        >
           <Sparkles size={14} color="#c0fd12" />
-          <span>Plan as Tasks</span>
+          <span>{isPaid ? 'Plan & Run in Cloud' : 'Plan as Tasks'}</span>
         </button>
         <button className="btn btn-lime" onClick={() => send(false)} disabled={sending || !input.trim()}>
           <Send size={14} />

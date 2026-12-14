@@ -16,7 +16,7 @@ use crate::net_monitor::capture_network_snapshot;
 use crate::packet_monitor::{PacketCaptureEngine, DEFAULT_PACKET_BUFFER_CAPACITY};
 use crate::posture_scan::run_local_posture_scan;
 use crate::resource_monitor::ResourceMonitor;
-use crate::routa_manager::LocalRoutaManager;
+use crate::routa_manager::{build_goal_confirmation, LocalRoutaManager};
 use chrono::Utc;
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
@@ -33,7 +33,8 @@ pub struct ActiveCloudJob {
 }
 
 /// Tracks a multi-card planned goal so Chat & Email ONLY receive ONE synthesized final result
-/// once the entirety of the job has completed (no per-task chatter).
+/// once the entirety of the job has completed (no per-task chatter), and automatically
+/// progresses Backlog cards through the Hosted Cloud FIFO queue when Cloud Plan is active.
 #[derive(Debug, Clone)]
 pub struct TrackedGoal {
     pub goal_id: String,
@@ -41,7 +42,9 @@ pub struct TrackedGoal {
     pub original_prompt: String,
     pub card_ids: Vec<String>,
     pub card_titles: HashMap<String, String>,
+    pub dispatched_card_ids: HashSet<String>,
     pub completed_results: HashMap<String, String>,
+    pub auto_dispatch_cloud: bool,
     pub final_delivered: bool,
 }
 
@@ -50,6 +53,7 @@ impl TrackedGoal {
         if !self.card_ids.iter().any(|id| id == card_id) {
             return false;
         }
+        self.dispatched_card_ids.insert(card_id.to_string());
         self.completed_results.insert(card_id.to_string(), result);
         !self.final_delivered
             && !self.card_ids.is_empty()
@@ -57,6 +61,19 @@ impl TrackedGoal {
                 .card_ids
                 .iter()
                 .all(|id| self.completed_results.contains_key(id))
+    }
+
+    pub fn next_pending_card_id(&self) -> Option<String> {
+        if !self.auto_dispatch_cloud || self.final_delivered {
+            return None;
+        }
+        self.card_ids
+            .iter()
+            .find(|id| {
+                !self.completed_results.contains_key(*id)
+                    && !self.dispatched_card_ids.contains(*id)
+            })
+            .cloned()
     }
 
     pub fn ordered_step_outputs(&self) -> Vec<(String, String)> {
@@ -414,6 +431,7 @@ pub async fn kanban_delete_card(
         for g in goals.values_mut() {
             g.card_ids.retain(|id| id != &card_id);
             g.card_titles.remove(&card_id);
+            g.dispatched_card_ids.remove(&card_id);
             g.completed_results.remove(&card_id);
         }
     }
@@ -421,76 +439,16 @@ pub async fn kanban_delete_card(
     guard.delete_card(&state.http_client, &card_id).await
 }
 
-#[tauri::command]
-pub async fn kanban_commit_goal(
-    state: State<'_, SharedManagerState>,
-    goal: GoalConfirmationRequest,
-) -> Result<Vec<KanbanCard>, String> {
-    // Prevent duplicate task creation if clicked twice or after switching tabs
-    {
-        let mut committed = state.committed_goal_ids.write().await;
-        if !committed.insert(goal.goal_id.clone()) {
-            return Err("This task plan was already added to your Task Board.".to_string());
-        }
-    }
-
-    let created = {
-        let mut guard = state.routa.write().await;
-        guard.commit_confirmed_goal(&state.http_client, &goal).await
-    };
-
-    match created {
-        Ok(cards) => {
-            // Register this planned goal so Chat & Email only receive ONE final result
-            // when every card in the goal finishes.
-            let card_ids: Vec<String> = cards.iter().map(|c| c.id.clone()).collect();
-            let card_titles: HashMap<String, String> = cards
-                .iter()
-                .map(|c| (c.id.clone(), c.title.clone()))
-                .collect();
-            state.tracked_goals.write().await.insert(
-                goal.goal_id.clone(),
-                TrackedGoal {
-                    goal_id: goal.goal_id.clone(),
-                    goal_summary: goal.goal_summary.clone(),
-                    original_prompt: goal.original_prompt.clone(),
-                    card_ids,
-                    card_titles,
-                    completed_results: HashMap::new(),
-                    final_delivered: false,
-                },
-            );
-
-            // Clear the pending proposal on the stored chat message so switching tabs never re-shows it
-            let mut hist = state.chat_history.write().await;
-            for m in hist.iter_mut() {
-                if m.goal_proposal
-                    .as_ref()
-                    .map(|p| p.goal_id == goal.goal_id)
-                    .unwrap_or(false)
-                {
-                    m.goal_proposal = None;
-                    m.content = format!(
-                        "Added {} tasks to your Task Board ({}). Once all steps finish in the cloud, I will post the final results here.",
-                        cards.len(),
-                        goal.goal_summary
-                    );
-                }
-            }
-            Ok(cards)
-        }
-        Err(e) => {
-            state.committed_goal_ids.write().await.remove(&goal.goal_id);
-            Err(e)
-        }
-    }
+async fn is_cloud_plan_active(state: &SharedManagerState) -> bool {
+    let guard = state.hive.read().await;
+    guard.connected && guard.paid_plan_enabled && !guard.local_only_mode && guard.auth_token.is_some()
 }
 
-/// Pops the next card in the local Kanban Backlog (FIFO order) and dispatches it
-/// to the Hosted Hive Mind FIFO Queue via the Post-Quantum ML-KEM-768 Tunnel (Paid Plan opt-in).
-#[tauri::command]
-pub async fn kanban_delegate_next_backlog_fifo(
-    state: State<'_, SharedManagerState>,
+/// Dispatches a specific Kanban card to the Hosted Hive Mind FIFO Queue via ML-KEM-768 PQ tunnel,
+/// moves it to In Progress (`dev`), and registers it in `active_cloud_jobs`.
+async fn dispatch_card_to_cloud_inner(
+    state: &SharedManagerState,
+    card: &KanbanCard,
 ) -> Result<FifoDispatchResult, String> {
     let (connected, paid, mcp_connected, mcp_url, fifo_url, token, auth_mode, pq_session) = {
         let guard = state.hive.read().await;
@@ -512,19 +470,11 @@ pub async fn kanban_delegate_next_backlog_fifo(
 
     if !connected || !paid {
         return Err(
-            "Hosted Hive Mind FIFO delegation requires a connected Paid Plan. Activate Paid Plan in the Plan & Bridge tab."
+            "Hosted Hive Mind FIFO delegation requires a connected Paid Plan. Activate Paid Plan in the Cloud Plan tab."
                 .to_string(),
         );
     }
     let tok = token.ok_or_else(|| "Missing Paid Plan Product Key or session token.".to_string())?;
-
-    let next_card = {
-        let mut routa = state.routa.write().await;
-        routa
-            .peek_next_backlog_card(&state.http_client)
-            .await
-            .ok_or_else(|| "No cards waiting in the Kanban Backlog.".to_string())?
-    };
 
     let result = dispatch_card_to_fifo_queue(
         &state.http_client,
@@ -534,7 +484,7 @@ pub async fn kanban_delegate_next_backlog_fifo(
         &tok,
         &auth_mode,
         pq_session.as_ref(),
-        &next_card,
+        card,
     )
     .await?;
 
@@ -543,7 +493,7 @@ pub async fn kanban_delegate_next_backlog_fifo(
         let _ = routa
             .move_card(
                 &state.http_client,
-                &next_card.id,
+                &card.id,
                 "dev",
                 Some(result.summary.clone()),
                 result.fifo_job_id.clone(),
@@ -551,18 +501,169 @@ pub async fn kanban_delegate_next_backlog_fifo(
             .await;
     }
 
+    {
+        let mut goals = state.tracked_goals.write().await;
+        for g in goals.values_mut() {
+            if g.card_ids.iter().any(|id| id == &card.id) {
+                g.dispatched_card_ids.insert(card.id.clone());
+            }
+        }
+    }
+
     if let Some(ref job_id) = result.fifo_job_id {
         state.active_cloud_jobs.write().await.insert(
             job_id.clone(),
             ActiveCloudJob {
                 job_id: job_id.clone(),
-                card_id: next_card.id.clone(),
-                card_title: next_card.title.clone(),
+                card_id: card.id.clone(),
+                card_title: card.title.clone(),
             },
         );
     }
 
     Ok(result)
+}
+
+/// Commits a planned goal onto the Task Board (Backlog), tracks it for single-final-result
+/// synthesis, and — whenever Cloud Plan is active — immediately dispatches Step 1 to the
+/// Hosted Cloud FIFO queue and enables automatic FIFO progression for remaining steps.
+async fn commit_goal_and_maybe_autostart(
+    state: &SharedManagerState,
+    goal: &GoalConfirmationRequest,
+) -> Result<(Vec<KanbanCard>, Option<FifoDispatchResult>, Option<String>), String> {
+    // Prevent duplicate task creation if clicked twice or after switching tabs
+    {
+        let mut committed = state.committed_goal_ids.write().await;
+        if !committed.insert(goal.goal_id.clone()) {
+            return Err("This task plan was already added to your Task Board.".to_string());
+        }
+    }
+
+    let created = {
+        let mut guard = state.routa.write().await;
+        guard.commit_confirmed_goal(&state.http_client, goal).await
+    };
+
+    let cards = match created {
+        Ok(cards) => cards,
+        Err(e) => {
+            state.committed_goal_ids.write().await.remove(&goal.goal_id);
+            return Err(e);
+        }
+    };
+
+    let cloud_active = is_cloud_plan_active(state).await;
+
+    // Register this planned goal so Chat & Email only receive ONE final result
+    // when every card in the goal finishes, and auto-advance remaining cards in Cloud Mode.
+    let card_ids: Vec<String> = cards.iter().map(|c| c.id.clone()).collect();
+    let card_titles: HashMap<String, String> = cards
+        .iter()
+        .map(|c| (c.id.clone(), c.title.clone()))
+        .collect();
+    state.tracked_goals.write().await.insert(
+        goal.goal_id.clone(),
+        TrackedGoal {
+            goal_id: goal.goal_id.clone(),
+            goal_summary: goal.goal_summary.clone(),
+            original_prompt: goal.original_prompt.clone(),
+            card_ids,
+            card_titles,
+            dispatched_card_ids: HashSet::new(),
+            completed_results: HashMap::new(),
+            auto_dispatch_cloud: cloud_active,
+            final_delivered: false,
+        },
+    );
+
+    let mut first_dispatch = None;
+    let mut dispatch_err = None;
+    if cloud_active {
+        if let Some(first_card) = cards.first() {
+            match dispatch_card_to_cloud_inner(state, first_card).await {
+                Ok(res) => first_dispatch = Some(res),
+                Err(err) => dispatch_err = Some(err),
+            }
+        }
+    }
+
+    Ok((cards, first_dispatch, dispatch_err))
+}
+
+#[tauri::command]
+pub async fn kanban_commit_goal(
+    state: State<'_, SharedManagerState>,
+    goal: GoalConfirmationRequest,
+) -> Result<Vec<KanbanCard>, String> {
+    let (cards, first_dispatch, dispatch_err) =
+        commit_goal_and_maybe_autostart(state.inner(), &goal).await?;
+
+    // Clear the pending proposal on the stored chat message so switching tabs never re-shows it
+    let status_note = if let Some(ref disp) = first_dispatch {
+        format!(
+            "Added {} tasks to your Task Board ({}) and automatically started **Step 1: {}** in Nefertiti Cloud{}. Remaining steps will run automatically in order, and I will post the final results here once everything finishes.",
+            cards.len(),
+            goal.goal_summary,
+            disp.card_title,
+            disp.fifo_job_id
+                .as_ref()
+                .map(|j| format!(" (`{}`)", j))
+                .unwrap_or_default()
+        )
+    } else if let Some(ref err) = dispatch_err {
+        format!(
+            "Added {} tasks to your Task Board ({}), but could not auto-start Step 1 in Nefertiti Cloud ({}). You can retry from the Task Board.",
+            cards.len(),
+            goal.goal_summary,
+            err
+        )
+    } else {
+        format!(
+            "Added {} tasks to your Task Board ({}). Once all steps finish in the cloud, I will post the final results here.",
+            cards.len(),
+            goal.goal_summary
+        )
+    };
+
+    let mut hist = state.chat_history.write().await;
+    for m in hist.iter_mut() {
+        if m.goal_proposal
+            .as_ref()
+            .map(|p| p.goal_id == goal.goal_id)
+            .unwrap_or(false)
+        {
+            m.goal_proposal = None;
+            m.content = status_note.clone();
+            if first_dispatch.is_some() {
+                m.route = "cloud_goal_auto_started".to_string();
+            }
+        }
+    }
+    Ok(cards)
+}
+
+/// Pops the next card in the local Kanban Backlog (FIFO order) and dispatches it
+/// to the Hosted Hive Mind FIFO Queue via the Post-Quantum ML-KEM-768 Tunnel (Paid Plan opt-in).
+#[tauri::command]
+pub async fn kanban_delegate_next_backlog_fifo(
+    state: State<'_, SharedManagerState>,
+) -> Result<FifoDispatchResult, String> {
+    if !is_cloud_plan_active(state.inner()).await {
+        return Err(
+            "Hosted Hive Mind FIFO delegation requires a connected Paid Plan. Activate Paid Plan in the Cloud Plan tab."
+                .to_string(),
+        );
+    }
+
+    let next_card = {
+        let mut routa = state.routa.write().await;
+        routa
+            .peek_next_backlog_card(&state.http_client)
+            .await
+            .ok_or_else(|| "No cards waiting in the Kanban Backlog.".to_string())?
+    };
+
+    dispatch_card_to_cloud_inner(state.inner(), &next_card).await
 }
 
 /// Polls all currently running cloud tasks against `/api/pq/fifo/status`, fetches encrypted
@@ -639,9 +740,13 @@ pub async fn poll_active_cloud_jobs_inner(state: &SharedManagerState) -> Vec<Clo
                     }
 
                     // Check whether this card belongs to a multi-step planned goal.
-                    // Intermediate cards ONLY update the Task Board; Chat & Email receive
-                    // ONLY the single final result once the ENTIRE job is completed.
-                    let final_delivery: Option<(String, String, Vec<(String, String)>)> = {
+                    // Intermediate cards ONLY update the Task Board and automatically trigger the
+                    // next FIFO card in the goal; Chat & Email receive ONLY the single final result
+                    // once the ENTIRE job is completed.
+                    let (final_delivery, next_auto_card_id): (
+                        Option<(String, String, Vec<(String, String)>)>,
+                        Option<String>,
+                    ) = {
                         let mut goals = state.tracked_goals.write().await;
                         let owner_goal_id = goals
                             .iter()
@@ -652,26 +757,50 @@ pub async fn poll_active_cloud_jobs_inner(state: &SharedManagerState) -> Vec<Clo
                             if let Some(g) = goals.get_mut(&gid) {
                                 if g.record_step_result(&job.card_id, result_text.clone()) {
                                     g.final_delivered = true;
-                                    Some((
-                                        g.goal_summary.clone(),
-                                        g.original_prompt.clone(),
-                                        g.ordered_step_outputs(),
-                                    ))
+                                    (
+                                        Some((
+                                            g.goal_summary.clone(),
+                                            g.original_prompt.clone(),
+                                            g.ordered_step_outputs(),
+                                        )),
+                                        None,
+                                    )
                                 } else {
-                                    None // Intermediate step finished — wait for remaining cards
+                                    // Intermediate step finished — queue the next pending card automatically
+                                    (None, g.next_pending_card_id())
                                 }
                             } else {
-                                None
+                                (None, None)
                             }
                         } else {
                             // Standalone single-card job: completing this card completes the entire job
-                            Some((
-                                job.card_title.clone(),
-                                job.card_title.clone(),
-                                vec![(job.card_title.clone(), result_text.clone())],
-                            ))
+                            (
+                                Some((
+                                    job.card_title.clone(),
+                                    job.card_title.clone(),
+                                    vec![(job.card_title.clone(), result_text.clone())],
+                                )),
+                                None,
+                            )
                         }
                     };
+
+                    if let Some(next_id) = next_auto_card_id {
+                        let next_card_opt = {
+                            let mut routa = state.routa.write().await;
+                            let snap = routa.get_board_snapshot(&state.http_client).await;
+                            snap.cards.into_iter().find(|c| {
+                                c.id == next_id
+                                    && matches!(
+                                        c.column_id.to_ascii_lowercase().as_str(),
+                                        "backlog" | "todo"
+                                    )
+                            })
+                        };
+                        if let Some(next_card) = next_card_opt {
+                            let _ = dispatch_card_to_cloud_inner(state, &next_card).await;
+                        }
+                    }
 
                     if let Some((goal_title, original_prompt, step_outputs)) = final_delivery {
                         let final_body = if step_outputs.len() > 1 {
@@ -765,14 +894,21 @@ pub async fn poll_active_cloud_jobs_inner(state: &SharedManagerState) -> Vec<Clo
                             )
                             .await;
                     }
-                    // Only surface errors to Chat for standalone 1-card jobs; multi-step jobs
-                    // surface step errors cleanly on the Task Board Review column.
-                    let is_part_of_multi_goal = state
-                        .tracked_goals
-                        .read()
-                        .await
-                        .values()
-                        .any(|g| g.card_ids.len() > 1 && g.card_ids.iter().any(|id| id == &job.card_id));
+                    // Pause automatic FIFO dispatch on the owning goal if a step fails so
+                    // downstream steps do not run blindly on top of a failed prerequisite.
+                    let is_part_of_multi_goal = {
+                        let mut goals = state.tracked_goals.write().await;
+                        let mut multi = false;
+                        for g in goals.values_mut() {
+                            if g.card_ids.iter().any(|id| id == &job.card_id) {
+                                g.auto_dispatch_cloud = false;
+                                if g.card_ids.len() > 1 {
+                                    multi = true;
+                                }
+                            }
+                        }
+                        multi
+                    };
                     if !is_part_of_multi_goal {
                         state.chat_history.write().await.push(ChatMessage {
                             id: Uuid::new_v4().to_string(),
@@ -836,6 +972,11 @@ pub async fn chat_send_message(
     prompt: String,
     force_hive_goal: Option<bool>,
 ) -> Result<ChatReply, String> {
+    let clean_prompt = prompt.trim();
+    if clean_prompt.is_empty() {
+        return Err("Message cannot be empty.".to_string());
+    }
+
     let settings = state.settings.read().await.clone();
     let (paid_token, paid_auth_mode, pq_session) = {
         let hive = state.hive.read().await;
@@ -846,11 +987,13 @@ pub async fn chat_send_message(
         )
     };
     let history_snapshot = state.chat_history.read().await.clone();
+    let want_goal = force_hive_goal.unwrap_or(false);
+    let cloud_active = is_cloud_plan_active(state.inner()).await;
 
     let user_msg = ChatMessage {
         id: Uuid::new_v4().to_string(),
         role: "user".to_string(),
-        content: prompt.trim().to_string(),
+        content: clean_prompt.to_string(),
         timestamp: Utc::now().to_rfc3339(),
         route: if settings.paid_plan_enabled && !settings.local_only_mode {
             if pq_session.is_some() {
@@ -864,6 +1007,81 @@ pub async fn chat_send_message(
         goal_proposal: None,
     };
 
+    // When Cloud AI Plan is active and the user clicks "Plan as Tasks", skip manual confirmation
+    // and manual Backlog clicking: automatically add all planned steps to the Task Board and
+    // immediately start executing Step 1 in Nefertiti Cloud (with automatic FIFO progression).
+    if want_goal && cloud_active {
+        let proposal = build_goal_confirmation(clean_prompt);
+        let (cards, first_dispatch, dispatch_err) =
+            commit_goal_and_maybe_autostart(state.inner(), &proposal).await?;
+
+        let steps_md = cards
+            .iter()
+            .enumerate()
+            .map(|(i, c)| {
+                let status = if i == 0 && first_dispatch.is_some() {
+                    " *(Running in Cloud)*"
+                } else {
+                    " *(Queued)*"
+                };
+                format!("{}. **{}**{}", i + 1, c.title, status)
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+
+        let cred_note = if proposal.required_credentials.is_empty() {
+            String::new()
+        } else {
+            format!(
+                "\n\n> **Note:** Detected credentials that may be needed: **{}** (make sure they are saved in your Password Vault).",
+                proposal.required_credentials.join(", ")
+            )
+        };
+
+        let status_summary = if let Some(ref disp) = first_dispatch {
+            format!(
+                "Created **{} tasks** on your Task Board and automatically started **Step 1** in Nefertiti Cloud{}.\n\n{}{}\n\nRemaining steps will run automatically in order — once everything finishes, I will post the single synthesized **Final Results** right here.",
+                cards.len(),
+                disp.fifo_job_id
+                    .as_ref()
+                    .map(|j| format!(" (`{}`)", j))
+                    .unwrap_or_default(),
+                steps_md,
+                cred_note
+            )
+        } else {
+            format!(
+                "Created **{} tasks** on your Task Board, but could not auto-start Step 1 in Nefertiti Cloud ({}).\n\n{}{}\n\nYou can retry starting them from the **Task Board** tab.",
+                cards.len(),
+                dispatch_err.unwrap_or_else(|| "cloud runner unavailable".to_string()),
+                steps_md,
+                cred_note
+            )
+        };
+
+        let assistant_msg = ChatMessage {
+            id: Uuid::new_v4().to_string(),
+            role: "assistant".to_string(),
+            content: status_summary,
+            timestamp: Utc::now().to_rfc3339(),
+            route: "cloud_goal_auto_started".to_string(),
+            goal_proposal: None,
+        };
+        let reply = ChatReply {
+            message: assistant_msg.clone(),
+            goal_proposal: None,
+            provider_used: "Nefertiti Cloud Auto-Task Runner".to_string(),
+        };
+
+        {
+            let mut hist = state.chat_history.write().await;
+            hist.push(user_msg);
+            hist.push(assistant_msg);
+        }
+
+        return Ok(reply);
+    }
+
     let reply = route_chat_message(
         &state.http_client,
         &settings,
@@ -871,8 +1089,8 @@ pub async fn chat_send_message(
         &paid_auth_mode,
         pq_session.as_ref(),
         &history_snapshot,
-        &prompt,
-        force_hive_goal.unwrap_or(false),
+        clean_prompt,
+        want_goal,
     )
     .await?;
 
@@ -1255,13 +1473,26 @@ mod tests {
             original_prompt: "Research quantum computing advances".to_string(),
             card_ids: vec!["c1".to_string(), "c2".to_string(), "c3".to_string()],
             card_titles: titles,
+            dispatched_card_ids: HashSet::new(),
             completed_results: HashMap::new(),
+            auto_dispatch_cloud: true,
             final_delivered: false,
         };
 
+        assert_eq!(goal.next_pending_card_id().as_deref(), Some("c1"));
+        goal.dispatched_card_ids.insert("c1".to_string());
+        assert_eq!(goal.next_pending_card_id().as_deref(), Some("c2"));
+
         assert!(!goal.record_step_result("c1", "Output 1".to_string()));
+        assert_eq!(goal.next_pending_card_id().as_deref(), Some("c2"));
+
+        goal.dispatched_card_ids.insert("c2".to_string());
         assert!(!goal.record_step_result("c2", "Output 2".to_string()));
+        assert_eq!(goal.next_pending_card_id().as_deref(), Some("c3"));
+
+        goal.dispatched_card_ids.insert("c3".to_string());
         assert!(goal.record_step_result("c3", "Output 3".to_string()));
+        assert_eq!(goal.next_pending_card_id(), None);
 
         let ordered = goal.ordered_step_outputs();
         assert_eq!(ordered.len(), 3);
@@ -1270,5 +1501,25 @@ mod tests {
 
         goal.final_delivered = true;
         assert!(!goal.record_step_result("c3", "Output 3 duplicate".to_string()));
+        assert_eq!(goal.next_pending_card_id(), None);
+    }
+
+    #[test]
+    fn test_tracked_goal_pauses_auto_dispatch_when_disabled() {
+        let mut goal = TrackedGoal {
+            goal_id: "g-2".to_string(),
+            goal_summary: "Audit server".to_string(),
+            original_prompt: "Audit server firewall".to_string(),
+            card_ids: vec!["c1".to_string(), "c2".to_string()],
+            card_titles: HashMap::new(),
+            dispatched_card_ids: HashSet::from(["c1".to_string()]),
+            completed_results: HashMap::new(),
+            auto_dispatch_cloud: false,
+            final_delivered: false,
+        };
+
+        assert_eq!(goal.next_pending_card_id(), None);
+        goal.auto_dispatch_cloud = true;
+        assert_eq!(goal.next_pending_card_id().as_deref(), Some("c2"));
     }
 }

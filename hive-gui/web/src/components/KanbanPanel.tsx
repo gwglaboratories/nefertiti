@@ -200,7 +200,7 @@ export const KanbanPanel: React.FC<Props> = ({ hiveStatus, onNavigate }) => {
             </span>
           </h1>
           <p style={{ margin: '0.2rem 0 0', color: '#94a3b8', fontSize: '0.82rem' }}>
-            Organize your tasks privately on this computer · With a Cloud Plan, send your next Backlog task to run in Nefertiti Cloud
+            Organize your tasks privately on this computer · With a Cloud Plan, planned tasks run automatically in Nefertiti Cloud in order
           </p>
         </div>
 

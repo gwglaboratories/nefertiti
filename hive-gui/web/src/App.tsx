@@ -545,7 +545,11 @@ export const App: React.FC = () => {
             settings={settings}
             hiveStatus={hiveStatus}
             onGoalCommitted={(count) =>
-              setBanner(`Added ${count} tasks to your Task Board.`)
+              setBanner(
+                hiveStatus.connected && hiveStatus.paid_plan_enabled && !hiveStatus.local_only_mode
+                  ? 'Planned tasks added to your Task Board and started automatically in Nefertiti Cloud.'
+                  : `Added ${count} tasks to your Task Board.`
+              )
             }
             onNavigate={setTab}
           />
