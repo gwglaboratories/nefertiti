@@ -39,6 +39,7 @@ pub fn run() {
     let engines_boot_state = Arc::clone(&shared_state);
     let res_state = Arc::clone(&shared_state);
     let cloud_poll_state = Arc::clone(&shared_state);
+    let exit_state = Arc::clone(&shared_state);
 
     tauri::Builder::default()
         .manage(shared_state)
@@ -172,6 +173,16 @@ pub fn run() {
             fetch_hive_overview,
             delegate_remediation_to_hive,
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running Nefertiti Hive GUI");
+        .build(tauri::generate_context!())
+        .expect("error while building Nefertiti Hive GUI")
+        .run(move |_app_handle, event| {
+            if let tauri::RunEvent::Exit = event {
+                if let Ok(mut routa) = exit_state.routa.try_write() {
+                    routa.stop_sidecar();
+                }
+                if let Ok(mut engines) = exit_state.engines.try_write() {
+                    engines.stop_all();
+                }
+            }
+        });
 }

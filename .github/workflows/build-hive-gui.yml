@@ -478,7 +478,6 @@ jobs:
           mkdir -p dist-artifacts/linux-x64
           cp hive-gui/manager/target/release/bundle/deb/*.deb dist-artifacts/linux-x64/ || true
           cp hive-gui/manager/target/release/bundle/appimage/*.AppImage dist-artifacts/linux-x64/ || true
-          cp hive-gui/manager/target/release/nefertiti-hive-manager dist-artifacts/linux-x64/nefertiti-hive-manager-linux-x64
           (cd dist-artifacts/linux-x64 && sha256sum * > SHA256SUMS-linux-x64.txt)
           ls -lh dist-artifacts/linux-x64/
           cat dist-artifacts/linux-x64/SHA256SUMS-linux-x64.txt
@@ -491,7 +490,6 @@ jobs:
           New-Item -ItemType Directory -Force -Path "dist-artifacts\windows-x64" | Out-Null
           Get-ChildItem -Path "hive-gui\manager\target\release\bundle\nsis\*.exe" -ErrorAction SilentlyContinue | Copy-Item -Destination "dist-artifacts\windows-x64\"
           Get-ChildItem -Path "hive-gui\manager\target\release\bundle\msi\*.msi" -ErrorAction SilentlyContinue | Copy-Item -Destination "dist-artifacts\windows-x64\"
-          Copy-Item "hive-gui\manager\target\release\nefertiti-hive-manager.exe" "dist-artifacts\windows-x64\nefertiti-hive-manager-windows-x64.exe"
 
           $hashes = Get-ChildItem -Path "dist-artifacts\windows-x64" -File | ForEach-Object {
             $h = (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLower()

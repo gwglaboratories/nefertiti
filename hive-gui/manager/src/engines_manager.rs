@@ -192,6 +192,7 @@ impl LocalEnginesManager {
         if let (Some(bin), _) = discover_sidecar_binary("guardrails-engine") {
             let port = parse_url_port(&self.guardrails_url, 8000);
             let mut cmd = Command::new(&bin);
+            apply_no_window(&mut cmd);
             cmd.args(["--host", "127.0.0.1", "--port", &port.to_string()])
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
@@ -259,6 +260,7 @@ impl LocalEnginesManager {
             let port = parse_url_port(&self.laya_url, 8088);
             let feedback_db = self.data_dir.join("laya_feedback.db");
             let mut cmd = Command::new(&bin);
+            apply_no_window(&mut cmd);
             cmd.args(["--host", "127.0.0.1", "--port", &port.to_string()])
                 .env("LAYA_FEEDBACK_DB", &feedback_db)
                 .env("LAYA_OFFLINE_ONLY", "1")
@@ -680,6 +682,19 @@ impl LayaModelDownloader {
         guard.speed_mbps = 0.0;
         guard.error = None;
         Ok(guard.clone())
+    }
+}
+
+fn apply_no_window(cmd: &mut Command) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = cmd;
     }
 }
 

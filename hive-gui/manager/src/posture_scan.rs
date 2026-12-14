@@ -261,7 +261,14 @@ pub fn scan_directory_for_secrets_and_certs(
 }
 
 fn check_certificate_expiry(cert_path: &Path) -> Option<LocalFinding> {
-    let output = Command::new("openssl")
+    let mut cmd = Command::new("openssl");
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    let output = cmd
         .args(["x509", "-in"])
         .arg(cert_path)
         .args(["-noout", "-enddate"])
