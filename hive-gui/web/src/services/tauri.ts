@@ -196,8 +196,16 @@ export const SecurityBridge = {
   async chatClearHistory(): Promise<void> {
     return invoke<void>('chat_clear_history');
   },
-  async chatSendMessage(prompt: string, forceHiveGoal = false): Promise<ChatReply> {
-    return invoke<ChatReply>('chat_send_message', { prompt, forceHiveGoal });
+  async chatSendMessage(
+    prompt: string,
+    forceHiveGoal = false,
+    includeDiagnostics = false
+  ): Promise<ChatReply> {
+    return invoke<ChatReply>('chat_send_message', {
+      prompt,
+      forceHiveGoal,
+      includeDiagnostics,
+    });
   },
 
   // Settings & Paid Plan Cloud Bridge

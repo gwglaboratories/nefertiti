@@ -9,7 +9,8 @@
 //!   GitHub Release asset with resumable HTTP Range streaming and SHA-256 verification.
 
 use crate::models::{
-    default_laya_model_release_url, EngineSidecarStatus, LayaModelStatus, LocalEnginesSnapshot,
+    default_laya_model_release_url, EngineSidecarStatus, LayaDiagnostic, LayaModelStatus,
+    LocalEnginesSnapshot,
 };
 use crate::routa_manager::LocalRoutaManager;
 use flate2::read::GzDecoder;
@@ -717,6 +718,102 @@ async fn notify_laya_reload(
     Ok(())
 }
 
+/// Calls the local loopback Laya Decision Engine (`POST /classify`) to obtain tier classification
+/// diagnostics (tier, confidence, per-tier probability distribution, source, and latency).
+pub async fn classify_with_laya(
+    client: &reqwest::Client,
+    laya_api_url: &str,
+    query: &str,
+    timeout_secs: u64,
+) -> LayaDiagnostic {
+    let clean_base = laya_api_url.trim().trim_end_matches('/');
+    let url = format!("{}/classify", clean_base);
+
+    let resp = match client
+        .post(&url)
+        .json(&json!({ "query": query }))
+        .timeout(Duration::from_secs(timeout_secs))
+        .send()
+        .await
+    {
+        Ok(r) => r,
+        Err(e) => {
+            return LayaDiagnostic {
+                tier: "UNAVAILABLE".to_string(),
+                confidence: 0.0,
+                probabilities: std::collections::HashMap::new(),
+                inference_ms: 0.0,
+                source: "offline".to_string(),
+                engine_url: clean_base.to_string(),
+                error: Some(format!("Local Laya engine unreachable: {}", e)),
+            };
+        }
+    };
+
+    if !resp.status().is_success() {
+        return LayaDiagnostic {
+            tier: "UNAVAILABLE".to_string(),
+            confidence: 0.0,
+            probabilities: std::collections::HashMap::new(),
+            inference_ms: 0.0,
+            source: "error".to_string(),
+            engine_url: clean_base.to_string(),
+            error: Some(format!("Laya engine returned HTTP {}", resp.status().as_u16())),
+        };
+    }
+
+    match resp.json::<Value>().await {
+        Ok(body) => parse_laya_classify_response(&body, clean_base),
+        Err(e) => LayaDiagnostic {
+            tier: "UNAVAILABLE".to_string(),
+            confidence: 0.0,
+            probabilities: std::collections::HashMap::new(),
+            inference_ms: 0.0,
+            source: "error".to_string(),
+            engine_url: clean_base.to_string(),
+            error: Some(format!("Invalid Laya JSON response: {}", e)),
+        },
+    }
+}
+
+pub fn parse_laya_classify_response(body: &Value, engine_url: &str) -> LayaDiagnostic {
+    let tier = body
+        .get("tier")
+        .and_then(|v| v.as_str())
+        .unwrap_or("T1")
+        .to_string();
+    let confidence = body
+        .get("confidence")
+        .and_then(|v| v.as_f64())
+        .unwrap_or(0.0);
+    let inference_ms = body
+        .get("inference_ms")
+        .and_then(|v| v.as_f64())
+        .unwrap_or(0.0);
+    let source = body
+        .get("source")
+        .and_then(|v| v.as_str())
+        .unwrap_or("model")
+        .to_string();
+    let mut probabilities = std::collections::HashMap::new();
+    if let Some(obj) = body.get("probabilities").and_then(|v| v.as_object()) {
+        for (k, v) in obj {
+            if let Some(f) = v.as_f64() {
+                probabilities.insert(k.clone(), f);
+            }
+        }
+    }
+    LayaDiagnostic {
+        tier,
+        confidence,
+        probabilities,
+        inference_ms,
+        source,
+        engine_url: engine_url.to_string(),
+        error: None,
+    }
+}
+
 async fn probe_engine_health(client: &reqwest::Client, api_url: &str) -> Option<Value> {
     let url = format!("{}/health", api_url.trim_end_matches('/'));
     let resp = client
@@ -961,5 +1058,22 @@ mod tests {
         assert!(found.join("model.safetensors").is_file());
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_parse_laya_classify_response() {
+        let raw = json!({
+            "tier": "T3",
+            "confidence": 0.9942,
+            "probabilities": { "T3": 0.9942, "T2": 0.0048, "T1": 0.001 },
+            "inference_ms": 18.5,
+            "source": "model+knn"
+        });
+        let diag = parse_laya_classify_response(&raw, "http://127.0.0.1:8088");
+        assert_eq!(diag.tier, "T3");
+        assert!((diag.confidence - 0.9942).abs() < 1e-6);
+        assert_eq!(diag.source, "model+knn");
+        assert_eq!(diag.probabilities.len(), 3);
+        assert!(diag.error.is_none());
     }
 }

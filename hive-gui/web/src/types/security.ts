@@ -243,6 +243,16 @@ export interface GoalConfirmationRequest {
 }
 
 // Offline Chat & Smart Request Router
+export interface LayaDiagnostic {
+  tier: string;
+  confidence: number;
+  probabilities: Record<string, number>;
+  inference_ms: number;
+  source: string;
+  engine_url: string;
+  error?: string | null;
+}
+
 export interface ChatMessage {
   id: string;
   role: 'user' | 'assistant' | 'system' | string;
@@ -250,6 +260,7 @@ export interface ChatMessage {
   timestamp: string;
   route: string;
   goal_proposal?: GoalConfirmationRequest | null;
+  laya_diagnostic?: LayaDiagnostic | null;
 }
 
 export interface ChatReply {

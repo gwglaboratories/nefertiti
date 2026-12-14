@@ -79,6 +79,7 @@ pub async fn route_chat_message(
             timestamp: Utc::now().to_rfc3339(),
             route: "hive_goal_confirm".to_string(),
             goal_proposal: Some(proposal.clone()),
+            laya_diagnostic: None,
         };
         return Ok(ChatReply {
             message: msg,
@@ -127,6 +128,7 @@ pub async fn route_chat_message(
                 "paid_no_logs_api".to_string()
             },
             goal_proposal: None,
+            laya_diagnostic: None,
         };
         return Ok(ChatReply {
             message: msg,
@@ -189,6 +191,7 @@ pub async fn route_chat_message(
                 timestamp: Utc::now().to_rfc3339(),
                 route: "offline_local_llm".to_string(),
                 goal_proposal: None,
+                laya_diagnostic: None,
             };
             Ok(ChatReply {
                 message: msg,
@@ -209,6 +212,7 @@ pub async fn route_chat_message(
                 timestamp: Utc::now().to_rfc3339(),
                 route: "offline_local_llm".to_string(),
                 goal_proposal: None,
+                laya_diagnostic: None,
             };
             Ok(ChatReply {
                 message: msg,

@@ -324,6 +324,18 @@ pub struct GoalConfirmationRequest {
 // ============================================================
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LayaDiagnostic {
+    pub tier: String,
+    pub confidence: f64,
+    pub probabilities: std::collections::HashMap<String, f64>,
+    pub inference_ms: f64,
+    pub source: String,
+    pub engine_url: String,
+    #[serde(default)]
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ChatMessage {
     pub id: String,
     pub role: String, // "user" | "assistant" | "system"
@@ -332,6 +344,8 @@ pub struct ChatMessage {
     pub route: String, // "offline_local_llm" | "paid_no_logs_api" | "hive_goal_confirm"
     #[serde(default)]
     pub goal_proposal: Option<GoalConfirmationRequest>,
+    #[serde(default)]
+    pub laya_diagnostic: Option<LayaDiagnostic>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -1,5 +1,5 @@
 use crate::chat_router::route_chat_message;
-use crate::engines_manager::{default_engines_data_dir, LocalEnginesManager};
+use crate::engines_manager::{classify_with_laya, default_engines_data_dir, LocalEnginesManager};
 use crate::hive_bridge::{
     delegate_finding_to_hive, dispatch_card_to_fifo_queue, fetch_overview_from_hive, mark_synced,
     poll_fifo_job_status, request_anonymous_trial_key, send_final_result_email,
@@ -1013,6 +1013,7 @@ pub async fn poll_active_cloud_jobs_inner(state: &SharedManagerState) -> Vec<Clo
                             timestamp: Utc::now().to_rfc3339(),
                             route: "cloud_final_result".to_string(),
                             goal_proposal: None,
+                            laya_diagnostic: None,
                         });
                         upd.is_final_job_result = true;
                         upd.email_sent = email_sent;
@@ -1072,6 +1073,7 @@ pub async fn poll_active_cloud_jobs_inner(state: &SharedManagerState) -> Vec<Clo
                             timestamp: Utc::now().to_rfc3339(),
                             route: "cloud_task_error".to_string(),
                             goal_proposal: None,
+                            laya_diagnostic: None,
                         });
                         upd.is_final_job_result = true;
                     }
@@ -1123,6 +1125,7 @@ pub async fn chat_send_message(
     state: State<'_, SharedManagerState>,
     prompt: String,
     force_hive_goal: Option<bool>,
+    include_diagnostics: Option<bool>,
 ) -> Result<ChatReply, String> {
     let clean_prompt = prompt.trim();
     if clean_prompt.is_empty() {
@@ -1140,7 +1143,28 @@ pub async fn chat_send_message(
     };
     let history_snapshot = state.chat_history.read().await.clone();
     let want_goal = force_hive_goal.unwrap_or(false);
+    let want_diag = include_diagnostics.unwrap_or(false);
     let cloud_active = is_cloud_plan_active(state.inner()).await;
+
+    // Query local loopback Laya engine for tier classification diagnostics whenever the user
+    // enables Advanced Diagnostics OR when the bundled/local Laya engine is already running
+    // (so toggling diagnostics ON later also reveals Laya tiers for earlier messages).
+    let (laya_running, laya_url) = {
+        let eng = state.engines.read().await;
+        let snap = eng.snapshot();
+        (snap.laya.running, eng.laya_api_url())
+    };
+    let laya_diagnostic = if want_diag || laya_running {
+        let timeout_secs = if want_diag { 5 } else { 2 };
+        let diag = classify_with_laya(&state.http_client, &laya_url, clean_prompt, timeout_secs).await;
+        if diag.error.is_none() || want_diag {
+            Some(diag)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
 
     let user_msg = ChatMessage {
         id: Uuid::new_v4().to_string(),
@@ -1157,6 +1181,7 @@ pub async fn chat_send_message(
             "offline_local_llm".to_string()
         },
         goal_proposal: None,
+        laya_diagnostic: None,
     };
 
     // When Cloud AI Plan is active and the user clicks "Plan as Tasks", skip manual confirmation
@@ -1218,6 +1243,7 @@ pub async fn chat_send_message(
             timestamp: Utc::now().to_rfc3339(),
             route: "cloud_goal_auto_started".to_string(),
             goal_proposal: None,
+            laya_diagnostic,
         };
         let reply = ChatReply {
             message: assistant_msg.clone(),
@@ -1234,7 +1260,7 @@ pub async fn chat_send_message(
         return Ok(reply);
     }
 
-    let reply = route_chat_message(
+    let mut reply = route_chat_message(
         &state.http_client,
         &settings,
         paid_token.as_deref(),
@@ -1245,6 +1271,7 @@ pub async fn chat_send_message(
         want_goal,
     )
     .await?;
+    reply.message.laya_diagnostic = laya_diagnostic;
 
     {
         let mut hist = state.chat_history.write().await;

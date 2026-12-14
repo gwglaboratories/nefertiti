@@ -1,5 +1,6 @@
 import React, { useEffect, useRef, useState } from 'react';
 import {
+  Activity,
   CheckCircle2,
   KeyRound,
   Kanban,
@@ -16,7 +17,109 @@ import type {
   ChatMessage,
   GoalConfirmationRequest,
   HiveConnectionStatus,
+  LayaDiagnostic,
 } from '../types/security';
+
+const TIER_META: Record<string, { label: string; color: string; bg: string; border: string }> = {
+  T0: { label: 'Greeting / Trivial', color: '#94a3b8', bg: 'rgba(148,163,184,0.16)', border: 'rgba(148,163,184,0.4)' },
+  T1: { label: 'Casual Chat', color: '#6ee7b7', bg: 'rgba(52,211,153,0.16)', border: 'rgba(52,211,153,0.4)' },
+  'T1.5': { label: 'Clarify Intent', color: '#fde68a', bg: 'rgba(251,191,36,0.16)', border: 'rgba(251,191,36,0.4)' },
+  T2: { label: 'Deep Research', color: '#38bdf8', bg: 'rgba(56,189,248,0.16)', border: 'rgba(56,189,248,0.42)' },
+  'T2.5': { label: 'Complex Analysis', color: '#c084fc', bg: 'rgba(168,85,247,0.16)', border: 'rgba(168,85,247,0.42)' },
+  T3: { label: 'Agentic Execution', color: '#c0fd12', bg: 'rgba(192,253,18,0.16)', border: 'rgba(192,253,18,0.45)' },
+};
+
+const DIAGNOSTICS_STORAGE_KEY = 'nefertiti_hive_gui_chat_diagnostics';
+
+const LayaDiagnosticCard: React.FC<{ diag: LayaDiagnostic; route: string }> = ({ diag, route }) => {
+  const meta = TIER_META[diag.tier] ?? {
+    label: diag.tier === 'UNAVAILABLE' ? 'Laya Engine Offline' : 'Classified Tier',
+    color: '#fca5a5',
+    bg: 'rgba(239,68,68,0.14)',
+    border: 'rgba(239,68,68,0.38)',
+  };
+  const sortedProbs = Object.entries(diag.probabilities ?? {}).sort((a, b) => b[1] - a[1]);
+
+  return (
+    <div
+      style={{
+        marginTop: '0.65rem',
+        padding: '0.6rem 0.75rem',
+        borderRadius: '0.6rem',
+        background: '#080c16',
+        border: '1px solid rgba(148,163,184,0.2)',
+        fontSize: '0.73rem',
+        color: '#cbd5e1',
+        display: 'flex',
+        flexDirection: 'column',
+        gap: '0.45rem',
+      }}
+    >
+      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: '0.45rem' }}>
+        <div style={{ display: 'flex', alignItems: 'center', gap: '0.45rem', flexWrap: 'wrap' }}>
+          <Activity size={13} color="#38bdf8" />
+          <span style={{ fontWeight: 700, color: '#94a3b8', letterSpacing: '0.03em', textTransform: 'uppercase', fontSize: '0.67rem' }}>
+            Laya Diagnostics
+          </span>
+          <span
+            className="pill"
+            style={{
+              fontSize: '0.68rem',
+              fontWeight: 700,
+              color: meta.color,
+              background: meta.bg,
+              border: `1px solid ${meta.border}`,
+            }}
+          >
+            {diag.tier} · {meta.label}
+          </span>
+          {!diag.error && (
+            <span style={{ fontFamily: 'ui-monospace, monospace', color: '#e2e8f0' }}>
+              {(diag.confidence * 100).toFixed(1)}% conf
+            </span>
+          )}
+        </div>
+        <div style={{ display: 'flex', gap: '0.55rem', fontFamily: 'ui-monospace, monospace', fontSize: '0.68rem', color: '#94a3b8' }}>
+          {!diag.error && <span>src: {diag.source}</span>}
+          {!diag.error && <span>{diag.inference_ms.toFixed(1)} ms</span>}
+          <span>route: {route}</span>
+        </div>
+      </div>
+
+      {diag.error ? (
+        <div style={{ color: '#fca5a5', fontSize: '0.72rem' }}>{diag.error}</div>
+      ) : (
+        sortedProbs.length > 0 && (
+          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(110px, 1fr))', gap: '0.35rem 0.65rem' }}>
+            {sortedProbs.map(([tier, prob]) => {
+              const pct = Math.max(0, Math.min(100, prob * 100));
+              const isWinner = tier === diag.tier;
+              return (
+                <div key={tier} style={{ display: 'flex', flexDirection: 'column', gap: '0.18rem' }}>
+                  <div style={{ display: 'flex', justifyContent: 'space-between', fontFamily: 'ui-monospace, monospace', fontSize: '0.67rem' }}>
+                    <span style={{ color: isWinner ? meta.color : '#94a3b8', fontWeight: isWinner ? 700 : 500 }}>
+                      {tier}
+                    </span>
+                    <span style={{ color: isWinner ? '#f8fafc' : '#64748b' }}>{pct.toFixed(1)}%</span>
+                  </div>
+                  <div style={{ height: '4px', borderRadius: '999px', background: '#1e293b', overflow: 'hidden' }}>
+                    <div
+                      style={{
+                        height: '100%',
+                        width: `${Math.max(pct, pct > 0 ? 3 : 0)}%`,
+                        background: isWinner ? meta.color : '#475569',
+                      }}
+                    />
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        )
+      )}
+    </div>
+  );
+};
 
 interface Props {
   settings: AppSettings;
@@ -36,7 +139,26 @@ export const ChatPanel: React.FC<Props> = ({
   const [sending, setSending] = useState(false);
   const [committingId, setCommittingId] = useState<string | null>(null);
   const [committedGoals, setCommittedGoals] = useState<Record<string, number>>({});
+  const [showDiagnostics, setShowDiagnostics] = useState<boolean>(() => {
+    try {
+      return window.localStorage.getItem(DIAGNOSTICS_STORAGE_KEY) === 'true';
+    } catch {
+      return false;
+    }
+  });
   const [error, setError] = useState<string | null>(null);
+
+  const toggleDiagnostics = () => {
+    setShowDiagnostics((prev) => {
+      const next = !prev;
+      try {
+        window.localStorage.setItem(DIAGNOSTICS_STORAGE_KEY, String(next));
+      } catch {
+        // ignore storage errors
+      }
+      return next;
+    });
+  };
   const endRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
@@ -90,7 +212,7 @@ export const ChatPanel: React.FC<Props> = ({
       if (!isTauriRuntime()) {
         throw new Error('Launch via the native Nefertiti Hive GUI binary to chat.');
       }
-      const reply = await SecurityBridge.chatSendMessage(text, forceHiveGoal);
+      const reply = await SecurityBridge.chatSendMessage(text, forceHiveGoal, showDiagnostics);
       const updated = await SecurityBridge.chatGetHistory();
       setMessages(updated);
       if (reply.message.route === 'cloud_goal_auto_started') {
@@ -156,10 +278,22 @@ export const ChatPanel: React.FC<Props> = ({
           </p>
         </div>
 
-        <button className="btn" onClick={handleClear} disabled={messages.length === 0}>
-          <Trash2 size={14} />
-          <span>Clear Chat</span>
-        </button>
+        <div style={{ display: 'flex', gap: '0.5rem', alignItems: 'center', flexWrap: 'wrap' }}>
+          <button
+            type="button"
+            className={`btn ${showDiagnostics ? 'btn-lime' : ''}`}
+            onClick={toggleDiagnostics}
+            aria-pressed={showDiagnostics}
+            title="Show Laya Decision Engine tier classification, confidence, and probability breakdown for each reply"
+          >
+            <Activity size={14} />
+            <span>Advanced Diagnostics: {showDiagnostics ? 'ON' : 'OFF'}</span>
+          </button>
+          <button className="btn" onClick={handleClear} disabled={messages.length === 0}>
+            <Trash2 size={14} />
+            <span>Clear Chat</span>
+          </button>
+        </div>
       </div>
 
       {error && (
@@ -291,6 +425,9 @@ export const ChatPanel: React.FC<Props> = ({
                           <span>Track Progress on Task Board</span>
                         </button>
                       </div>
+                    )}
+                    {showDiagnostics && m.laya_diagnostic && (
+                      <LayaDiagnosticCard diag={m.laya_diagnostic} route={m.route} />
                     )}
                   </>
                 )}
