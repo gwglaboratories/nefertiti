@@ -27,7 +27,6 @@ interface Props {
 
 export const KanbanPanel: React.FC<Props> = ({ hiveStatus, onNavigate }) => {
   const [board, setBoard] = useState<KanbanBoardSnapshot | null>(null);
-  const [viewMode, setViewMode] = useState<'native' | 'routa_ui'>('native');
   const [loading, setLoading] = useState(false);
   const [dispatching, setDispatching] = useState(false);
   const [newTitle, setNewTitle] = useState('');
@@ -205,14 +204,6 @@ export const KanbanPanel: React.FC<Props> = ({ hiveStatus, onNavigate }) => {
         </div>
 
         <div style={{ display: 'flex', gap: '0.45rem', flexWrap: 'wrap' }}>
-          {routaLive && (
-            <button
-              className={`btn ${viewMode === 'routa_ui' ? 'btn-lime' : ''}`}
-              onClick={() => setViewMode((v) => (v === 'native' ? 'routa_ui' : 'native'))}
-            >
-              <span>{viewMode === 'routa_ui' ? 'Simple Board View' : 'Advanced Board View'}</span>
-            </button>
-          )}
           <button className="btn" onClick={() => loadBoard(true)} disabled={loading}>
             <RefreshCw size={14} />
             <span>Refresh</span>
@@ -298,27 +289,8 @@ export const KanbanPanel: React.FC<Props> = ({ hiveStatus, onNavigate }) => {
         </div>
       )}
 
-      {viewMode === 'routa_ui' && routaLive && board ? (
-        <div
-          style={{
-            border: '1px solid var(--border-subtle)',
-            borderRadius: '0.75rem',
-            overflow: 'hidden',
-            height: 'calc(100vh - 280px)',
-            minHeight: '460px',
-            background: '#090c14',
-          }}
-        >
-          <iframe
-            src={board.status.api_url}
-            title="Bundled Local Routa UI"
-            style={{ width: '100%', height: '100%', border: 'none' }}
-          />
-        </div>
-      ) : (
-        <>
-          {/* Quick Add Card Form */}
-          <form className="card" onSubmit={handleCreateCard} style={{ padding: '0.75rem 0.95rem', display: 'flex', gap: '0.55rem', flexWrap: 'wrap', alignItems: 'center' }}>
+      {/* Quick Add Card Form */}
+      <form className="card" onSubmit={handleCreateCard} style={{ padding: '0.75rem 0.95rem', display: 'flex', gap: '0.55rem', flexWrap: 'wrap', alignItems: 'center' }}>
         <input
           type="text"
           value={newTitle}
@@ -511,8 +483,6 @@ export const KanbanPanel: React.FC<Props> = ({ hiveStatus, onNavigate }) => {
           );
         })}
       </div>
-        </>
-      )}
 
       {/* Cloud Task Result Modal (Markdown Rendered) */}
       {viewingCard && (

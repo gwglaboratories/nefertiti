@@ -48,8 +48,7 @@ const DEFAULT_SETTINGS: AppSettings = {
   local_routa_binary: '',
   local_guardrails_url: 'http://127.0.0.1:8000',
   local_laya_url: 'http://127.0.0.1:8088',
-  laya_model_release_url:
-    'https://github.com/gwglaboratories/nefertiti/releases/download/laya-models-v1/laya-model-v1.tar.gz',
+  laya_model_release_url: 'https://huggingface.co/convaiinnovations/laya',
   laya_model_sha256: '',
   paid_plan_enabled: false,
   hive_backend_url: 'https://www.nefertitiai.com',
@@ -354,7 +353,7 @@ export const App: React.FC = () => {
         settings.laya_model_sha256 || null
       );
       setEnginesStatus((prev) => (prev ? { ...prev, laya_model: mStatus } : prev));
-      setBanner('Started downloading the Laya AI model in the background from GitHub Releases.');
+      setBanner('Started downloading the Laya AI model in the background.');
     } catch (e: unknown) {
       setError(e instanceof Error ? e.message : String(e));
     }

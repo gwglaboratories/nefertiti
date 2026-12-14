@@ -403,7 +403,7 @@ fn default_local_laya_url() -> String {
 }
 
 pub fn default_laya_model_release_url() -> String {
-    "https://github.com/gwglaboratories/nefertiti/releases/download/laya-models-v1/laya-model-v1.tar.gz".to_string()
+    "https://huggingface.co/convaiinnovations/laya".to_string()
 }
 
 impl Default for AppSettings {

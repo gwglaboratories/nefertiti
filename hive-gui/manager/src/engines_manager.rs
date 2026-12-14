@@ -486,8 +486,174 @@ impl LayaModelDownloader {
     {
         fs::create_dir_all(&self.model_dir)
             .map_err(|e| format!("Failed to create model directory: {}", e))?;
+
+        let lower_url = download_url.to_ascii_lowercase();
+        let is_archive_url = lower_url.ends_with(".tar.gz") || lower_url.ends_with(".tgz");
+
+        if is_archive_url {
+            match self
+                .download_tar_gz_archive(client, download_url, expected_sha256, on_progress)
+                .await
+            {
+                Ok((downloaded, total_bytes)) => {
+                    return self
+                        .finalize_installed_model(
+                            client,
+                            laya_api_url,
+                            downloaded,
+                            total_bytes,
+                            on_progress,
+                        )
+                        .await;
+                }
+                Err(err)
+                    if err.contains("HTTP 404")
+                        && download_url.contains("gwglaboratories/nefertiti/releases/download/laya-models-v1") =>
+                {
+                    // Legacy unpublished GitHub release URL — seamlessly fall back to the public
+                    // Hugging Face mirror (convaiinnovations/laya) so end users never hit a 404.
+                    let fallback_url = default_laya_model_release_url();
+                    if let Ok(mut guard) = self.status.write() {
+                        guard.release_url = fallback_url.clone();
+                    }
+                    let (downloaded, total_bytes) = self
+                        .download_model_directory_files(
+                            client,
+                            &fallback_url,
+                            expected_sha256,
+                            on_progress,
+                        )
+                        .await?;
+                    return self
+                        .finalize_installed_model(
+                            client,
+                            laya_api_url,
+                            downloaded,
+                            total_bytes,
+                            on_progress,
+                        )
+                        .await;
+                }
+                Err(err) => return Err(err),
+            }
+        }
+
+        let (downloaded, total_bytes) = self
+            .download_model_directory_files(client, download_url, expected_sha256, on_progress)
+            .await?;
+        self.finalize_installed_model(client, laya_api_url, downloaded, total_bytes, on_progress)
+            .await
+    }
+
+    async fn download_model_directory_files<F>(
+        &self,
+        client: &reqwest::Client,
+        base_url: &str,
+        expected_sha256: Option<&str>,
+        on_progress: &mut F,
+    ) -> Result<(u64, Option<u64>), String>
+    where
+        F: FnMut(LayaModelStatus),
+    {
+        let base = normalize_model_base_url(base_url);
+
+        // 1. Download lightweight config & tokenizer files first (~3.5 MB total)
+        let small_files = [
+            "rl_agent_config.json",
+            "encoder/config.json",
+            "tokenizer/tokenizer_config.json",
+            "tokenizer/tokenizer.json",
+        ];
+        for rel in small_files {
+            if self.cancel_flag.load(Ordering::SeqCst) {
+                return Err("Download cancelled by user.".to_string());
+            }
+            let target = self.model_dir.join(rel);
+            if let Some(parent) = target.parent() {
+                fs::create_dir_all(parent)
+                    .map_err(|e| format!("Failed creating model subdir: {}", e))?;
+            }
+            let file_url = format!("{}/{}", base, rel);
+            let resp = client
+                .get(&file_url)
+                .header("User-Agent", "Nefertiti-Hive-GUI/0.1.0")
+                .send()
+                .await
+                .map_err(|e| format!("Failed to fetch {}: {}", rel, e))?;
+            if !resp.status().is_success() {
+                return Err(format!(
+                    "Model file {} returned HTTP {} ({})",
+                    rel,
+                    resp.status().as_u16(),
+                    file_url
+                ));
+            }
+            let bytes = resp
+                .bytes()
+                .await
+                .map_err(|e| format!("Failed reading {}: {}", rel, e))?;
+            fs::write(&target, &bytes)
+                .map_err(|e| format!("Failed writing {}: {}", target.display(), e))?;
+        }
+
+        // 2. Stream model.safetensors (~804 MB) with HTTP Range resume & live progress
+        let weights_url = format!("{}/model.safetensors", base);
         let part_path = self.model_dir.join(".download.part");
-        let existing_len = fs::metadata(&part_path).map(|m| m.len()).unwrap_or(0);
+        let weights_path = self.model_dir.join("model.safetensors");
+        let (downloaded, total_bytes) = self
+            .stream_file_with_resume(client, &weights_url, &part_path, on_progress)
+            .await?;
+
+        self.verify_optional_sha256(&part_path, expected_sha256, on_progress)?;
+
+        if weights_path.exists() {
+            let _ = fs::remove_file(&weights_path);
+        }
+        fs::rename(&part_path, &weights_path)
+            .map_err(|e| format!("Failed finalizing model.safetensors: {}", e))?;
+
+        Ok((downloaded, total_bytes))
+    }
+
+    async fn download_tar_gz_archive<F>(
+        &self,
+        client: &reqwest::Client,
+        download_url: &str,
+        expected_sha256: Option<&str>,
+        on_progress: &mut F,
+    ) -> Result<(u64, Option<u64>), String>
+    where
+        F: FnMut(LayaModelStatus),
+    {
+        let part_path = self.model_dir.join(".download.part");
+        let (downloaded, total_bytes) = self
+            .stream_file_with_resume(client, download_url, &part_path, on_progress)
+            .await?;
+
+        self.verify_optional_sha256(&part_path, expected_sha256, on_progress)?;
+
+        {
+            let mut guard = self.status.write().unwrap();
+            guard.state = "extracting".to_string();
+            guard.speed_mbps = 0.0;
+            on_progress(guard.clone());
+        }
+        extract_tar_gz_safely(&part_path, &self.model_dir)?;
+        let _ = fs::remove_file(&part_path);
+        Ok((downloaded, total_bytes))
+    }
+
+    async fn stream_file_with_resume<F>(
+        &self,
+        client: &reqwest::Client,
+        download_url: &str,
+        part_path: &Path,
+        on_progress: &mut F,
+    ) -> Result<(u64, Option<u64>), String>
+    where
+        F: FnMut(LayaModelStatus),
+    {
+        let existing_len = fs::metadata(part_path).map(|m| m.len()).unwrap_or(0);
 
         let mut req = client
             .get(download_url)
@@ -499,12 +665,12 @@ impl LayaModelDownloader {
         let resp = req
             .send()
             .await
-            .map_err(|e| format!("Failed to reach model release URL: {}", e))?;
+            .map_err(|e| format!("Failed to reach model URL: {}", e))?;
 
         let status_code = resp.status();
         // If server doesn't support Range or file size changed (416), restart cleanly from byte 0
         let (resp, mut downloaded) = if status_code == reqwest::StatusCode::RANGE_NOT_SATISFIABLE {
-            let _ = fs::remove_file(&part_path);
+            let _ = fs::remove_file(part_path);
             let retry = client
                 .get(download_url)
                 .header("User-Agent", "Nefertiti-Hive-GUI/0.1.0")
@@ -513,7 +679,7 @@ impl LayaModelDownloader {
                 .map_err(|e| format!("Failed to retry model download: {}", e))?;
             if !retry.status().is_success() {
                 return Err(format!(
-                    "Model release returned HTTP {} ({})",
+                    "Model source returned HTTP {} ({})",
                     retry.status().as_u16(),
                     download_url
                 ));
@@ -525,7 +691,7 @@ impl LayaModelDownloader {
             (resp, 0u64)
         } else {
             return Err(format!(
-                "Model release returned HTTP {} ({}). Verify the GitHub Release asset exists and is accessible.",
+                "Model source returned HTTP {} ({}). Verify the URL exists and is accessible.",
                 status_code.as_u16(),
                 download_url
             ));
@@ -536,10 +702,10 @@ impl LayaModelDownloader {
             OpenOptions::new()
                 .create(true)
                 .append(true)
-                .open(&part_path)
+                .open(part_path)
                 .map_err(|e| format!("Failed to open partial download file: {}", e))?
         } else {
-            File::create(&part_path)
+            File::create(part_path)
                 .map_err(|e| format!("Failed to create download file: {}", e))?
         };
 
@@ -555,7 +721,7 @@ impl LayaModelDownloader {
             }
             let chunk = chunk_res.map_err(|e| format!("Download interrupted: {}", e))?;
             file.write_all(&chunk)
-                .map_err(|e| format!("Failed writing model archive: {}", e))?;
+                .map_err(|e| format!("Failed writing model file: {}", e))?;
             downloaded += chunk.len() as u64;
 
             if last_emit.elapsed() >= Duration::from_millis(250) {
@@ -579,10 +745,19 @@ impl LayaModelDownloader {
             }
         }
         file.flush()
-            .map_err(|e| format!("Failed flushing downloaded archive: {}", e))?;
-        drop(file);
+            .map_err(|e| format!("Failed flushing downloaded file: {}", e))?;
+        Ok((downloaded, total_bytes))
+    }
 
-        // Verify SHA-256 checksum if configured
+    fn verify_optional_sha256<F>(
+        &self,
+        path: &Path,
+        expected_sha256: Option<&str>,
+        on_progress: &mut F,
+    ) -> Result<(), String>
+    where
+        F: FnMut(LayaModelStatus),
+    {
         let expected_clean = expected_sha256
             .map(|s| s.trim().to_ascii_lowercase())
             .filter(|s| !s.is_empty());
@@ -594,28 +769,31 @@ impl LayaModelDownloader {
                 guard.clone()
             };
             on_progress(snap);
-            let actual_hex = compute_file_sha256(&part_path)?;
+            let actual_hex = compute_file_sha256(path)?;
             if actual_hex != expected_hex {
-                let _ = fs::remove_file(&part_path);
+                let _ = fs::remove_file(path);
                 return Err(format!(
-                    "SHA-256 mismatch for Laya model archive (expected {}, got {}).",
+                    "SHA-256 mismatch for Laya model file (expected {}, got {}).",
                     expected_hex, actual_hex
                 ));
             }
         }
+        Ok(())
+    }
 
-        // Extract archive safely into model_dir
-        {
-            let mut guard = self.status.write().unwrap();
-            guard.state = "extracting".to_string();
-            guard.speed_mbps = 0.0;
-            on_progress(guard.clone());
-        }
-        extract_tar_gz_safely(&part_path, &self.model_dir)?;
-        let _ = fs::remove_file(&part_path);
-
+    async fn finalize_installed_model<F>(
+        &self,
+        client: &reqwest::Client,
+        laya_api_url: &str,
+        downloaded: u64,
+        total_bytes: Option<u64>,
+        on_progress: &mut F,
+    ) -> Result<LayaModelStatus, String>
+    where
+        F: FnMut(LayaModelStatus),
+    {
         let installed_path = resolve_installed_model_dir(&self.model_dir).ok_or_else(|| {
-            "Archive extracted, but no valid Laya model (rl_agent_config.json + weights) was found."
+            "Download completed, but no valid Laya model (rl_agent_config.json + weights) was found."
                 .to_string()
         })?;
 
@@ -684,6 +862,28 @@ impl LayaModelDownloader {
         guard.error = None;
         Ok(guard.clone())
     }
+}
+
+/// Normalizes a browseable Hugging Face repo URL (e.g. `https://huggingface.co/org/repo`
+/// or `https://huggingface.co/org/repo/tree/main`) into its direct file download prefix
+/// (`https://huggingface.co/org/repo/resolve/main`). Non-HF URLs are returned trimmed as-is.
+pub fn normalize_model_base_url(url: &str) -> String {
+    let trimmed = url.trim().trim_end_matches('/');
+    if let Some(rest) = trimmed.strip_prefix("https://huggingface.co/") {
+        let parts: Vec<&str> = rest.split('/').filter(|s| !s.is_empty()).collect();
+        if parts.len() == 2 {
+            return format!("https://huggingface.co/{}/{}/resolve/main", parts[0], parts[1]);
+        }
+        if parts.len() >= 4 && parts[2] == "tree" {
+            return format!(
+                "https://huggingface.co/{}/{}/resolve/{}",
+                parts[0],
+                parts[1],
+                parts[3..].join("/")
+            );
+        }
+    }
+    trimmed.to_string()
 }
 
 fn apply_no_window(cmd: &mut Command) {
@@ -1075,5 +1275,91 @@ mod tests {
         assert_eq!(diag.source, "model+knn");
         assert_eq!(diag.probabilities.len(), 3);
         assert!(diag.error.is_none());
+    }
+
+    #[tokio::test]
+    async fn test_multi_file_model_download_and_install() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            for _ in 0..5 {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut req_buf = [0u8; 2048];
+                let n = sock.read(&mut req_buf).await.unwrap();
+                let req_str = String::from_utf8_lossy(&req_buf[..n]);
+                let path = req_str
+                    .lines()
+                    .next()
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .unwrap_or("/");
+                let body: &[u8] = match path {
+                    "/rl_agent_config.json" => br#"{"encoder":"answerdotai/ModernBERT-large"}"#,
+                    "/encoder/config.json" => br#"{"model_type":"modernbert"}"#,
+                    "/tokenizer/tokenizer_config.json" => br#"{"tokenizer_class":"PreTrainedTokenizerFast"}"#,
+                    "/tokenizer/tokenizer.json" => br#"{"version":"1.0"}"#,
+                    "/model.safetensors" => b"synthetic-safetensors-weights-payload",
+                    _ => b"",
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nAccept-Ranges: bytes\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                sock.write_all(resp.as_bytes()).await.unwrap();
+                sock.write_all(body).await.unwrap();
+            }
+        });
+
+        let root = std::env::temp_dir().join(format!("nefertiti_hf_dl_test_{}", Uuid::new_v4()));
+        let model_dir = root.join("models/laya");
+        let base_url = format!("http://{}", addr);
+        let downloader = LayaModelDownloader::new(model_dir.clone(), base_url.clone());
+        let client = reqwest::Client::new();
+
+        let mut events = Vec::new();
+        let res = downloader
+            .download_and_install(
+                &client,
+                Some(base_url),
+                None,
+                "http://127.0.0.1:19998",
+                |st| events.push(st.state),
+            )
+            .await
+            .unwrap();
+
+        assert!(res.installed);
+        assert_eq!(res.state, "installed");
+        assert!(model_dir.join("rl_agent_config.json").is_file());
+        assert!(model_dir.join("encoder/config.json").is_file());
+        assert!(model_dir.join("tokenizer/tokenizer.json").is_file());
+        assert!(model_dir.join("model.safetensors").is_file());
+        assert!(events.iter().any(|s| s == "installed"));
+
+        let _ = server.await;
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_normalize_huggingface_model_urls() {
+        assert_eq!(
+            normalize_model_base_url("https://huggingface.co/convaiinnovations/laya"),
+            "https://huggingface.co/convaiinnovations/laya/resolve/main"
+        );
+        assert_eq!(
+            normalize_model_base_url("https://huggingface.co/convaiinnovations/laya/tree/main"),
+            "https://huggingface.co/convaiinnovations/laya/resolve/main"
+        );
+        assert_eq!(
+            normalize_model_base_url("https://huggingface.co/convaiinnovations/laya/resolve/main/"),
+            "https://huggingface.co/convaiinnovations/laya/resolve/main"
+        );
+        assert_eq!(
+            normalize_model_base_url("http://127.0.0.1:8080/"),
+            "http://127.0.0.1:8080"
+        );
     }
 }

@@ -301,7 +301,7 @@ export const OverviewPanel: React.FC<Props> = ({
                 <div style={{ fontSize: '0.79rem', color: '#94a3b8', marginTop: '0.12rem' }}>
                   {layaModel.downloading
                     ? `${formatMb(layaModel.downloaded_bytes)}${layaModel.total_bytes ? ` / ${formatMb(layaModel.total_bytes)}` : ''} · ${layaModel.percent.toFixed(1)}%${layaModel.speed_mbps > 0 ? ` · ${layaModel.speed_mbps.toFixed(1)} MB/s` : ''}`
-                    : 'Downloads in the background from GitHub Releases into your local app data folder (resumable, stays offline until you click).'}
+                    : 'Downloads in the background from Hugging Face (convaiinnovations/laya) or your custom release URL into local app data (resumable, stays offline until you click).'}
                 </div>
               </div>
             </div>

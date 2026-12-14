@@ -182,7 +182,7 @@ export const SettingsPanel: React.FC<Props> = ({
                 Laya Local AI Model ({layaModel?.installed ? 'Installed' : layaModel?.downloading ? `${layaModel.percent.toFixed(1)}%` : 'Not Downloaded'})
               </div>
               <div style={{ fontSize: '0.75rem', color: '#94a3b8' }}>
-                Bundled Laya sidecar runs offline via cache/heuristics by default. Download the neural model in the background from GitHub Releases or import an offline `.tar.gz` pack.
+                Bundled Laya sidecar runs offline via cache/heuristics by default. Download the neural model in the background from Hugging Face (or a custom `.tar.gz` GitHub Release) or import an offline `.tar.gz` pack.
               </div>
             </div>
             <div style={{ display: 'flex', gap: '0.45rem' }}>
@@ -214,7 +214,7 @@ export const SettingsPanel: React.FC<Props> = ({
 
           <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(260px, 1fr))', gap: '0.65rem' }}>
             <label style={{ display: 'flex', flexDirection: 'column', gap: '0.25rem', fontSize: '0.77rem', color: '#cbd5e1' }}>
-              <span>GitHub Release Model URL (.tar.gz)</span>
+              <span>Model Source URL (Hugging Face base URL or .tar.gz Release)</span>
               <input
                 type="text"
                 value={layaModelReleaseUrl}
