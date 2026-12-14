@@ -537,6 +537,12 @@ pub async fn kanban_get_board(
     for card in &mut snap.cards {
         if let Some(job) = active_jobs.values().find(|j| j.card_id == card.id) {
             card.fifo_job_id = Some(job.job_id.clone());
+            // Ensure actively running cloud cards always render in In Progress (`dev`)
+            if card.column_id.eq_ignore_ascii_case("backlog")
+                || card.column_id.eq_ignore_ascii_case("todo")
+            {
+                card.column_id = "dev".to_string();
+            }
         }
         if let Some(full_result) = saved_results.get(&card.id) {
             card.comment = Some(full_result.clone());

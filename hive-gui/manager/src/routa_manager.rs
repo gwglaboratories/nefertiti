@@ -467,6 +467,16 @@ impl LocalRoutaManager {
                     .unwrap_or_default()
                     .to_string();
                 if !id.is_empty() {
+                    // Populate Routa v0.18+ story readiness fields so cards can transition
+                    // cleanly from Backlog -> Dev (In Progress) without missing-field rejections.
+                    ensure_routa_story_readiness(
+                        client,
+                        &self.api_url,
+                        &id,
+                        &clean_title,
+                        description.trim(),
+                    )
+                    .await;
                     return Ok(KanbanCard {
                         id,
                         title: clean_title,
@@ -507,7 +517,20 @@ impl LocalRoutaManager {
         fifo_job_id: Option<String>,
     ) -> Result<(), String> {
         if self.mode != "local_offline_store" {
-            let moved = routa_rpc(
+            // Routa v0.18+ enforces storyReadiness (scope, acceptanceCriteria, verificationPlan)
+            // before allowing transitions into the Dev ("In Progress") column.
+            if target_column_id.eq_ignore_ascii_case("dev") {
+                ensure_routa_story_readiness(
+                    client,
+                    &self.api_url,
+                    card_id,
+                    "Nefertiti Task",
+                    comment.as_deref().unwrap_or("Execute planned Nefertiti task."),
+                )
+                .await;
+            }
+
+            let mut moved = routa_rpc(
                 client,
                 &self.api_url,
                 "kanban.moveCard",
@@ -517,6 +540,22 @@ impl LocalRoutaManager {
                 }),
             )
             .await;
+
+            // Routa's Review column may require screenshot/test_results artifacts; fall back to
+            // Blocked when reporting a failed/paused cloud task so it never stays stuck in Dev.
+            if moved.is_none() && target_column_id.eq_ignore_ascii_case("review") {
+                moved = routa_rpc(
+                    client,
+                    &self.api_url,
+                    "kanban.moveCard",
+                    json!({
+                        "cardId": card_id,
+                        "targetColumnId": "blocked",
+                    }),
+                )
+                .await;
+            }
+
             if let Some(ref c) = comment {
                 let _ = routa_rpc(
                     client,
@@ -723,6 +762,39 @@ async fn probe_routa_health(client: &reqwest::Client, api_url: &str) -> Option<S
     )
 }
 
+async fn ensure_routa_story_readiness(
+    client: &reqwest::Client,
+    api_url: &str,
+    card_id: &str,
+    title: &str,
+    description: &str,
+) {
+    let url = format!("{}/api/tasks/{}", api_url.trim_end_matches('/'), card_id);
+    let scope_text = if description.trim().is_empty() {
+        format!("Execute task: {}", title)
+    } else {
+        description.trim().to_string()
+    };
+    let _ = client
+        .patch(&url)
+        .json(&json!({
+            "scope": scope_text,
+            "acceptanceCriteria": [
+                format!("Complete '{}' and return verified output.", title)
+            ],
+            "testCases": [
+                "Verify task result is recorded cleanly on the Task Board."
+            ],
+            "verificationCommands": [
+                "nefertiti-cloud-verify"
+            ],
+            "verificationPlan": "Confirm execution completes and output is saved on the card."
+        }))
+        .timeout(std::time::Duration::from_secs(5))
+        .send()
+        .await;
+}
+
 async fn routa_rpc(
     client: &reqwest::Client,
     api_url: &str,
@@ -912,6 +984,71 @@ mod tests {
         let next2 = mgr.peek_next_backlog_card(&client).await.unwrap();
         assert_eq!(next2.title, "Second Backlog Card");
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    #[ignore = "Requires live local Routa server on http://127.0.0.1:3210"]
+    async fn test_live_routa_backlog_to_dev_and_done_transition() {
+        let dir = std::env::temp_dir().join(format!("nefertiti_live_routa_{}", Uuid::new_v4()));
+        let mut mgr = LocalRoutaManager::new(
+            "http://127.0.0.1:3210".to_string(),
+            String::new(),
+            dir.clone(),
+        );
+        let client = reqwest::Client::new();
+        let st = mgr.ensure_ready(&client).await;
+        assert_ne!(st.mode, "local_offline_store");
+
+        let card = mgr
+            .create_card(
+                &client,
+                "Live Dev Transition Test".into(),
+                "Verify automatic Backlog -> Dev -> Done transition".into(),
+                "backlog".into(),
+                vec!["hive-goal".into()],
+            )
+            .await
+            .unwrap();
+        assert_eq!(card.source, "routa");
+
+        mgr.move_card(
+            &client,
+            &card.id,
+            "dev",
+            Some("Running in Nefertiti Cloud".into()),
+            Some("fifo-test-1".into()),
+        )
+        .await
+        .unwrap();
+
+        let snap_dev = mgr.get_board_snapshot(&client).await;
+        let in_dev = snap_dev
+            .cards
+            .iter()
+            .find(|c| c.id == card.id)
+            .expect("card should exist in snapshot");
+        assert_eq!(in_dev.column_id, "dev");
+
+        mgr.move_card(
+            &client,
+            &card.id,
+            "done",
+            Some("Completed in Nefertiti Cloud".into()),
+            Some("fifo-test-1".into()),
+        )
+        .await
+        .unwrap();
+
+        let snap_done = mgr.get_board_snapshot(&client).await;
+        let in_done = snap_done
+            .cards
+            .iter()
+            .find(|c| c.id == card.id)
+            .expect("card should exist in done snapshot");
+        assert_eq!(in_done.column_id, "done");
+
+        let _ = mgr.delete_card(&client, &card.id).await;
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

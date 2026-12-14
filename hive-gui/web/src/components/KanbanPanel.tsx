@@ -163,6 +163,13 @@ export const KanbanPanel: React.FC<Props> = ({ hiveStatus, onNavigate }) => {
     }
   };
 
+  const formatColumnName = (col: { id: string; name: string }) => {
+    if (col.id.toLowerCase() === 'dev' || col.name.trim().toLowerCase() === 'dev') {
+      return 'In Progress';
+    }
+    return col.name;
+  };
+
   const columns = board?.columns ?? [
     { id: 'backlog', name: 'Backlog', position: 0 },
     { id: 'todo', name: 'To Do', position: 1 },
@@ -319,7 +326,7 @@ export const KanbanPanel: React.FC<Props> = ({ hiveStatus, onNavigate }) => {
         >
           {columns.map((c) => (
             <option key={c.id} value={c.id}>
-              {c.name}
+              {formatColumnName(c)}
             </option>
           ))}
         </select>
@@ -356,7 +363,7 @@ export const KanbanPanel: React.FC<Props> = ({ hiveStatus, onNavigate }) => {
             >
               <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', paddingBottom: '0.45rem', borderBottom: '1px solid rgba(148,163,184,0.16)' }}>
                 <span style={{ fontWeight: 700, fontSize: '0.84rem', color: col.id === 'backlog' ? '#c0fd12' : '#f8fafc' }}>
-                  {col.name}
+                  {formatColumnName(col)}
                 </span>
                 <span className="pill" style={{ background: 'rgba(148,163,184,0.16)', color: '#cbd5e1' }}>
                   {colCards.length}
