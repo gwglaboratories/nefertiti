@@ -202,11 +202,11 @@ jobs:
           "${BUILD_ROOT}/guardrails-venv/bin/pyinstaller" \
             --onefile \
             --name guardrails-engine \
-            --paths guardrails-engine/src \
+            --paths "${GITHUB_WORKSPACE}/guardrails-engine/src" \
             --distpath "${BUILD_ROOT}/dist" \
             --workpath "${BUILD_ROOT}/work-guardrails" \
             --specpath "${BUILD_ROOT}/spec" \
-            --add-data "guardrails-engine/config:config" \
+            --add-data "${GITHUB_WORKSPACE}/guardrails-engine/config:config" \
             --hidden-import guardrails_engine \
             --hidden-import guardrails_engine.api \
             --hidden-import guardrails_engine.core.engine \
@@ -233,25 +233,29 @@ jobs:
             --copy-metadata tokenizers \
             --copy-metadata huggingface-hub \
             --noconfirm \
-            guardrails-engine/main.py
+            "${GITHUB_WORKSPACE}/guardrails-engine/main.py"
           cp "${BUILD_ROOT}/dist/guardrails-engine" "hive-gui/manager/binaries/guardrails-engine-${{ matrix.target_triple }}"
           chmod +x "hive-gui/manager/binaries/guardrails-engine-${{ matrix.target_triple }}"
           rm -rf "${BUILD_ROOT}/guardrails-venv" "${BUILD_ROOT}/work-guardrails"
 
-          # 2. Build laya-engine single-file sidecar (CPU-only PyTorch on Linux to avoid 4GB CUDA bloat)
+          # 2. Build laya-engine single-file sidecar (CPU-only PyTorch on Linux; torch 2.2.2+numpy<2 on Intel macOS)
           uv venv --python 3.12 "${BUILD_ROOT}/laya-venv"
           if [[ "${{ matrix.platform }}" == linux-* ]]; then
             uv pip install --python "${BUILD_ROOT}/laya-venv/bin/python" \
               --index-url https://download.pytorch.org/whl/cpu torch
+            uv pip install --python "${BUILD_ROOT}/laya-venv/bin/python" \
+              -r "${GITHUB_WORKSPACE}/laya-engine/requirements.txt" pyinstaller
+          elif [[ "${{ matrix.platform }}" == "macos-x64" ]]; then
+            uv pip install --python "${BUILD_ROOT}/laya-venv/bin/python" \
+              "torch==2.2.2" "numpy<2" -r "${GITHUB_WORKSPACE}/laya-engine/requirements.txt" pyinstaller
           else
-            uv pip install --python "${BUILD_ROOT}/laya-venv/bin/python" torch
+            uv pip install --python "${BUILD_ROOT}/laya-venv/bin/python" \
+              torch -r "${GITHUB_WORKSPACE}/laya-engine/requirements.txt" pyinstaller
           fi
-          uv pip install --python "${BUILD_ROOT}/laya-venv/bin/python" \
-            -r laya-engine/requirements.txt pyinstaller
           "${BUILD_ROOT}/laya-venv/bin/pyinstaller" \
             --onefile \
             --name laya-engine \
-            --paths laya-engine \
+            --paths "${GITHUB_WORKSPACE}/laya-engine" \
             --distpath "${BUILD_ROOT}/dist" \
             --workpath "${BUILD_ROOT}/work-laya" \
             --specpath "${BUILD_ROOT}/spec" \
@@ -277,7 +281,7 @@ jobs:
             --copy-metadata laya \
             --copy-metadata kernels \
             --noconfirm \
-            laya-engine/service.py
+            "${GITHUB_WORKSPACE}/laya-engine/service.py"
           cp "${BUILD_ROOT}/dist/laya-engine" "hive-gui/manager/binaries/laya-engine-${{ matrix.target_triple }}"
           chmod +x "hive-gui/manager/binaries/laya-engine-${{ matrix.target_triple }}"
           rm -rf "${BUILD_ROOT}"
@@ -320,11 +324,11 @@ jobs:
           & "$gVenv\Scripts\pyinstaller.exe" `
             --onefile `
             --name guardrails-engine `
-            --paths guardrails-engine\src `
+            --paths "$env:GITHUB_WORKSPACE\guardrails-engine\src" `
             --distpath "$buildRoot\dist" `
             --workpath "$buildRoot\work-guardrails" `
             --specpath "$buildRoot\spec" `
-            --add-data "guardrails-engine\config;config" `
+            --add-data "$env:GITHUB_WORKSPACE\guardrails-engine\config;config" `
             --hidden-import guardrails_engine `
             --hidden-import guardrails_engine.api `
             --hidden-import guardrails_engine.core.engine `
@@ -351,7 +355,7 @@ jobs:
             --copy-metadata tokenizers `
             --copy-metadata huggingface-hub `
             --noconfirm `
-            guardrails-engine\main.py
+            "$env:GITHUB_WORKSPACE\guardrails-engine\main.py"
           Copy-Item -Force "$buildRoot\dist\guardrails-engine.exe" "hive-gui\manager\binaries\guardrails-engine-${{ matrix.target_triple }}.exe"
           Remove-Item -Recurse -Force $gVenv, "$buildRoot\work-guardrails"
 
@@ -359,11 +363,11 @@ jobs:
           $lVenv = Join-Path $buildRoot "laya-venv"
           uv venv --python 3.12 $lVenv
           uv pip install --python "$lVenv\Scripts\python.exe" --index-url https://download.pytorch.org/whl/cpu torch
-          uv pip install --python "$lVenv\Scripts\python.exe" -r laya-engine\requirements.txt pyinstaller
+          uv pip install --python "$lVenv\Scripts\python.exe" -r "$env:GITHUB_WORKSPACE\laya-engine\requirements.txt" pyinstaller
           & "$lVenv\Scripts\pyinstaller.exe" `
             --onefile `
             --name laya-engine `
-            --paths laya-engine `
+            --paths "$env:GITHUB_WORKSPACE\laya-engine" `
             --distpath "$buildRoot\dist" `
             --workpath "$buildRoot\work-laya" `
             --specpath "$buildRoot\spec" `
@@ -389,7 +393,7 @@ jobs:
             --copy-metadata laya `
             --copy-metadata kernels `
             --noconfirm `
-            laya-engine\service.py
+            "$env:GITHUB_WORKSPACE\laya-engine\service.py"
           Copy-Item -Force "$buildRoot\dist\laya-engine.exe" "hive-gui\manager\binaries\laya-engine-${{ matrix.target_triple }}.exe"
           Remove-Item -Recurse -Force $buildRoot
 
