@@ -80,3 +80,16 @@ if [ -n "${LAYA_BIN:-}" ] && [ -f "${LAYA_BIN}" ]; then
   chmod +x "${HIVE_GUI_DIR}/manager/binaries/laya-engine-${TRIPLE}${EXT}"
   echo "Bundled laya-engine binary -> manager/binaries/laya-engine-${TRIPLE}${EXT}"
 fi
+
+# Build or copy native Rust research-api sidecar
+RESEARCH_SRC="${RESEARCH_API_BIN:-}"
+if [ -z "${RESEARCH_SRC}" ] && [ -f "${REPO_ROOT}/research-api/Cargo.toml" ]; then
+  echo "Building research-api sidecar (release)..."
+  cargo build --release --manifest-path "${REPO_ROOT}/research-api/Cargo.toml"
+  RESEARCH_SRC="${REPO_ROOT}/research-api/target/release/hive-research-service${EXT}"
+fi
+if [ -n "${RESEARCH_SRC}" ] && [ -f "${RESEARCH_SRC}" ]; then
+  cp "${RESEARCH_SRC}" "${HIVE_GUI_DIR}/manager/binaries/research-api-${TRIPLE}${EXT}"
+  chmod +x "${HIVE_GUI_DIR}/manager/binaries/research-api-${TRIPLE}${EXT}"
+  echo "Bundled research-api binary -> manager/binaries/research-api-${TRIPLE}${EXT}"
+fi

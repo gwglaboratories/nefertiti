@@ -18,6 +18,7 @@ on:
       - "hive-gui/**"
       - "guardrails-engine/**"
       - "laya-engine/**"
+      - "research-api/**"
       - ".github/workflows/build-hive-gui.yml"
     tags:
       - "hive-gui-v*"
@@ -26,6 +27,7 @@ on:
       - "hive-gui/**"
       - "guardrails-engine/**"
       - "laya-engine/**"
+      - "research-api/**"
       - ".github/workflows/build-hive-gui.yml"
 
 permissions:
@@ -416,6 +418,27 @@ jobs:
           }
           Get-ChildItem "hive-gui\manager\binaries"
 
+      - name: Build & bundle Research API sidecar (Linux & macOS)
+        if: matrix.platform != 'windows-x64'
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo build --release --manifest-path research-api/Cargo.toml --target "${{ matrix.target_triple }}"
+          cp "research-api/target/${{ matrix.target_triple }}/release/hive-research-service" \
+             "hive-gui/manager/binaries/research-api-${{ matrix.target_triple }}"
+          chmod +x "hive-gui/manager/binaries/research-api-${{ matrix.target_triple }}"
+          ls -lh "hive-gui/manager/binaries/research-api-${{ matrix.target_triple }}"
+
+      - name: Build & bundle Research API sidecar (Windows)
+        if: matrix.platform == 'windows-x64'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          cargo build --release --manifest-path research-api\Cargo.toml --target "${{ matrix.target_triple }}"
+          $dest = "hive-gui\manager\binaries\research-api-${{ matrix.target_triple }}.exe"
+          Copy-Item -Force "research-api\target\${{ matrix.target_triple }}\release\hive-research-service.exe" $dest
+          Get-Item $dest
+
       - name: Run Rust unit tests (native host)
         working-directory: hive-gui/manager
         run: cargo test
@@ -577,7 +600,7 @@ jobs:
             - **macOS (Intel x64):** Download the `x64.dmg` installer (or `macos-x64.app.tar.gz`)
             - **Verification:** Checksums included in `SHA256SUMS.txt`
 
-            Includes bundled native sidecars (`routa`, `guardrails-engine` / NeMo Guardrails, and `laya-engine` with opt-in background Laya model download from GitHub Releases), Automated Cloud Plan Task Execution, Auditable Network Packet Monitor (`Ctrl+F` + scrollbar), Local Encrypted Credential Vault (with pre-built Subscription Product Key container), Offline-by-Default Chat, Kanban Board, and ML-KEM-768 Post-Quantum Paid Bridge.
+            Includes all 4 bundled native sidecars (`routa`, `guardrails-engine` / NeMo Guardrails, `laya-engine` with opt-in background model download, and `research-api` for opt-in Tier 2 / 2.5 Web Research), Automated Cloud Plan Task Execution, Advanced Chat Diagnostics, Auditable Network Packet Monitor (`Ctrl+F` + scrollbar), Local Encrypted Credential Vault (with pre-built Subscription Product Key container), Offline-by-Default Chat, Kanban Board, and ML-KEM-768 Post-Quantum Paid Bridge.
           draft: false
           prerelease: false
           make_latest: true

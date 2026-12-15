@@ -219,6 +219,7 @@ export interface LayaModelStatus {
 export interface LocalEnginesSnapshot {
   guardrails: EngineSidecarStatus;
   laya: EngineSidecarStatus;
+  research: EngineSidecarStatus;
   laya_model: LayaModelStatus;
 }
 
@@ -253,6 +254,34 @@ export interface LayaDiagnostic {
   error?: string | null;
 }
 
+export interface ResearchSource {
+  title: string;
+  url: string;
+  source: string;
+}
+
+export interface ResearchDiagnostic {
+  invoked: boolean;
+  mode: string;
+  tier: string;
+  sources_count: number;
+  sources: ResearchSource[];
+  search_time_ms: number;
+  error?: string | null;
+}
+
+export interface GuardrailDiagnostic {
+  status: string;
+  toxicity_score: number;
+  hallucination_score: number;
+  pii_detected: boolean;
+  flags: string[];
+  execution_time_ms: number;
+  retried: boolean;
+  refusal_reason?: string | null;
+  error?: string | null;
+}
+
 export interface ChatMessage {
   id: string;
   role: 'user' | 'assistant' | 'system' | string;
@@ -261,6 +290,8 @@ export interface ChatMessage {
   route: string;
   goal_proposal?: GoalConfirmationRequest | null;
   laya_diagnostic?: LayaDiagnostic | null;
+  research_diagnostic?: ResearchDiagnostic | null;
+  guardrail_diagnostic?: GuardrailDiagnostic | null;
 }
 
 export interface ChatReply {
@@ -281,6 +312,8 @@ export interface AppSettings {
   local_routa_binary: string;
   local_guardrails_url: string;
   local_laya_url: string;
+  local_research_url: string;
+  web_research_enabled: boolean;
   laya_model_release_url: string;
   laya_model_sha256: string;
   paid_plan_enabled: boolean;

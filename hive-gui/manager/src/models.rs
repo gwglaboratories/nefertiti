@@ -293,6 +293,7 @@ pub struct LayaModelStatus {
 pub struct LocalEnginesSnapshot {
     pub guardrails: EngineSidecarStatus,
     pub laya: EngineSidecarStatus,
+    pub research: EngineSidecarStatus,
     pub laya_model: LayaModelStatus,
 }
 
@@ -336,6 +337,43 @@ pub struct LayaDiagnostic {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ResearchSource {
+    pub title: String,
+    pub url: String,
+    pub source: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ResearchDiagnostic {
+    pub invoked: bool,
+    pub mode: String, // "scrape" | "research" | "skipped_offline" | "error"
+    pub tier: String,
+    pub sources_count: usize,
+    #[serde(default)]
+    pub sources: Vec<ResearchSource>,
+    pub search_time_ms: f64,
+    #[serde(default)]
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GuardrailDiagnostic {
+    pub status: String, // "PASSED" | "REFUSAL" | "RETRY_REFINEMENT" | "UNAVAILABLE"
+    pub toxicity_score: f64,
+    pub hallucination_score: f64,
+    pub pii_detected: bool,
+    #[serde(default)]
+    pub flags: Vec<String>,
+    pub execution_time_ms: f64,
+    #[serde(default)]
+    pub retried: bool,
+    #[serde(default)]
+    pub refusal_reason: Option<String>,
+    #[serde(default)]
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ChatMessage {
     pub id: String,
     pub role: String, // "user" | "assistant" | "system"
@@ -346,6 +384,10 @@ pub struct ChatMessage {
     pub goal_proposal: Option<GoalConfirmationRequest>,
     #[serde(default)]
     pub laya_diagnostic: Option<LayaDiagnostic>,
+    #[serde(default)]
+    pub research_diagnostic: Option<ResearchDiagnostic>,
+    #[serde(default)]
+    pub guardrail_diagnostic: Option<GuardrailDiagnostic>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -371,11 +413,15 @@ pub struct AppSettings {
     // Local Routa sidecar configuration
     pub local_routa_url: String,
     pub local_routa_binary: String,
-    // Bundled NeMo Guardrails & Laya Decision Engine sidecars (127.0.0.1 loopback)
+    // Bundled NeMo Guardrails, Laya Decision Engine & Research API sidecars (127.0.0.1 loopback)
     #[serde(default = "default_local_guardrails_url")]
     pub local_guardrails_url: String,
     #[serde(default = "default_local_laya_url")]
     pub local_laya_url: String,
+    #[serde(default = "default_local_research_url")]
+    pub local_research_url: String,
+    #[serde(default)]
+    pub web_research_enabled: bool,
     #[serde(default = "default_laya_model_release_url")]
     pub laya_model_release_url: String,
     #[serde(default)]
@@ -402,6 +448,10 @@ fn default_local_laya_url() -> String {
     "http://127.0.0.1:8088".to_string()
 }
 
+fn default_local_research_url() -> String {
+    "http://127.0.0.1:8180".to_string()
+}
+
 pub fn default_laya_model_release_url() -> String {
     "https://huggingface.co/convaiinnovations/laya".to_string()
 }
@@ -419,6 +469,8 @@ impl Default for AppSettings {
             local_routa_binary: String::new(),
             local_guardrails_url: default_local_guardrails_url(),
             local_laya_url: default_local_laya_url(),
+            local_research_url: default_local_research_url(),
+            web_research_enabled: false,
             laya_model_release_url: default_laya_model_release_url(),
             laya_model_sha256: String::new(),
             paid_plan_enabled: false,

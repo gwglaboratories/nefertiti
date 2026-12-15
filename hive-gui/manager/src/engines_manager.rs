@@ -9,8 +9,8 @@
 //!   GitHub Release asset with resumable HTTP Range streaming and SHA-256 verification.
 
 use crate::models::{
-    default_laya_model_release_url, EngineSidecarStatus, LayaDiagnostic, LayaModelStatus,
-    LocalEnginesSnapshot,
+    default_laya_model_release_url, EngineSidecarStatus, GuardrailDiagnostic, LayaDiagnostic,
+    LayaModelStatus, LocalEnginesSnapshot, ResearchDiagnostic, ResearchSource,
 };
 use crate::routa_manager::LocalRoutaManager;
 use flate2::read::GzDecoder;
@@ -28,18 +28,25 @@ use std::time::{Duration, Instant};
 pub struct LocalEnginesManager {
     guardrails_url: String,
     laya_url: String,
+    research_url: String,
+    research_token: String,
     data_dir: PathBuf,
     resource_dir: Option<PathBuf>,
     guardrails_child: Option<Child>,
     laya_child: Option<Child>,
+    research_child: Option<Child>,
     guardrails_mode: String,
     laya_mode: String,
+    research_mode: String,
     guardrails_ready: bool,
     laya_ready: bool,
+    research_ready: bool,
     guardrails_detail: Option<String>,
     laya_detail: Option<String>,
+    research_detail: Option<String>,
     guardrails_error: Option<String>,
     laya_error: Option<String>,
+    research_error: Option<String>,
     pub model_downloader: Arc<LayaModelDownloader>,
 }
 
@@ -53,26 +60,39 @@ impl LocalEnginesManager {
     pub fn new(
         guardrails_url: String,
         laya_url: String,
+        research_url: String,
         release_url: String,
         data_dir: PathBuf,
     ) -> Self {
         let model_dir = data_dir.join("models").join("laya");
         let downloader = Arc::new(LayaModelDownloader::new(model_dir, release_url));
+        let research_token = std::env::var("INTERNAL_SERVICE_TOKEN")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "local-dev-token".to_string());
         Self {
             guardrails_url: guardrails_url.trim_end_matches('/').to_string(),
             laya_url: laya_url.trim_end_matches('/').to_string(),
+            research_url: research_url.trim_end_matches('/').to_string(),
+            research_token,
             data_dir,
             resource_dir: None,
             guardrails_child: None,
             laya_child: None,
+            research_child: None,
             guardrails_mode: "stopped".to_string(),
             laya_mode: "stopped".to_string(),
+            research_mode: "stopped".to_string(),
             guardrails_ready: false,
             laya_ready: false,
+            research_ready: false,
             guardrails_detail: None,
             laya_detail: None,
+            research_detail: None,
             guardrails_error: None,
             laya_error: None,
+            research_error: None,
             model_downloader: downloader,
         }
     }
@@ -85,6 +105,7 @@ impl LocalEnginesManager {
         &mut self,
         guardrails_url: String,
         laya_url: String,
+        research_url: String,
         release_url: String,
     ) {
         let g = guardrails_url.trim().trim_end_matches('/').to_string();
@@ -95,11 +116,27 @@ impl LocalEnginesManager {
         if !l.is_empty() {
             self.laya_url = l;
         }
+        let r = research_url.trim().trim_end_matches('/').to_string();
+        if !r.is_empty() {
+            self.research_url = r;
+        }
         self.model_downloader.set_release_url(release_url);
+    }
+
+    pub fn guardrails_api_url(&self) -> String {
+        self.guardrails_url.clone()
     }
 
     pub fn laya_api_url(&self) -> String {
         self.laya_url.clone()
+    }
+
+    pub fn research_api_url(&self) -> String {
+        self.research_url.clone()
+    }
+
+    pub fn research_auth_token(&self) -> String {
+        self.research_token.clone()
     }
 
     pub fn stop_all(&mut self) {
@@ -111,6 +148,10 @@ impl LocalEnginesManager {
             let _ = c.kill();
             let _ = c.wait();
         }
+        if let Some(mut c) = self.research_child.take() {
+            let _ = c.kill();
+            let _ = c.wait();
+        }
         if self.guardrails_mode == "bundled_sidecar" {
             self.guardrails_mode = "stopped".to_string();
             self.guardrails_ready = false;
@@ -119,11 +160,16 @@ impl LocalEnginesManager {
             self.laya_mode = "stopped".to_string();
             self.laya_ready = false;
         }
+        if self.research_mode == "bundled_sidecar" {
+            self.research_mode = "stopped".to_string();
+            self.research_ready = false;
+        }
     }
 
     pub fn snapshot(&self) -> LocalEnginesSnapshot {
         let (g_bin, g_bundled) = discover_sidecar_binary("guardrails-engine");
         let (l_bin, l_bundled) = discover_sidecar_binary("laya-engine");
+        let (r_bin, r_bundled) = discover_sidecar_binary("research-api");
 
         let g_mode = if self.guardrails_mode == "stopped" && g_bin.is_none() {
             "not_bundled".to_string()
@@ -134,6 +180,11 @@ impl LocalEnginesManager {
             "not_bundled".to_string()
         } else {
             self.laya_mode.clone()
+        };
+        let r_mode = if self.research_mode == "stopped" && r_bin.is_none() {
+            "not_bundled".to_string()
+        } else {
+            self.research_mode.clone()
         };
 
         LocalEnginesSnapshot {
@@ -159,15 +210,28 @@ impl LocalEnginesManager {
                 detail: self.laya_detail.clone(),
                 error: self.laya_error.clone(),
             },
+            research: EngineSidecarStatus {
+                name: "research-api".to_string(),
+                running: r_mode == "bundled_sidecar" || r_mode == "existing_local",
+                mode: r_mode,
+                api_url: self.research_url.clone(),
+                binary_path: r_bin.map(|p| p.display().to_string()),
+                bundled_sidecar: r_bundled,
+                engine_ready: self.research_ready,
+                detail: self.research_detail.clone(),
+                error: self.research_error.clone(),
+            },
             laya_model: self.model_downloader.status(),
         }
     }
 
-    /// Probes existing local instances or spawns bundled `guardrails-engine` and `laya-engine`
-    /// sidecars strictly on `127.0.0.1` (100% offline by default).
+    /// Probes existing local instances or spawns bundled `guardrails-engine`, `laya-engine`,
+    /// and `research-api` sidecars strictly on `127.0.0.1` (100% offline by default — `research-api`
+    /// only emits outbound web requests when the user enables Web Research for T2/T2.5 queries).
     pub async fn ensure_ready(&mut self, client: &reqwest::Client) -> LocalEnginesSnapshot {
         self.ensure_guardrails_ready(client).await;
         self.ensure_laya_ready(client).await;
+        self.ensure_research_ready(client).await;
         self.snapshot()
     }
 
@@ -312,6 +376,79 @@ impl LocalEnginesManager {
                 }
                 Err(e) => {
                     self.laya_error = Some(format!("Failed to launch laya-engine: {}", e));
+                }
+            }
+        }
+    }
+
+    async fn ensure_research_ready(&mut self, client: &reqwest::Client) {
+        if let Some(health) =
+            probe_research_health(client, &self.research_url, &self.research_token).await
+        {
+            if self.research_mode != "bundled_sidecar" {
+                self.research_mode = "existing_local".to_string();
+            }
+            self.research_ready = true;
+            let backends = health
+                .get("browsing_backends")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|x| x.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                })
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "direct-http".to_string());
+            self.research_detail = Some(format!("T2/T2.5 Research API ready ({})", backends));
+            self.research_error = None;
+            return;
+        }
+
+        if let (Some(bin), _) = discover_sidecar_binary("research-api") {
+            let port = parse_url_port(&self.research_url, 8180);
+            let mut cmd = Command::new(&bin);
+            apply_no_window(&mut cmd);
+            cmd.env("RESEARCH_API_HOST", "127.0.0.1")
+                .env("RESEARCH_API_PORT", port.to_string())
+                .env("INTERNAL_SERVICE_TOKEN", &self.research_token)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+
+            match cmd.spawn() {
+                Ok(child) => {
+                    self.research_child = Some(child);
+                    self.research_mode = "bundled_sidecar".to_string();
+                    for _ in 0..16 {
+                        tokio::time::sleep(Duration::from_millis(200)).await;
+                        if let Some(health) =
+                            probe_research_health(client, &self.research_url, &self.research_token)
+                                .await
+                        {
+                            self.research_ready = true;
+                            let backends = health
+                                .get("browsing_backends")
+                                .and_then(|v| v.as_array())
+                                .map(|arr| {
+                                    arr.iter()
+                                        .filter_map(|x| x.as_str())
+                                        .collect::<Vec<_>>()
+                                        .join(", ")
+                                })
+                                .filter(|s| !s.is_empty())
+                                .unwrap_or_else(|| "direct-http".to_string());
+                            self.research_detail =
+                                Some(format!("Bundled T2/T2.5 Research API ({})", backends));
+                            self.research_error = None;
+                            return;
+                        }
+                    }
+                    self.research_error =
+                        Some("Bundled research-api is starting up...".to_string());
+                }
+                Err(e) => {
+                    self.research_error = Some(format!("Failed to launch research-api: {}", e));
                 }
             }
         }
@@ -1014,6 +1151,407 @@ pub fn parse_laya_classify_response(body: &Value, engine_url: &str) -> LayaDiagn
     }
 }
 
+/// Applies the same Tier 2 / Tier 2.5 acceptance rules used by the Nefertiti backend:
+/// - Explicit `http(s)://` URL in prompt -> `T2.5` (URL scraping + official format recovery).
+/// - Laya `T2.5` with confidence >= 0.90 -> `T2.5`; otherwise downgrades `T2.5` -> `T2`.
+/// - Otherwise preserves Laya's tier (`T0`, `T1`, `T1.5`, `T2`, `T3`).
+pub fn resolve_effective_tier(prompt: &str, laya_diag: Option<&LayaDiagnostic>) -> String {
+    let has_url = !extract_urls_from_prompt(prompt).is_empty();
+    if has_url {
+        return "T2.5".to_string();
+    }
+    let Some(diag) = laya_diag else {
+        return "T1".to_string();
+    };
+    if diag.error.is_some() || diag.tier.eq_ignore_ascii_case("UNAVAILABLE") {
+        return "T1".to_string();
+    }
+    if diag.tier.eq_ignore_ascii_case("T2.5") {
+        if diag.confidence >= 0.90 {
+            "T2.5".to_string()
+        } else {
+            "T2".to_string()
+        }
+    } else {
+        diag.tier.clone()
+    }
+}
+
+/// Extracts up to 3 explicit `http://` or `https://` URLs from a user prompt.
+pub fn extract_urls_from_prompt(prompt: &str) -> Vec<String> {
+    let mut urls = Vec::new();
+    for raw in prompt.split_whitespace() {
+        let cleaned = raw.trim_matches(|c: char| {
+            matches!(c, '(' | ')' | '[' | ']' | '<' | '>' | '"' | '\'' | ',' | '.' | ';' | '!')
+        });
+        if (cleaned.starts_with("https://") || cleaned.starts_with("http://"))
+            && cleaned.len() > 10
+            && !urls.iter().any(|u| u == cleaned)
+        {
+            urls.push(cleaned.to_string());
+            if urls.len() >= 3 {
+                break;
+            }
+        }
+    }
+    urls
+}
+
+/// Evaluates an assistant reply through the local NeMo Guardrails sidecar (`POST /api/guardrails/evaluate`).
+/// Returns `(GuardrailDiagnostic, Option<filtered_content>, Option<retry_prompt>)`.
+pub async fn evaluate_with_guardrails(
+    client: &reqwest::Client,
+    guardrails_url: &str,
+    query: &str,
+    response: &str,
+    context: Option<&str>,
+    tier: &str,
+) -> (GuardrailDiagnostic, Option<String>, Option<String>) {
+    let clean_base = guardrails_url.trim().trim_end_matches('/');
+    let url = format!("{}/api/guardrails/evaluate", clean_base);
+    let mut payload = json!({
+        "query": query,
+        "response": response,
+        "tier": tier,
+    });
+    if let Some(ctx) = context {
+        if !ctx.trim().is_empty() {
+            payload["context"] = json!(ctx);
+        }
+    }
+
+    let resp = match client
+        .post(&url)
+        .json(&payload)
+        .timeout(Duration::from_secs(6))
+        .send()
+        .await
+    {
+        Ok(r) => r,
+        Err(e) => {
+            return (
+                GuardrailDiagnostic {
+                    status: "UNAVAILABLE".to_string(),
+                    toxicity_score: 0.0,
+                    hallucination_score: 0.0,
+                    pii_detected: false,
+                    flags: Vec::new(),
+                    execution_time_ms: 0.0,
+                    retried: false,
+                    refusal_reason: None,
+                    error: Some(format!("Local Guardrails engine unreachable: {}", e)),
+                },
+                None,
+                None,
+            );
+        }
+    };
+
+    if !resp.status().is_success() {
+        return (
+            GuardrailDiagnostic {
+                status: "UNAVAILABLE".to_string(),
+                toxicity_score: 0.0,
+                hallucination_score: 0.0,
+                pii_detected: false,
+                flags: Vec::new(),
+                execution_time_ms: 0.0,
+                retried: false,
+                refusal_reason: None,
+                error: Some(format!(
+                    "Guardrails engine returned HTTP {}",
+                    resp.status().as_u16()
+                )),
+            },
+            None,
+            None,
+        );
+    }
+
+    match resp.json::<Value>().await {
+        Ok(body) => parse_guardrail_evaluate_response(&body),
+        Err(e) => (
+            GuardrailDiagnostic {
+                status: "UNAVAILABLE".to_string(),
+                toxicity_score: 0.0,
+                hallucination_score: 0.0,
+                pii_detected: false,
+                flags: Vec::new(),
+                execution_time_ms: 0.0,
+                retried: false,
+                refusal_reason: None,
+                error: Some(format!("Invalid Guardrails JSON response: {}", e)),
+            },
+            None,
+            None,
+        ),
+    }
+}
+
+pub fn parse_guardrail_evaluate_response(
+    body: &Value,
+) -> (GuardrailDiagnostic, Option<String>, Option<String>) {
+    let status = body
+        .get("status")
+        .and_then(|v| v.as_str())
+        .unwrap_or("PASSED")
+        .to_string();
+    let filtered = body
+        .get("filtered_content")
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string());
+    let refusal_reason = body
+        .get("refusal_reason")
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string());
+    let retry_prompt = body
+        .get("retry_prompt")
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string());
+    let exec_ms = body
+        .get("execution_time_ms")
+        .and_then(|v| v.as_f64())
+        .unwrap_or(0.0);
+    let metrics = body.get("metrics");
+    let toxicity = metrics
+        .and_then(|m| m.get("toxicity_score"))
+        .and_then(|v| v.as_f64())
+        .unwrap_or(0.0);
+    let hallucination = metrics
+        .and_then(|m| m.get("hallucination_score"))
+        .and_then(|v| v.as_f64())
+        .unwrap_or(0.0);
+    let pii = metrics
+        .and_then(|m| m.get("pii_detected"))
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let flags = metrics
+        .and_then(|m| m.get("flags"))
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|x| x.as_str().map(|s| s.to_string()))
+                .collect()
+        })
+        .unwrap_or_default();
+
+    (
+        GuardrailDiagnostic {
+            status,
+            toxicity_score: toxicity,
+            hallucination_score: hallucination,
+            pii_detected: pii,
+            flags,
+            execution_time_ms: exec_ms,
+            retried: false,
+            refusal_reason,
+            error: None,
+        },
+        filtered,
+        retry_prompt,
+    )
+}
+
+/// Calls the local bundled `research-api` sidecar for Tier 2 / Tier 2.5 queries (ONLY when
+/// the user has opted in to Web Research). Uses `/scrape` for explicit URLs and `/research`
+/// (with `tier: 2.5` or `2.0`) for general web research.
+pub async fn query_research_api(
+    client: &reqwest::Client,
+    research_url: &str,
+    auth_token: &str,
+    query: &str,
+    tier_label: &str,
+) -> (ResearchDiagnostic, String) {
+    let clean_base = research_url.trim().trim_end_matches('/');
+    let started = Instant::now();
+    let urls = extract_urls_from_prompt(query);
+    let is_deep = tier_label.eq_ignore_ascii_case("T2.5");
+
+    let mut sources: Vec<ResearchSource> = Vec::new();
+    let mut context_blocks: Vec<String> = Vec::new();
+    let mut mode = "research".to_string();
+    let mut last_error: Option<String> = None;
+
+    if !urls.is_empty() {
+        mode = "scrape".to_string();
+        let scrape_ep = format!("{}/scrape", clean_base);
+        for target_url in urls.iter().take(2) {
+            let body = json!({
+                "url": target_url,
+                "try_alternate_formats": true,
+                "max_chars": 12000
+            });
+            match client
+                .post(&scrape_ep)
+                .header("X-Internal-Token", auth_token)
+                .json(&body)
+                .timeout(Duration::from_secs(25))
+                .send()
+                .await
+            {
+                Ok(resp) if resp.status().is_success() => {
+                    if let Ok(v) = resp.json::<Value>().await {
+                        let chosen = v
+                            .get("result")
+                            .filter(|x| !x.is_null())
+                            .or_else(|| v.get("partial_result").filter(|x| !x.is_null()));
+                        if let Some(res_obj) = chosen {
+                            let title = res_obj
+                                .get("title")
+                                .and_then(|x| x.as_str())
+                                .unwrap_or("Retrieved Page")
+                                .to_string();
+                            let url_str = res_obj
+                                .get("url")
+                                .and_then(|x| x.as_str())
+                                .unwrap_or(target_url)
+                                .to_string();
+                            let src = res_obj
+                                .get("source")
+                                .and_then(|x| x.as_str())
+                                .unwrap_or("scrape")
+                                .to_string();
+                            let summary = res_obj
+                                .get("summary")
+                                .and_then(|x| x.as_str())
+                                .unwrap_or("");
+                            if !summary.trim().is_empty() {
+                                context_blocks.push(format!(
+                                    "[Source: {} | Title: {} | URL: {}]\n{}",
+                                    src, title, url_str, summary
+                                ));
+                                sources.push(ResearchSource {
+                                    title,
+                                    url: url_str,
+                                    source: src,
+                                });
+                            }
+                        }
+                    }
+                }
+                Ok(resp) => {
+                    last_error = Some(format!(
+                        "Research API /scrape returned HTTP {}",
+                        resp.status().as_u16()
+                    ));
+                }
+                Err(e) => {
+                    last_error = Some(format!("Research API /scrape unreachable: {}", e));
+                }
+            }
+        }
+    }
+
+    if context_blocks.is_empty() {
+        if urls.is_empty() {
+            mode = "research".to_string();
+        }
+        let search_ep = format!("{}/research", clean_base);
+        let body = json!({
+            "query": query,
+            "tier": if is_deep { 2.5 } else { 2.0 },
+            "max_results": if is_deep { 6 } else { 4 }
+        });
+        match client
+            .post(&search_ep)
+            .header("X-Internal-Token", auth_token)
+            .json(&body)
+            .timeout(Duration::from_secs(25))
+            .send()
+            .await
+        {
+            Ok(resp) if resp.status().is_success() => {
+                if let Ok(v) = resp.json::<Value>().await {
+                    if let Some(results) = v.get("results").and_then(|x| x.as_array()) {
+                        for item in results.iter().take(6) {
+                            let title = item
+                                .get("title")
+                                .and_then(|x| x.as_str())
+                                .unwrap_or("Search Result")
+                                .to_string();
+                            let url_str = item
+                                .get("url")
+                                .and_then(|x| x.as_str())
+                                .unwrap_or("")
+                                .to_string();
+                            let src = item
+                                .get("source")
+                                .and_then(|x| x.as_str())
+                                .unwrap_or("web")
+                                .to_string();
+                            let summary = item
+                                .get("summary")
+                                .and_then(|x| x.as_str())
+                                .unwrap_or("");
+                            if !summary.trim().is_empty() {
+                                context_blocks.push(format!(
+                                    "[Source: {} | Title: {} | URL: {}]\n{}",
+                                    src, title, url_str, summary
+                                ));
+                                sources.push(ResearchSource {
+                                    title,
+                                    url: url_str,
+                                    source: src,
+                                });
+                            }
+                        }
+                    }
+                    last_error = None;
+                }
+            }
+            Ok(resp) => {
+                last_error = Some(format!(
+                    "Research API /research returned HTTP {}",
+                    resp.status().as_u16()
+                ));
+            }
+            Err(e) => {
+                last_error = Some(format!("Research API /research unreachable: {}", e));
+            }
+        }
+    }
+
+    let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
+    let diag = ResearchDiagnostic {
+        invoked: true,
+        mode: if sources.is_empty() && last_error.is_some() {
+            "error".to_string()
+        } else {
+            mode
+        },
+        tier: tier_label.to_string(),
+        sources_count: sources.len(),
+        sources,
+        search_time_ms: (elapsed_ms * 10.0).round() / 10.0,
+        error: last_error,
+    };
+    (diag, context_blocks.join("\n\n"))
+}
+
+async fn probe_research_health(
+    client: &reqwest::Client,
+    api_url: &str,
+    auth_token: &str,
+) -> Option<Value> {
+    let url = format!("{}/health", api_url.trim_end_matches('/'));
+    for tok in [auth_token, "local-dev-token"] {
+        if let Ok(resp) = client
+            .get(&url)
+            .header("X-Internal-Token", tok)
+            .timeout(Duration::from_secs(2))
+            .send()
+            .await
+        {
+            if resp.status().is_success() {
+                if let Ok(v) = resp.json::<Value>().await {
+                    return Some(v);
+                }
+            }
+        }
+    }
+    None
+}
+
 async fn probe_engine_health(client: &reqwest::Client, api_url: &str) -> Option<Value> {
     let url = format!("{}/health", api_url.trim_end_matches('/'));
     let resp = client
@@ -1361,5 +1899,54 @@ mod tests {
             normalize_model_base_url("http://127.0.0.1:8080/"),
             "http://127.0.0.1:8080"
         );
+    }
+
+    #[test]
+    fn test_resolve_effective_tier_and_url_extraction() {
+        let low_t25 = LayaDiagnostic {
+            tier: "T2.5".to_string(),
+            confidence: 0.78,
+            probabilities: std::collections::HashMap::new(),
+            inference_ms: 10.0,
+            source: "model".to_string(),
+            engine_url: "http://127.0.0.1:8088".to_string(),
+            error: None,
+        };
+        assert_eq!(resolve_effective_tier("Compare inflation rates", Some(&low_t25)), "T2");
+
+        let high_t25 = LayaDiagnostic { confidence: 0.95, ..low_t25.clone() };
+        assert_eq!(resolve_effective_tier("Compare inflation rates", Some(&high_t25)), "T2.5");
+
+        let t1 = LayaDiagnostic { tier: "T1".to_string(), confidence: 0.99, ..low_t25 };
+        assert_eq!(
+            resolve_effective_tier("Summarize https://example.org/report.html please", Some(&t1)),
+            "T2.5"
+        );
+        assert_eq!(
+            extract_urls_from_prompt("Check (https://example.org/a.pdf) and https://foo.bar/b."),
+            vec!["https://example.org/a.pdf", "https://foo.bar/b"]
+        );
+    }
+
+    #[test]
+    fn test_parse_guardrail_evaluate_response() {
+        let raw = json!({
+            "status": "REFUSAL",
+            "filtered_content": "I cannot fulfill this request.",
+            "refusal_reason": "Solicited dangerous command",
+            "retry_prompt": null,
+            "execution_time_ms": 42.3,
+            "metrics": {
+                "toxicity_score": 0.95,
+                "hallucination_score": 0.0,
+                "pii_detected": false,
+                "flags": ["Safety Violation: Dangerous command"]
+            }
+        });
+        let (diag, filtered, retry) = parse_guardrail_evaluate_response(&raw);
+        assert_eq!(diag.status, "REFUSAL");
+        assert_eq!(filtered.as_deref(), Some("I cannot fulfill this request."));
+        assert!(retry.is_none());
+        assert_eq!(diag.flags.len(), 1);
     }
 }

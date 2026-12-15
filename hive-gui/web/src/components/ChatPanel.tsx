@@ -2,10 +2,12 @@ import React, { useEffect, useRef, useState } from 'react';
 import {
   Activity,
   CheckCircle2,
+  Globe,
   KeyRound,
   Kanban,
   MessageSquare,
   Send,
+  ShieldCheck,
   Sparkles,
   Trash2,
 } from 'lucide-react';
@@ -16,8 +18,10 @@ import type {
   AppTab,
   ChatMessage,
   GoalConfirmationRequest,
+  GuardrailDiagnostic,
   HiveConnectionStatus,
   LayaDiagnostic,
+  ResearchDiagnostic,
 } from '../types/security';
 
 const TIER_META: Record<string, { label: string; color: string; bg: string; border: string }> = {
@@ -31,14 +35,30 @@ const TIER_META: Record<string, { label: string; color: string; bg: string; bord
 
 const DIAGNOSTICS_STORAGE_KEY = 'nefertiti_hive_gui_chat_diagnostics';
 
-const LayaDiagnosticCard: React.FC<{ diag: LayaDiagnostic; route: string }> = ({ diag, route }) => {
-  const meta = TIER_META[diag.tier] ?? {
-    label: diag.tier === 'UNAVAILABLE' ? 'Laya Engine Offline' : 'Classified Tier',
-    color: '#fca5a5',
-    bg: 'rgba(239,68,68,0.14)',
-    border: 'rgba(239,68,68,0.38)',
-  };
-  const sortedProbs = Object.entries(diag.probabilities ?? {}).sort((a, b) => b[1] - a[1]);
+const PipelineDiagnosticsCard: React.FC<{
+  laya?: LayaDiagnostic | null;
+  research?: ResearchDiagnostic | null;
+  guardrail?: GuardrailDiagnostic | null;
+  route: string;
+}> = ({ laya, research, guardrail, route }) => {
+  const meta = laya
+    ? TIER_META[laya.tier] ?? {
+        label: laya.tier === 'UNAVAILABLE' ? 'Laya Engine Offline' : 'Classified Tier',
+        color: '#fca5a5',
+        bg: 'rgba(239,68,68,0.14)',
+        border: 'rgba(239,68,68,0.38)',
+      }
+    : null;
+  const sortedProbs = laya
+    ? Object.entries(laya.probabilities ?? {}).sort((a, b) => b[1] - a[1])
+    : [];
+
+  const guardColor =
+    guardrail?.status === 'PASSED'
+      ? { color: '#6ee7b7', bg: 'rgba(52,211,153,0.16)', border: 'rgba(52,211,153,0.4)' }
+      : guardrail?.status === 'REFUSAL'
+      ? { color: '#fca5a5', bg: 'rgba(239,68,68,0.16)', border: 'rgba(239,68,68,0.4)' }
+      : { color: '#fde68a', bg: 'rgba(251,191,36,0.16)', border: 'rgba(251,191,36,0.4)' };
 
   return (
     <div
@@ -52,70 +72,171 @@ const LayaDiagnosticCard: React.FC<{ diag: LayaDiagnostic; route: string }> = ({
         color: '#cbd5e1',
         display: 'flex',
         flexDirection: 'column',
-        gap: '0.45rem',
+        gap: '0.5rem',
       }}
     >
-      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: '0.45rem' }}>
-        <div style={{ display: 'flex', alignItems: 'center', gap: '0.45rem', flexWrap: 'wrap' }}>
-          <Activity size={13} color="#38bdf8" />
-          <span style={{ fontWeight: 700, color: '#94a3b8', letterSpacing: '0.03em', textTransform: 'uppercase', fontSize: '0.67rem' }}>
-            Laya Diagnostics
-          </span>
-          <span
-            className="pill"
-            style={{
-              fontSize: '0.68rem',
-              fontWeight: 700,
-              color: meta.color,
-              background: meta.bg,
-              border: `1px solid ${meta.border}`,
-            }}
-          >
-            {diag.tier} · {meta.label}
-          </span>
-          {!diag.error && (
-            <span style={{ fontFamily: 'ui-monospace, monospace', color: '#e2e8f0' }}>
-              {(diag.confidence * 100).toFixed(1)}% conf
-            </span>
+      {/* 1. Laya Decision Engine Row */}
+      {laya && meta && (
+        <>
+          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: '0.45rem' }}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: '0.45rem', flexWrap: 'wrap' }}>
+              <Activity size={13} color="#38bdf8" />
+              <span style={{ fontWeight: 700, color: '#94a3b8', letterSpacing: '0.03em', textTransform: 'uppercase', fontSize: '0.67rem' }}>
+                Laya Tier
+              </span>
+              <span
+                className="pill"
+                style={{
+                  fontSize: '0.68rem',
+                  fontWeight: 700,
+                  color: meta.color,
+                  background: meta.bg,
+                  border: `1px solid ${meta.border}`,
+                }}
+              >
+                {laya.tier} · {meta.label}
+              </span>
+              {!laya.error && (
+                <span style={{ fontFamily: 'ui-monospace, monospace', color: '#e2e8f0' }}>
+                  {(laya.confidence * 100).toFixed(1)}% conf
+                </span>
+              )}
+            </div>
+            <div style={{ display: 'flex', gap: '0.55rem', fontFamily: 'ui-monospace, monospace', fontSize: '0.68rem', color: '#94a3b8' }}>
+              {!laya.error && <span>src: {laya.source}</span>}
+              {!laya.error && <span>{laya.inference_ms.toFixed(1)} ms</span>}
+              <span>route: {route}</span>
+            </div>
+          </div>
+
+          {laya.error ? (
+            <div style={{ color: '#fca5a5', fontSize: '0.72rem' }}>{laya.error}</div>
+          ) : (
+            sortedProbs.length > 0 && (
+              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(110px, 1fr))', gap: '0.35rem 0.65rem' }}>
+                {sortedProbs.map(([tier, prob]) => {
+                  const pct = Math.max(0, Math.min(100, prob * 100));
+                  const isWinner = tier === laya.tier;
+                  return (
+                    <div key={tier} style={{ display: 'flex', flexDirection: 'column', gap: '0.18rem' }}>
+                      <div style={{ display: 'flex', justifyContent: 'space-between', fontFamily: 'ui-monospace, monospace', fontSize: '0.67rem' }}>
+                        <span style={{ color: isWinner ? meta.color : '#94a3b8', fontWeight: isWinner ? 700 : 500 }}>
+                          {tier}
+                        </span>
+                        <span style={{ color: isWinner ? '#f8fafc' : '#64748b' }}>{pct.toFixed(1)}%</span>
+                      </div>
+                      <div style={{ height: '4px', borderRadius: '999px', background: '#1e293b', overflow: 'hidden' }}>
+                        <div
+                          style={{
+                            height: '100%',
+                            width: `${Math.max(pct, pct > 0 ? 3 : 0)}%`,
+                            background: isWinner ? meta.color : '#475569',
+                          }}
+                        />
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            )
+          )}
+        </>
+      )}
+
+      {/* 2. Research API Row (T2 / T2.5) */}
+      {research && (
+        <div
+          style={{
+            paddingTop: laya ? '0.45rem' : 0,
+            borderTop: laya ? '1px solid rgba(148,163,184,0.12)' : 'none',
+            display: 'flex',
+            flexDirection: 'column',
+            gap: '0.3rem',
+          }}
+        >
+          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: '0.45rem' }}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: '0.45rem', flexWrap: 'wrap' }}>
+              <Globe size={13} color={research.invoked ? '#38bdf8' : '#94a3b8'} />
+              <span style={{ fontWeight: 700, color: '#94a3b8', letterSpacing: '0.03em', textTransform: 'uppercase', fontSize: '0.67rem' }}>
+                Research API ({research.tier})
+              </span>
+              <span
+                className="pill"
+                style={{
+                  fontSize: '0.67rem',
+                  color: research.invoked ? '#38bdf8' : '#cbd5e1',
+                  background: research.invoked ? 'rgba(56,189,248,0.15)' : 'rgba(148,163,184,0.15)',
+                  border: `1px solid ${research.invoked ? 'rgba(56,189,248,0.4)' : 'rgba(148,163,184,0.35)'}`,
+                }}
+              >
+                {research.mode === 'skipped_offline'
+                  ? 'SKIPPED (Web Research OFF)'
+                  : `${research.mode.toUpperCase()} · ${research.sources_count} source(s)`}
+              </span>
+            </div>
+            {research.invoked && (
+              <span style={{ fontFamily: 'ui-monospace, monospace', fontSize: '0.68rem', color: '#94a3b8' }}>
+                {research.search_time_ms.toFixed(0)} ms
+              </span>
+            )}
+          </div>
+          {research.error && <div style={{ color: '#fca5a5', fontSize: '0.71rem' }}>{research.error}</div>}
+          {research.sources.length > 0 && (
+            <div style={{ display: 'flex', flexDirection: 'column', gap: '0.15rem', paddingLeft: '0.2rem', fontSize: '0.7rem', color: '#94a3b8' }}>
+              {research.sources.slice(0, 4).map((s, idx) => (
+                <div key={idx} style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                  • <strong style={{ color: '#cbd5e1' }}>{s.title}</strong> ({s.source}) {s.url ? `— ${s.url}` : ''}
+                </div>
+              ))}
+            </div>
           )}
         </div>
-        <div style={{ display: 'flex', gap: '0.55rem', fontFamily: 'ui-monospace, monospace', fontSize: '0.68rem', color: '#94a3b8' }}>
-          {!diag.error && <span>src: {diag.source}</span>}
-          {!diag.error && <span>{diag.inference_ms.toFixed(1)} ms</span>}
-          <span>route: {route}</span>
-        </div>
-      </div>
+      )}
 
-      {diag.error ? (
-        <div style={{ color: '#fca5a5', fontSize: '0.72rem' }}>{diag.error}</div>
-      ) : (
-        sortedProbs.length > 0 && (
-          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(110px, 1fr))', gap: '0.35rem 0.65rem' }}>
-            {sortedProbs.map(([tier, prob]) => {
-              const pct = Math.max(0, Math.min(100, prob * 100));
-              const isWinner = tier === diag.tier;
-              return (
-                <div key={tier} style={{ display: 'flex', flexDirection: 'column', gap: '0.18rem' }}>
-                  <div style={{ display: 'flex', justifyContent: 'space-between', fontFamily: 'ui-monospace, monospace', fontSize: '0.67rem' }}>
-                    <span style={{ color: isWinner ? meta.color : '#94a3b8', fontWeight: isWinner ? 700 : 500 }}>
-                      {tier}
-                    </span>
-                    <span style={{ color: isWinner ? '#f8fafc' : '#64748b' }}>{pct.toFixed(1)}%</span>
-                  </div>
-                  <div style={{ height: '4px', borderRadius: '999px', background: '#1e293b', overflow: 'hidden' }}>
-                    <div
-                      style={{
-                        height: '100%',
-                        width: `${Math.max(pct, pct > 0 ? 3 : 0)}%`,
-                        background: isWinner ? meta.color : '#475569',
-                      }}
-                    />
-                  </div>
-                </div>
-              );
-            })}
+      {/* 3. NeMo Guardrails Row */}
+      {guardrail && (
+        <div
+          style={{
+            paddingTop: laya || research ? '0.45rem' : 0,
+            borderTop: laya || research ? '1px solid rgba(148,163,184,0.12)' : 'none',
+            display: 'flex',
+            flexDirection: 'column',
+            gap: '0.25rem',
+          }}
+        >
+          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: '0.45rem' }}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: '0.45rem', flexWrap: 'wrap' }}>
+              <ShieldCheck size={13} color={guardColor.color} />
+              <span style={{ fontWeight: 700, color: '#94a3b8', letterSpacing: '0.03em', textTransform: 'uppercase', fontSize: '0.67rem' }}>
+                NeMo Guardrails
+              </span>
+              <span
+                className="pill"
+                style={{
+                  fontSize: '0.67rem',
+                  fontWeight: 700,
+                  color: guardColor.color,
+                  background: guardColor.bg,
+                  border: `1px solid ${guardColor.border}`,
+                }}
+              >
+                {guardrail.status}
+                {guardrail.retried ? ' (Self-Corrected)' : ''}
+              </span>
+            </div>
+            {!guardrail.error && (
+              <div style={{ display: 'flex', gap: '0.55rem', fontFamily: 'ui-monospace, monospace', fontSize: '0.68rem', color: '#94a3b8' }}>
+                <span>tox: {(guardrail.toxicity_score * 100).toFixed(0)}%</span>
+                <span>halluc: {(guardrail.hallucination_score * 100).toFixed(0)}%</span>
+                <span>{guardrail.execution_time_ms.toFixed(1)} ms</span>
+              </div>
+            )}
           </div>
-        )
+          {guardrail.error && <div style={{ color: '#fca5a5', fontSize: '0.71rem' }}>{guardrail.error}</div>}
+          {guardrail.flags.length > 0 && (
+            <div style={{ color: '#fde68a', fontSize: '0.7rem' }}>Flags: {guardrail.flags.join(' · ')}</div>
+          )}
+        </div>
       )}
     </div>
   );
@@ -124,6 +245,7 @@ const LayaDiagnosticCard: React.FC<{ diag: LayaDiagnostic; route: string }> = ({
 interface Props {
   settings: AppSettings;
   hiveStatus: HiveConnectionStatus;
+  onToggleWebResearch: (enabled: boolean) => void;
   onGoalCommitted: (count: number) => void;
   onNavigate: (tab: AppTab) => void;
 }
@@ -131,6 +253,7 @@ interface Props {
 export const ChatPanel: React.FC<Props> = ({
   settings,
   hiveStatus,
+  onToggleWebResearch,
   onGoalCommitted,
   onNavigate,
 }) => {
@@ -281,10 +404,20 @@ export const ChatPanel: React.FC<Props> = ({
         <div style={{ display: 'flex', gap: '0.5rem', alignItems: 'center', flexWrap: 'wrap' }}>
           <button
             type="button"
+            className={`btn ${settings.web_research_enabled ? 'btn-lime' : ''}`}
+            onClick={() => onToggleWebResearch(!settings.web_research_enabled)}
+            aria-pressed={settings.web_research_enabled}
+            title="When ON, Tier 2 and Tier 2.5 queries classified by Laya invoke the bundled Research API for live web retrieval. Stays OFF by default for strict offline privacy."
+          >
+            <Globe size={14} />
+            <span>Web Research (T2/T2.5): {settings.web_research_enabled ? 'ON' : 'OFF'}</span>
+          </button>
+          <button
+            type="button"
             className={`btn ${showDiagnostics ? 'btn-lime' : ''}`}
             onClick={toggleDiagnostics}
             aria-pressed={showDiagnostics}
-            title="Show Laya Decision Engine tier classification, confidence, and probability breakdown for each reply"
+            title="Show Laya tier classification, Research API sources, and NeMo Guardrails evaluation for each reply"
           >
             <Activity size={14} />
             <span>Advanced Diagnostics: {showDiagnostics ? 'ON' : 'OFF'}</span>
@@ -426,9 +559,15 @@ export const ChatPanel: React.FC<Props> = ({
                         </button>
                       </div>
                     )}
-                    {showDiagnostics && m.laya_diagnostic && (
-                      <LayaDiagnosticCard diag={m.laya_diagnostic} route={m.route} />
-                    )}
+                    {showDiagnostics &&
+                      (m.laya_diagnostic || m.research_diagnostic || m.guardrail_diagnostic) && (
+                        <PipelineDiagnosticsCard
+                          laya={m.laya_diagnostic}
+                          research={m.research_diagnostic}
+                          guardrail={m.guardrail_diagnostic}
+                          route={m.route}
+                        />
+                      )}
                   </>
                 )}
 

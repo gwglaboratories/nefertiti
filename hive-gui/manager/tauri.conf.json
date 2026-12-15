@@ -30,7 +30,8 @@
     "externalBin": [
       "binaries/routa",
       "binaries/guardrails-engine",
-      "binaries/laya-engine"
+      "binaries/laya-engine",
+      "binaries/research-api"
     ],
     "resources": {
       "resources/routa-frontend": "routa-frontend",

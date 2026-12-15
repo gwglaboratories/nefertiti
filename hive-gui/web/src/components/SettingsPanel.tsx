@@ -28,6 +28,8 @@ export const SettingsPanel: React.FC<Props> = ({
   const [localRoutaBinary, setLocalRoutaBinary] = useState(settings.local_routa_binary);
   const [localGuardrailsUrl, setLocalGuardrailsUrl] = useState(settings.local_guardrails_url);
   const [localLayaUrl, setLocalLayaUrl] = useState(settings.local_laya_url);
+  const [localResearchUrl, setLocalResearchUrl] = useState(settings.local_research_url);
+  const [webResearchEnabled, setWebResearchEnabled] = useState(settings.web_research_enabled);
   const [layaModelReleaseUrl, setLayaModelReleaseUrl] = useState(settings.laya_model_release_url);
   const [layaModelSha256, setLayaModelSha256] = useState(settings.laya_model_sha256);
   const [offlineArchivePath, setOfflineArchivePath] = useState('');
@@ -47,6 +49,8 @@ export const SettingsPanel: React.FC<Props> = ({
     setLocalRoutaBinary(settings.local_routa_binary);
     setLocalGuardrailsUrl(settings.local_guardrails_url);
     setLocalLayaUrl(settings.local_laya_url);
+    setLocalResearchUrl(settings.local_research_url);
+    setWebResearchEnabled(settings.web_research_enabled);
     setLayaModelReleaseUrl(settings.laya_model_release_url);
     setLayaModelSha256(settings.laya_model_sha256);
     setHostedLlmModel(settings.hosted_llm_model);
@@ -75,6 +79,8 @@ export const SettingsPanel: React.FC<Props> = ({
         local_routa_binary: localRoutaBinary.trim(),
         local_guardrails_url: localGuardrailsUrl.trim() || 'http://127.0.0.1:8000',
         local_laya_url: localLayaUrl.trim() || 'http://127.0.0.1:8088',
+        local_research_url: localResearchUrl.trim() || 'http://127.0.0.1:8180',
+        web_research_enabled: webResearchEnabled,
         laya_model_release_url: layaModelReleaseUrl.trim(),
         laya_model_sha256: layaModelSha256.trim(),
         hosted_llm_model: hostedLlmModel.trim() || 'nefertiti-no-logs',
@@ -155,6 +161,10 @@ export const SettingsPanel: React.FC<Props> = ({
             <input type="text" value={localLayaUrl} onChange={(e) => setLocalLayaUrl(e.target.value)} />
           </label>
           <label style={{ display: 'flex', flexDirection: 'column', gap: '0.3rem', fontSize: '0.8rem', color: '#cbd5e1' }}>
+            <span>Local Research API Address (T2/T2.5)</span>
+            <input type="text" value={localResearchUrl} onChange={(e) => setLocalResearchUrl(e.target.value)} />
+          </label>
+          <label style={{ display: 'flex', flexDirection: 'column', gap: '0.3rem', fontSize: '0.8rem', color: '#cbd5e1' }}>
             <span>Cloud Plan AI Model</span>
             <input type="text" value={hostedLlmModel} onChange={(e) => setHostedLlmModel(e.target.value)} />
           </label>
@@ -162,6 +172,32 @@ export const SettingsPanel: React.FC<Props> = ({
             <span>Security Check Interval (seconds)</span>
             <input type="number" min={15} value={scanInterval} onChange={(e) => setScanInterval(Number(e.target.value))} />
           </label>
+        </div>
+
+        {/* Opt-In Web Research for Tier 2 / Tier 2.5 */}
+        <div
+          style={{
+            padding: '0.8rem 0.9rem',
+            borderRadius: '0.65rem',
+            background: '#0d111b',
+            border: '1px solid rgba(148,163,184,0.18)',
+            display: 'flex',
+            flexDirection: 'column',
+            gap: '0.35rem',
+          }}
+        >
+          <label style={{ display: 'flex', alignItems: 'center', gap: '0.55rem', cursor: 'pointer', fontSize: '0.83rem', color: '#f8fafc', fontWeight: 600 }}>
+            <input
+              type="checkbox"
+              checked={webResearchEnabled}
+              onChange={(e) => setWebResearchEnabled(e.target.checked)}
+              style={{ width: '16px', height: '16px', accentColor: '#c0fd12' }}
+            />
+            <span>Enable Web Research via bundled Research API for Tier 2 / Tier 2.5 queries</span>
+          </label>
+          <div style={{ fontSize: '0.75rem', color: '#94a3b8' }}>
+            Off by default to keep Nefertiti strictly offline. When enabled, prompts classified by Laya as T2 or T2.5 (or containing URLs) retrieve live grounded web sources via the local Research API sidecar.
+          </div>
         </div>
 
         {/* Bundled Laya AI Neural Model (Opt-In GitHub Release Download / Offline Archive Import) */}

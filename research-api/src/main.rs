@@ -2084,7 +2084,12 @@ async fn main() {
         .init();
 
     let port = load_research_port();
-    let addr = format!("0.0.0.0:{}", port);
+    let host = std::env::var("RESEARCH_API_HOST")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "0.0.0.0".to_string());
+    let addr = format!("{}:{}", host, port);
 
     let app = Router::new()
         .route("/health", get(handle_health))

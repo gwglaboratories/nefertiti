@@ -80,6 +80,8 @@ pub async fn route_chat_message(
             route: "hive_goal_confirm".to_string(),
             goal_proposal: Some(proposal.clone()),
             laya_diagnostic: None,
+            research_diagnostic: None,
+            guardrail_diagnostic: None,
         };
         return Ok(ChatReply {
             message: msg,
@@ -129,6 +131,8 @@ pub async fn route_chat_message(
             },
             goal_proposal: None,
             laya_diagnostic: None,
+            research_diagnostic: None,
+            guardrail_diagnostic: None,
         };
         return Ok(ChatReply {
             message: msg,
@@ -192,6 +196,8 @@ pub async fn route_chat_message(
                 route: "offline_local_llm".to_string(),
                 goal_proposal: None,
                 laya_diagnostic: None,
+                research_diagnostic: None,
+                guardrail_diagnostic: None,
             };
             Ok(ChatReply {
                 message: msg,
@@ -213,6 +219,8 @@ pub async fn route_chat_message(
                 route: "offline_local_llm".to_string(),
                 goal_proposal: None,
                 laya_diagnostic: None,
+                research_diagnostic: None,
+                guardrail_diagnostic: None,
             };
             Ok(ChatReply {
                 message: msg,

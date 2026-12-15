@@ -48,6 +48,8 @@ const DEFAULT_SETTINGS: AppSettings = {
   local_routa_binary: '',
   local_guardrails_url: 'http://127.0.0.1:8000',
   local_laya_url: 'http://127.0.0.1:8088',
+  local_research_url: 'http://127.0.0.1:8180',
+  web_research_enabled: false,
   laya_model_release_url: 'https://huggingface.co/convaiinnovations/laya',
   laya_model_sha256: '',
   paid_plan_enabled: false,
@@ -344,6 +346,22 @@ export const App: React.FC = () => {
     await Promise.all([runScan(), refreshNetwork()]);
   };
 
+  const handleToggleWebResearch = async (enabled: boolean) => {
+    setError(null);
+    const next: AppSettings = { ...settings, web_research_enabled: enabled };
+    if (isTauriRuntime()) {
+      const saved = await SecurityBridge.updateSettings(next);
+      setSettings(saved);
+    } else {
+      setSettings(next);
+    }
+    setBanner(
+      enabled
+        ? 'Web Research enabled — Tier 2 / 2.5 chat queries will use the local Research API.'
+        : 'Web Research disabled — Tier 2 / 2.5 queries stay strictly offline.'
+    );
+  };
+
   const handleStartLayaDownload = async () => {
     setError(null);
     setBanner(null);
@@ -612,6 +630,7 @@ export const App: React.FC = () => {
           <ChatPanel
             settings={settings}
             hiveStatus={hiveStatus}
+            onToggleWebResearch={handleToggleWebResearch}
             onGoalCommitted={(count) =>
               setBanner(
                 hiveStatus.connected && hiveStatus.paid_plan_enabled && !hiveStatus.local_only_mode

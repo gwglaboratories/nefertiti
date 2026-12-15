@@ -275,6 +275,26 @@ export const OverviewPanel: React.FC<Props> = ({
             </span>
           </div>
         </div>
+
+        <div className="card" style={{ cursor: 'pointer' }} onClick={() => onNavigate('settings')}>
+          <div style={{ fontSize: '0.73rem', color: '#94a3b8', textTransform: 'uppercase' }}>
+            Research API (T2/T2.5)
+          </div>
+          <div
+            style={{
+              fontSize: '1.2rem',
+              fontWeight: 800,
+              marginTop: '0.45rem',
+              color: enginesStatus?.research?.running ? '#38bdf8' : '#94a3b8',
+            }}
+          >
+            {enginesStatus?.research?.running ? 'READY' : 'STANDBY'}
+          </div>
+          <div style={{ fontSize: '0.75rem', color: '#94a3b8', marginTop: '0.25rem', display: 'flex', alignItems: 'center', gap: '0.3rem' }}>
+            <Globe size={12} />
+            <span>{enginesStatus?.research?.detail ?? 'Opt-in web retrieval for T2 / T2.5'}</span>
+          </div>
+        </div>
       </div>
 
       {/* Opt-In Background Laya Neural Model Download Banner (Strictly Offline Until Clicked) */}

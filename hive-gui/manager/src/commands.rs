@@ -1,5 +1,8 @@
 use crate::chat_router::route_chat_message;
-use crate::engines_manager::{classify_with_laya, default_engines_data_dir, LocalEnginesManager};
+use crate::engines_manager::{
+    classify_with_laya, default_engines_data_dir, evaluate_with_guardrails, query_research_api,
+    resolve_effective_tier, LocalEnginesManager,
+};
 use crate::hive_bridge::{
     delegate_finding_to_hive, dispatch_card_to_fifo_queue, fetch_overview_from_hive, mark_synced,
     poll_fifo_job_status, request_anonymous_trial_key, send_final_result_email,
@@ -10,8 +13,9 @@ use crate::models::{
     AppSettings, ChatMessage, ChatReply, CloudJobUpdate, DelegateResult, FifoDispatchResult,
     GoalConfirmationRequest, HiveConnectionStatus, HostedMcpCapabilities, KanbanBoardSnapshot,
     KanbanCard, LayaModelStatus, LocalEnginesSnapshot, LocalFinding, NetworkSnapshot,
-    PacketBatchResponse, PacketCaptureStatus, PostureReport, PqTunnelStatus, RoutaStatus,
-    SubscriptionKeyStatus, SystemResourceMetrics, VaultEntryInput, VaultEntrySummary, VaultStatus,
+    PacketBatchResponse, PacketCaptureStatus, PostureReport, PqTunnelStatus, ResearchDiagnostic,
+    RoutaStatus, SubscriptionKeyStatus, SystemResourceMetrics, VaultEntryInput, VaultEntrySummary,
+    VaultStatus,
 };
 use crate::net_monitor::capture_network_snapshot;
 use crate::packet_monitor::{PacketCaptureEngine, DEFAULT_PACKET_BUFFER_CAPACITY};
@@ -128,6 +132,7 @@ impl ManagerState {
         let engines = LocalEnginesManager::new(
             default_settings.local_guardrails_url.clone(),
             default_settings.local_laya_url.clone(),
+            default_settings.local_research_url.clone(),
             default_settings.laya_model_release_url.clone(),
             default_engines_data_dir(),
         );
@@ -980,6 +985,33 @@ pub async fn poll_active_cloud_jobs_inner(state: &SharedManagerState) -> Vec<Clo
                                 .unwrap_or_else(|| result_text.clone())
                         };
 
+                        // Run synthesized final cloud output through local NeMo Guardrails when available
+                        let (guardrails_running, guardrails_url) = {
+                            let eng = state.engines.read().await;
+                            (eng.snapshot().guardrails.running, eng.guardrails_api_url())
+                        };
+                        let mut final_body_checked = final_body;
+                        let mut final_guardrail_diag = None;
+                        if guardrails_running {
+                            let (g_diag, filtered, _) = evaluate_with_guardrails(
+                                &state.http_client,
+                                &guardrails_url,
+                                &original_prompt,
+                                &final_body_checked,
+                                None,
+                                "T3",
+                            )
+                            .await;
+                            if g_diag.status == "REFUSAL" {
+                                if let Some(refusal) = filtered {
+                                    final_body_checked = refusal;
+                                }
+                            }
+                            if g_diag.error.is_none() {
+                                final_guardrail_diag = Some(g_diag);
+                            }
+                        }
+
                         let mut email_sent = false;
                         if settings.email_final_results
                             && !settings.notification_email.trim().is_empty()
@@ -994,7 +1026,7 @@ pub async fn poll_active_cloud_jobs_inner(state: &SharedManagerState) -> Vec<Clo
                                 pq_session.as_ref(),
                                 &settings.notification_email,
                                 &goal_title,
-                                &final_body,
+                                &final_body_checked,
                                 &step_titles,
                             )
                             .await
@@ -1014,12 +1046,14 @@ pub async fn poll_active_cloud_jobs_inner(state: &SharedManagerState) -> Vec<Clo
                             role: "assistant".to_string(),
                             content: format!(
                                 "### Final Results: {}\n\n{}{}",
-                                goal_title, final_body, email_footer
+                                goal_title, final_body_checked, email_footer
                             ),
                             timestamp: Utc::now().to_rfc3339(),
                             route: "cloud_final_result".to_string(),
                             goal_proposal: None,
                             laya_diagnostic: None,
+                            research_diagnostic: None,
+                            guardrail_diagnostic: final_guardrail_diag,
                         });
                         upd.is_final_job_result = true;
                         upd.email_sent = email_sent;
@@ -1080,6 +1114,8 @@ pub async fn poll_active_cloud_jobs_inner(state: &SharedManagerState) -> Vec<Clo
                             route: "cloud_task_error".to_string(),
                             goal_proposal: None,
                             laya_diagnostic: None,
+                            research_diagnostic: None,
+                            guardrail_diagnostic: None,
                         });
                         upd.is_final_job_result = true;
                     }
@@ -1152,17 +1188,32 @@ pub async fn chat_send_message(
     let want_diag = include_diagnostics.unwrap_or(false);
     let cloud_active = is_cloud_plan_active(state.inner()).await;
 
-    // Query local loopback Laya engine for tier classification diagnostics whenever the user
-    // enables Advanced Diagnostics OR when the bundled/local Laya engine is already running
-    // (so toggling diagnostics ON later also reveals Laya tiers for earlier messages).
-    let (laya_running, laya_url) = {
+    // 1. LAYA: Query local loopback Laya engine for tier classification (T0-T3)
+    let (
+        laya_running,
+        laya_url,
+        guardrails_running,
+        guardrails_url,
+        research_running,
+        research_url,
+        research_token,
+    ) = {
         let eng = state.engines.read().await;
         let snap = eng.snapshot();
-        (snap.laya.running, eng.laya_api_url())
+        (
+            snap.laya.running,
+            eng.laya_api_url(),
+            snap.guardrails.running,
+            eng.guardrails_api_url(),
+            snap.research.running,
+            eng.research_api_url(),
+            eng.research_auth_token(),
+        )
     };
     let laya_diagnostic = if want_diag || laya_running {
         let timeout_secs = if want_diag { 5 } else { 2 };
-        let diag = classify_with_laya(&state.http_client, &laya_url, clean_prompt, timeout_secs).await;
+        let diag =
+            classify_with_laya(&state.http_client, &laya_url, clean_prompt, timeout_secs).await;
         if diag.error.is_none() || want_diag {
             Some(diag)
         } else {
@@ -1171,6 +1222,7 @@ pub async fn chat_send_message(
     } else {
         None
     };
+    let effective_tier = resolve_effective_tier(clean_prompt, laya_diagnostic.as_ref());
 
     let user_msg = ChatMessage {
         id: Uuid::new_v4().to_string(),
@@ -1188,11 +1240,13 @@ pub async fn chat_send_message(
         },
         goal_proposal: None,
         laya_diagnostic: None,
+        research_diagnostic: None,
+        guardrail_diagnostic: None,
     };
 
-    // When Cloud AI Plan is active and the user clicks "Plan as Tasks", skip manual confirmation
-    // and manual Backlog clicking: automatically add all planned steps to the Task Board and
-    // immediately start executing Step 1 in Nefertiti Cloud (with automatic FIFO progression).
+    // 2. ROUTA: When Cloud AI Plan is active and the user clicks "Plan & Run in Cloud",
+    // automatically add all planned steps to the Routa Task Board and immediately start
+    // executing Step 1 in Nefertiti Cloud (with automatic FIFO progression).
     if want_goal && cloud_active {
         let proposal = build_goal_confirmation(clean_prompt);
         let (cards, first_dispatch, dispatch_err) =
@@ -1250,6 +1304,8 @@ pub async fn chat_send_message(
             route: "cloud_goal_auto_started".to_string(),
             goal_proposal: None,
             laya_diagnostic,
+            research_diagnostic: None,
+            guardrail_diagnostic: None,
         };
         let reply = ChatReply {
             message: assistant_msg.clone(),
@@ -1266,6 +1322,63 @@ pub async fn chat_send_message(
         return Ok(reply);
     }
 
+    // 3. RESEARCH-API: On Tier 2 / Tier 2.5 classification, invoke bundled local research-api
+    // STRICTLY ONLY when the user has enabled Web Research (`settings.web_research_enabled`).
+    let is_research_tier =
+        !want_goal && (effective_tier == "T2" || effective_tier == "T2.5");
+    let (research_diagnostic, research_context) = if is_research_tier {
+        if settings.web_research_enabled {
+            if research_running || want_diag {
+                let (r_diag, ctx) = query_research_api(
+                    &state.http_client,
+                    &research_url,
+                    &research_token,
+                    clean_prompt,
+                    &effective_tier,
+                )
+                .await;
+                (Some(r_diag), ctx)
+            } else {
+                (
+                    Some(ResearchDiagnostic {
+                        invoked: false,
+                        mode: "error".to_string(),
+                        tier: effective_tier.clone(),
+                        sources_count: 0,
+                        sources: Vec::new(),
+                        search_time_ms: 0.0,
+                        error: Some("Local Research API sidecar is not running yet.".to_string()),
+                    }),
+                    String::new(),
+                )
+            }
+        } else {
+            (
+                Some(ResearchDiagnostic {
+                    invoked: false,
+                    mode: "skipped_offline".to_string(),
+                    tier: effective_tier.clone(),
+                    sources_count: 0,
+                    sources: Vec::new(),
+                    search_time_ms: 0.0,
+                    error: None,
+                }),
+                String::new(),
+            )
+        }
+    } else {
+        (None, String::new())
+    };
+
+    let effective_prompt = if !research_context.trim().is_empty() {
+        format!(
+            "User request:\n{}\n\nVerified retrieved sources from Nefertiti Research API ({}):\n{}\n\nAnswer the user request accurately using the retrieved sources above and include concise source citations where helpful.",
+            clean_prompt, effective_tier, research_context
+        )
+    } else {
+        clean_prompt.to_string()
+    };
+
     let mut reply = route_chat_message(
         &state.http_client,
         &settings,
@@ -1273,11 +1386,85 @@ pub async fn chat_send_message(
         &paid_auth_mode,
         pq_session.as_ref(),
         &history_snapshot,
-        clean_prompt,
+        &effective_prompt,
         want_goal,
     )
     .await?;
+
+    // 4. NEMO GUARDRAILS: Intercept assistant LLM response through local guardrails-engine
+    // (supports PASSED, REFUSAL replacement, and 1 automatic RETRY_REFINEMENT loop).
+    let is_real_llm_reply = !want_goal
+        && reply.provider_used != "Offline Mode (Local LLM Not Running)";
+    let guardrail_diagnostic = if is_real_llm_reply && (guardrails_running || want_diag) {
+        let ctx_ref = if research_context.trim().is_empty() {
+            None
+        } else {
+            Some(research_context.as_str())
+        };
+        let (mut g_diag, filtered, retry_prompt) = evaluate_with_guardrails(
+            &state.http_client,
+            &guardrails_url,
+            clean_prompt,
+            &reply.message.content,
+            ctx_ref,
+            &effective_tier,
+        )
+        .await;
+
+        if g_diag.status == "REFUSAL" {
+            if let Some(refusal_text) = filtered {
+                reply.message.content = refusal_text;
+            }
+        } else if g_diag.status == "RETRY_REFINEMENT" {
+            if let Some(ref feedback) = retry_prompt {
+                let refined_prompt = format!(
+                    "{}\n\n[Guardrail Self-Correction Instruction]\n{}\nPlease regenerate a corrected, grounded response.",
+                    effective_prompt, feedback
+                );
+                if let Ok(refined_reply) = route_chat_message(
+                    &state.http_client,
+                    &settings,
+                    paid_token.as_deref(),
+                    &paid_auth_mode,
+                    pq_session.as_ref(),
+                    &history_snapshot,
+                    &refined_prompt,
+                    false,
+                )
+                .await
+                {
+                    let (mut g_diag2, filtered2, _) = evaluate_with_guardrails(
+                        &state.http_client,
+                        &guardrails_url,
+                        clean_prompt,
+                        &refined_reply.message.content,
+                        ctx_ref,
+                        &effective_tier,
+                    )
+                    .await;
+                    g_diag2.retried = true;
+                    reply.message.content = if g_diag2.status == "REFUSAL" {
+                        filtered2.unwrap_or(refined_reply.message.content)
+                    } else {
+                        refined_reply.message.content
+                    };
+                    g_diag = g_diag2;
+                }
+            }
+        }
+
+        if g_diag.error.is_none() || want_diag {
+            Some(g_diag)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
     reply.message.laya_diagnostic = laya_diagnostic;
+    reply.message.research_diagnostic = research_diagnostic;
+    reply.message.guardrail_diagnostic = guardrail_diagnostic;
 
     {
         let mut hist = state.chat_history.write().await;
@@ -1316,6 +1503,7 @@ pub async fn update_settings(
     state.engines.write().await.update_config(
         sanitized.local_guardrails_url.clone(),
         sanitized.local_laya_url.clone(),
+        sanitized.local_research_url.clone(),
         sanitized.laya_model_release_url.clone(),
     );
     {
