@@ -120,7 +120,7 @@ export const HiveBridgePanel: React.FC<Props> = ({
             <div style={{ fontSize: '0.78rem', color: '#cbd5e1', marginTop: '0.15rem' }}>
               {pq.active
                 ? 'Your messages and tasks are encrypted end-to-end and deleted from the server right after processing.'
-                : 'Nothing leaves your computer until you connect a product key or start a free 14-day trial.'}
+                : 'Nothing leaves your computer until you connect a product key or start a free 7-day trial.'}
             </div>
           </div>
         </div>
@@ -154,7 +154,7 @@ export const HiveBridgePanel: React.FC<Props> = ({
               </span>
             ) : subKeyStatus?.vault_unlocked ? (
               <span style={{ color: '#fbbf24' }}>
-                No key saved yet. Paste a key below or start a free 14-day trial.
+                No key saved yet. Paste a key below or start a free 7-day trial.
               </span>
             ) : (
               <span style={{ color: '#94a3b8' }}>
@@ -264,7 +264,7 @@ export const HiveBridgePanel: React.FC<Props> = ({
               </button>
               <button type="button" className="btn" disabled={connecting} onClick={onActivateTrial}>
                 <KeyRound size={14} color="#c0fd12" />
-                <span>Get 14-Day Trial / Subscribe on Website</span>
+                <span>Get 7-Day Trial / Subscribe on Website</span>
               </button>
             </>
           ) : (

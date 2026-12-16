@@ -1308,7 +1308,7 @@ async fn pq_issue_trial_key_handler(
 
     let billing_url = format!("{}/billing", state.hive_base_url.trim_end_matches('/'));
     let resp = json!({
-        "error": "Anonymous trial key issuance is disabled. Please sign in on the Nefertiti website to activate your 14-day free trial and copy your personal Product Key.",
+        "error": "Anonymous trial key issuance is disabled. Please sign in on the Nefertiti website to activate your 7-day free trial and copy your personal Product Key.",
         "billing_url": billing_url,
         "code": "AUTH_REQUIRED_FOR_TRIAL"
     });
@@ -5819,21 +5819,6 @@ async fn perform_get_entitlement_status(
     .await?
     .unwrap_or_else(|| polar_billing::UserEntitlement::empty_for(user_id));
 
-    let email = get_user_email_by_id(state, user_id).await?;
-    let stage1_eligible = if ent.entitlement_state != "none" {
-        false
-    } else if let Some(ref e) = email {
-        if polar_billing::is_disposable_email_domain(e) {
-            false
-        } else {
-            let h = polar_billing::hash_canonical_email(e);
-            !polar_billing::has_claimed_stage1_trial(state.pg_pool.as_ref(), state.db.as_ref(), &h)
-                .await?
-        }
-    } else {
-        false
-    };
-
     let vault_key = if ent.product_key_hash.is_some() {
         read_product_key_from_user_vault(state, user_id)
             .await
@@ -5844,66 +5829,17 @@ async fn perform_get_entitlement_status(
 
     Ok(format_entitlement_json(
         &ent,
-        stage1_eligible,
+        false, // Card-on-file trial via Polar only
         vault_key,
         state.polar_config.is_api_configured(),
     ))
 }
 
 async fn perform_activate_nocard_trial(
-    state: &AppState,
-    user_id: &str,
+    _state: &AppState,
+    _user_id: &str,
 ) -> Result<serde_json::Value, String> {
-    let email = get_user_email_by_id(state, user_id)
-        .await?
-        .ok_or_else(|| "Account email not found; please sign in with a valid account.".to_string())?;
-
-    if polar_billing::is_disposable_email_domain(&email) {
-        return Err("Disposable email domains are not eligible for the no-card free trial. You can still start the 14-day card-on-file trial.".to_string());
-    }
-
-    let existing = polar_billing::get_entitlement_by_user(
-        state.pg_pool.as_ref(),
-        state.db.as_ref(),
-        user_id,
-    )
-    .await?;
-
-    if let Some(ref ent) = existing {
-        if ent.entitlement_state != "none" {
-            return Err("Your account has already activated a trial or subscription.".to_string());
-        }
-    }
-
-    let email_hash = polar_billing::hash_canonical_email(&email);
-    let newly_claimed = polar_billing::record_stage1_trial_claim(
-        state.pg_pool.as_ref(),
-        state.db.as_ref(),
-        &email_hash,
-        user_id,
-    )
-    .await?;
-
-    if !newly_claimed {
-        return Err("A 14-day no-card free trial has already been claimed for this email. You can continue with the 14-day card-on-file trial or upgrade directly.".to_string());
-    }
-
-    let (ent, product_key) = polar_billing::build_stage1_entitlement(existing, user_id);
-    polar_billing::upsert_entitlement(state.pg_pool.as_ref(), state.db.as_ref(), &ent).await?;
-    save_product_key_to_user_vault(state, user_id, &product_key).await?;
-
-    tracing::info!(
-        "🎉 Activated Stage 1 (14-day no-card) trial for user_id='{}' key_prefix={:?}",
-        user_id,
-        ent.product_key_prefix
-    );
-
-    Ok(format_entitlement_json(
-        &ent,
-        false,
-        Some(product_key),
-        state.polar_config.is_api_configured(),
-    ))
+    Err("No-card free trials are disabled. Start your 7-day card-on-file free trial via Polar checkout.".to_string())
 }
 
 async fn perform_create_polar_checkout(
@@ -12063,55 +11999,56 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_stage1_nocard_trial_vault_key_rotation_and_anti_abuse() {
-        let db_file = std::env::temp_dir().join(format!("nefertiti_stage1_{}.db", Uuid::new_v4()));
+    async fn test_card_trial_only_vault_key_rotation_and_revocation() {
+        let db_file = std::env::temp_dir().join(format!("nefertiti_card_trial_{}.db", Uuid::new_v4()));
         let mgr = SqliteConnectionManager::file(&db_file);
         let pool = r2d2::Pool::new(mgr).unwrap();
         init_db(&pool).unwrap();
         {
             let conn = pool.get().unwrap();
             conn.execute(
-                "INSERT INTO users (id, username, email, password_hash, created_at) VALUES ('u_s1', 'alice', 'A.Lice+test@gmail.com', 'hash', 100)",
-                [],
-            ).unwrap();
-            conn.execute(
-                "INSERT INTO users (id, username, email, password_hash, created_at) VALUES ('u_s1_alias', 'alice2', 'alice+second@googlemail.com', 'hash', 101)",
-                [],
-            ).unwrap();
-            conn.execute(
-                "INSERT INTO users (id, username, email, password_hash, created_at) VALUES ('u_disp', 'throwaway', 'bob@mailinator.com', 'hash', 102)",
+                "INSERT INTO users (id, username, email, password_hash, created_at) VALUES ('u_ct1', 'alice', 'alice@nefertitiai.com', 'hash', 100)",
                 [],
             ).unwrap();
         }
 
         let state = build_phase3_test_state(Some(pool.clone()), "http://127.0.0.1:1".to_string());
 
-        // 1. Disposable email blocked from Stage 1
-        assert!(perform_activate_nocard_trial(&state, "u_disp").await.is_err());
+        // 1. No-card Stage 1 trial must be rejected (card trial via Polar only)
+        assert!(perform_activate_nocard_trial(&state, "u_ct1").await.is_err());
+        let init_status = perform_get_entitlement_status(&state, "u_ct1").await.unwrap();
+        assert_eq!(init_status["stage1_eligible"], false);
+        assert_eq!(init_status["entitlement_state"], "none");
 
-        // 2. Stage 1 activation succeeds once, mints personal NFRT-KEY-..., saves to vault
-        let res1 = perform_activate_nocard_trial(&state, "u_s1").await.unwrap();
-        assert_eq!(res1["entitlement_state"], "trial_nocard");
-        assert_eq!(res1["commercial_use_allowed"], false);
-        assert_eq!(res1["hosted_access_allowed"], true);
-        let key1 = res1["product_key"].as_str().unwrap().to_string();
+        // 2. Polar card-on-file trial webhook mints personal NFRT-KEY-... and saves to vault
+        let ev_trial = json!({
+            "type": "subscription.created",
+            "data": {
+                "id": "sub_ct_1",
+                "status": "trialing",
+                "customer_id": "cust_ct_1",
+                "trial_end": (chrono::Utc::now() + chrono::Duration::days(14)).to_rfc3339(),
+                "customer": { "id": "cust_ct_1", "external_id": "u_ct1", "email": "alice@nefertitiai.com" }
+            }
+        });
+        let applied = polar_billing::apply_polar_webhook_event(None, Some(&pool), "wh_ct_1", &ev_trial)
+            .await
+            .unwrap();
+        let key1 = applied.newly_minted_product_key.expect("card trial must mint product key");
         assert!(key1.starts_with("NFRT-KEY-"));
+        save_product_key_to_user_vault(&state, "u_ct1", &key1).await.unwrap();
 
-        // Verify persisted encrypted in user_secrets vault
-        let vault_key = read_product_key_from_user_vault(&state, "u_s1").await.unwrap();
+        let vault_key = read_product_key_from_user_vault(&state, "u_ct1").await.unwrap();
         assert_eq!(vault_key.as_deref(), Some(key1.as_str()));
 
-        // 3. Key authenticates via verify_pq_paid_auth
+        // 3. Key authenticates via verify_pq_paid_auth with TRIAL_CARD tier
         let mut h = HeaderMap::new();
         h.insert("x-nefertiti-product-key", axum::http::HeaderValue::from_str(&key1).unwrap());
-        let verified = verify_pq_paid_auth(&h, &state).await.expect("Stage 1 key must authenticate");
-        assert_eq!(verified.tier, "TRIAL_NOCARD");
+        let verified = verify_pq_paid_auth(&h, &state).await.expect("Card trial key must authenticate");
+        assert_eq!(verified.tier, "TRIAL_CARD");
 
-        // 4. Gmail dot + alias variant blocked by canonicalized trial_claims
-        assert!(perform_activate_nocard_trial(&state, "u_s1_alias").await.is_err());
-
-        // 5. Key rotation invalidates old key immediately and activates new key
-        let rot = perform_rotate_product_key(&state, "u_s1").await.unwrap();
+        // 4. Key rotation invalidates old key immediately and activates new key
+        let rot = perform_rotate_product_key(&state, "u_ct1").await.unwrap();
         let key2 = rot["product_key"].as_str().unwrap().to_string();
         assert_ne!(key1, key2);
         assert!(verify_pq_paid_auth(&h, &state).await.is_err(), "old key must fail after rotation");
@@ -12119,19 +12056,15 @@ mod tests {
         h2.insert("x-nefertiti-product-key", axum::http::HeaderValue::from_str(&key2).unwrap());
         assert!(verify_pq_paid_auth(&h2, &state).await.is_ok(), "rotated key must authenticate");
 
-        // 6. Account deletion removes user_entitlements, but trial_claims persists against re-signup abuse
-        let _ = perform_delete_account(&state, "u_s1").await;
-        {
-            let conn = pool.get().unwrap();
-            conn.execute(
-                "INSERT INTO users (id, username, email, password_hash, created_at) VALUES ('u_s1_recreated', 'alice_new', 'alice@gmail.com', 'hash', 200)",
-                [],
-            ).unwrap();
-        }
-        assert!(
-            perform_activate_nocard_trial(&state, "u_s1_recreated").await.is_err(),
-            "re-created account with same email must not get another Stage 1 trial"
-        );
+        // 5. Subscription revocation disables hosted access immediately
+        let ev_rev = json!({
+            "type": "subscription.revoked",
+            "data": { "id": "sub_ct_1", "status": "revoked", "customer": { "external_id": "u_ct1" } }
+        });
+        polar_billing::apply_polar_webhook_event(None, Some(&pool), "wh_ct_2", &ev_rev)
+            .await
+            .unwrap();
+        assert!(verify_pq_paid_auth(&h2, &state).await.is_err(), "revoked subscription key must fail");
 
         let _ = std::fs::remove_file(&db_file);
     }

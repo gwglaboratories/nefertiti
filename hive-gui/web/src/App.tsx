@@ -430,7 +430,7 @@ export const App: React.FC = () => {
       window.open(billingUrl, '_blank', 'noopener,noreferrer');
       setTab('hive');
       setBanner(
-        `Opened ${billingUrl} in your browser. Sign in to activate your 14-day free trial (or subscribe to Beta), then paste your personal Product Key below.`
+        `Opened ${billingUrl} in your browser. Sign in to activate your 7-day free trial (or subscribe to Beta), then paste your personal Product Key below.`
       );
     } catch (e: unknown) {
       setTab('hive');

@@ -36,7 +36,7 @@ export class BillingService {
     throw new Error(data?.error || 'Failed to fetch subscription status over ML-KEM encrypted channel');
   }
 
-  /** Stage 1: 1-click 14-day free trial (no card, no Polar call). Generates personal Product Key & saves in Vault. */
+  /** Legacy no-card trial action (disabled; trials use Polar 7-day card-on-file checkout). */
   static async activateNoCardTrial(): Promise<EntitlementStatus> {
     const wsData = await MlkemService.sendEncryptedWsVaultSync({ event: 'activate_nocard_trial' });
     const data = wsData?.data ?? wsData;
@@ -45,7 +45,7 @@ export class BillingService {
       VaultwardenSyncService.pullVaultwardenToLocal().catch(() => {});
       return data as EntitlementStatus;
     }
-    throw new Error(data?.error || 'Failed to activate 14-day no-card trial');
+    throw new Error(data?.error || 'Failed to activate 7-day trial');
   }
 
   /** Stage 2 (allowTrial=true) or Early Upgrade from Stage 1 (allowTrial=false) via Polar checkout. */

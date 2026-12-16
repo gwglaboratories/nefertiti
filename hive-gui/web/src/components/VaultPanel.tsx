@@ -281,7 +281,7 @@ export const VaultPanel: React.FC<Props> = ({ onStatusChange, onSubscriptionKeyC
             </div>
 
             <div style={{ fontSize: '0.8rem', color: '#94a3b8' }}>
-              Paste your Nefertiti subscription or 14-day trial key here. Nefertiti uses it automatically to connect your Cloud Plan — no email or personal account required.
+              Paste your Nefertiti subscription or 7-day trial key here. Nefertiti uses it automatically to connect your Cloud Plan.
             </div>
 
             <div style={{ display: 'flex', gap: '0.55rem', flexWrap: 'wrap', alignItems: 'center' }}>

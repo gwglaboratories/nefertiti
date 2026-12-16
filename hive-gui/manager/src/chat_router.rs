@@ -103,7 +103,7 @@ pub async fn route_chat_message(
         let token = paid_auth_token
             .filter(|t| !t.trim().is_empty())
             .ok_or_else(|| {
-                "Your Cloud Plan isn't connected yet. Open the Cloud Plan tab to sign in with your product key or start a 14-day free trial."
+                "Your Cloud Plan isn't connected yet. Open the Cloud Plan tab to sign in with your product key or start a 7-day free trial."
                     .to_string()
             })?;
 
@@ -208,7 +208,7 @@ pub async fn route_chat_message(
         Err(err) => {
             // Return an honest offline notice — NEVER silently leak to external cloud APIs!
             let fallback = format!(
-                "No local AI model is running on this computer right now ({}).\n\nBecause Nefertiti stays **Offline by Default**, nothing was sent to the internet.\n\n- Start a local model on your PC (for example, install Ollama and run `ollama run {}`), **or**\n- Click **Plan as Tasks** to turn your request into a checklist on your Task Board, **or**\n- Open the **Cloud Plan** tab to connect a Product Key or start a free 14-day trial.",
+                "No local AI model is running on this computer right now ({}).\n\nBecause Nefertiti stays **Offline by Default**, nothing was sent to the internet.\n\n- Start a local model on your PC (for example, install Ollama and run `ollama run {}`), **or**\n- Click **Plan as Tasks** to turn your request into a checklist on your Task Board, **or**\n- Open the **Cloud Plan** tab to connect a Product Key or start a free 7-day trial.",
                 err, settings.local_llm_model
             );
             let msg = ChatMessage {
@@ -338,7 +338,7 @@ async fn call_openai_compatible(
         let body = resp.text().await.unwrap_or_default();
         if code == 401 {
             return Err(
-                "Your product key wasn't recognized or has expired. Open Cloud Plan to check your key or start a 14-day free trial."
+                "Your product key wasn't recognized or has expired. Open Cloud Plan to check your key or start a 7-day free trial."
                     .to_string(),
             );
         }

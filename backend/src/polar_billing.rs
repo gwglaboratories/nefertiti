@@ -26,7 +26,7 @@ use subtle::ConstantTimeEq;
 type HmacSha256 = Hmac<Sha256>;
 
 pub const WEBHOOK_TIMESTAMP_TOLERANCE_SECS: i64 = 300; // 5-minute replay window
-pub const STAGE1_TRIAL_DAYS: i64 = 14;
+pub const STAGE1_TRIAL_DAYS: i64 = 7;
 
 /// Common disposable email domains blocked from claiming Stage 1 no-card trials.
 const DISPOSABLE_EMAIL_DOMAINS: &[&str] = &[

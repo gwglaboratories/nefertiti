@@ -72,7 +72,7 @@ export const TrialOfferModal: React.FC<Props> = ({
                 Your Computer Is Working Hard ({triggerLabel})
               </div>
               <div style={{ fontSize: '0.78rem', color: '#fbbf24' }}>
-                Try Nefertiti Cloud Free for 14 Days — Sign In on the Website to Claim Your Key
+                Try Nefertiti Cloud Free for 7 Days — Sign In on the Website to Claim Your Key
               </div>
             </div>
           </div>
@@ -88,7 +88,7 @@ export const TrialOfferModal: React.FC<Props> = ({
 
         <p style={{ margin: 0, fontSize: '0.84rem', lineHeight: 1.55, color: '#cbd5e1' }}>
           Your PC reached <strong>{triggerLabel}</strong> usage. You can speed things up by running
-          heavy AI work on Nefertiti&apos;s private servers for <strong>14 days free</strong>:
+          heavy AI work on Nefertiti&apos;s private servers for <strong>7 days free</strong>:
         </p>
 
         <div
@@ -106,7 +106,7 @@ export const TrialOfferModal: React.FC<Props> = ({
         >
           <div style={{ display: 'flex', alignItems: 'center', gap: '0.4rem' }}>
             <ShieldCheck size={14} color="#34d399" />
-            <span><strong>No credit card required for Stage 1</strong> — sign in at nefertitiai.com/billing to activate your 14-day trial and copy your personal Product Key</span>
+            <span><strong>7-day free trial via Polar</strong> — sign in at nefertitiai.com/billing to start your trial and copy your personal Product Key</span>
           </div>
           <div style={{ display: 'flex', alignItems: 'center', gap: '0.4rem' }}>
             <ShieldCheck size={14} color="#34d399" />
@@ -132,7 +132,7 @@ export const TrialOfferModal: React.FC<Props> = ({
             </button>
             <button className="btn btn-lime" onClick={onActivateTrial}>
               <Sparkles size={14} />
-              <span>Claim 14-Day Free Trial on Website</span>
+              <span>Claim 7-Day Free Trial on Website</span>
             </button>
           </div>
         </div>

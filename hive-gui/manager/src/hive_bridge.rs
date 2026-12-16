@@ -151,7 +151,7 @@ pub async fn request_anonymous_trial_key(
 ) -> Result<String, String> {
     let billing_url = format!("{}/billing", backend_url.trim().trim_end_matches('/'));
     Err(format!(
-        "Trials require a signed-in Nefertiti account. Visit {} to activate your 14-day free trial and copy your personal Product Key.",
+        "Trials require a signed-in Nefertiti account. Visit {} to activate your 7-day free trial and copy your personal Product Key.",
         billing_url
     ))
 }

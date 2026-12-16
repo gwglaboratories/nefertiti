@@ -109,10 +109,10 @@ impl LocalVault {
             VaultEntry {
                 id: RESERVED_SUBSCRIPTION_CONTAINER_ID.to_string(),
                 label: RESERVED_SUBSCRIPTION_CONTAINER_LABEL.to_string(),
-                service: "nefertitiai.com (Paid Plan / 14-Day Trial)".to_string(),
-                username: "anonymous-product-key".to_string(),
+                service: "nefertitiai.com (Paid Plan / 7-Day Trial)".to_string(),
+                username: "cloud-product-key".to_string(),
                 secret: String::new(),
-                notes: "Pre-built container for your Nefertiti Paid Subscription or 14-Day Trial product key. Used automatically by the Post-Quantum Encrypted Bridge (zero account/email required)."
+                notes: "Pre-built container for your Nefertiti Paid Subscription or 7-Day Trial product key. Used automatically by the Post-Quantum Encrypted Bridge."
                     .to_string(),
                 is_reserved: true,
                 created_at: now.clone(),
@@ -457,7 +457,7 @@ fn mask_product_key(key: &str) -> String {
 fn infer_plan_tier(key: &str) -> String {
     let upper = key.to_ascii_uppercase();
     if upper.contains("TRIAL") {
-        "14-Day Free Trial".to_string()
+        "7-Day Free Trial".to_string()
     } else if upper.contains("ENT") {
         "Enterprise Paid Plan".to_string()
     } else {

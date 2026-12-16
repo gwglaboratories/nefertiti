@@ -1611,7 +1611,7 @@ pub async fn connect_hive(
             .or_else(|| pq_res.err())
             .unwrap_or_else(|| "Could not connect to Nefertiti Cloud.".to_string());
         let friendly_err = if raw_err.contains("401") || raw_err.to_ascii_lowercase().contains("invalid") || raw_err.to_ascii_lowercase().contains("expired") {
-            "Your product key wasn't recognized or has expired. Double-check your key in Password Vault, or click \"Start 14-Day Free Trial\".".to_string()
+            "Your product key wasn't recognized or has expired. Double-check your key in Password Vault, or get a 7-Day Free Trial on nefertitiai.com/billing.".to_string()
         } else {
             format!("Could not connect to Nefertiti Cloud ({}).", raw_err)
         };
