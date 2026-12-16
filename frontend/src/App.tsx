@@ -5,6 +5,7 @@ import { LandingPage } from './components/LandingPage';
 import { PrivacyPolicy } from './components/PrivacyPolicy';
 import { Profile } from './components/Profile';
 import { Dashboard } from './components/Dashboard';
+import { Billing } from './components/Billing';
 import { Credentials } from './components/Credentials';
 import { AdminUsers } from './components/AdminUsers';
 import { SecurityMonitor } from './components/SecurityMonitor';
@@ -56,7 +57,8 @@ function App() {
         <Route path="/register" element={<Register />} />
         <Route path="/dashboard" element={<ProtectedRoute><Dashboard /></ProtectedRoute>} />
         <Route path="/profile" element={<ProtectedRoute><Profile /></ProtectedRoute>} />
-        <Route path="/billing" element={<Navigate to="/dashboard" replace />} />
+        <Route path="/billing" element={<ProtectedRoute><Billing /></ProtectedRoute>} />
+        <Route path="/billing/success" element={<ProtectedRoute><Billing /></ProtectedRoute>} />
         <Route path="/credentials" element={<ProtectedRoute><Credentials /></ProtectedRoute>} />
         <Route path="/admin" element={<AdminRoute><AdminUsers /></AdminRoute>} />
         <Route path="/admin/users" element={<AdminRoute><AdminUsers /></AdminRoute>} />

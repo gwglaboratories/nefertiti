@@ -264,7 +264,7 @@ export const HiveBridgePanel: React.FC<Props> = ({
               </button>
               <button type="button" className="btn" disabled={connecting} onClick={onActivateTrial}>
                 <KeyRound size={14} color="#c0fd12" />
-                <span>Start Free 14-Day Trial (No Card)</span>
+                <span>Get 14-Day Trial / Subscribe on Website</span>
               </button>
             </>
           ) : (

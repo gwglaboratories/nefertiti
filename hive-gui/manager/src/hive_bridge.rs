@@ -143,44 +143,17 @@ fn attach_auth_headers(
     req
 }
 
-/// Requests an anonymous 14-day Paid Plan trial Product Key over the ML-KEM-768 PQ tunnel
-/// (zero credit card, zero email, zero personal information).
+/// Anonymous desktop trial key issuance is disabled so trials are tied to authenticated website accounts.
 pub async fn request_anonymous_trial_key(
-    client: &reqwest::Client,
+    _client: &reqwest::Client,
     backend_url: &str,
-    pq_session: &PqSession,
+    _pq_session: &PqSession,
 ) -> Result<String, String> {
-    let url = format!("{}/api/pq/trial/issue", backend_url.trim().trim_end_matches('/'));
-    let envelope = encrypt_pq_envelope(pq_session, &json!({ "request": "14_day_trial" }))?;
-    let resp = client
-        .post(&url)
-        .header("ngrok-skip-browser-warning", "1")
-        .header("X-MLKEM-Session-Id", &pq_session.session_id)
-        .json(&envelope)
-        .timeout(Duration::from_secs(15))
-        .send()
-        .await
-        .map_err(|e| format!("Failed to reach trial endpoint ({}): {}", url, e))?;
-
-    let status = resp.status();
-    let raw_text = resp.text().await.unwrap_or_default();
-    let raw_json: Value = serde_json::from_str(&raw_text).unwrap_or_else(|_| json!({}));
-    let body = decrypt_pq_response(pq_session, &raw_json).unwrap_or(raw_json);
-
-    if !status.is_success() {
-        let msg = body
-            .get("error")
-            .and_then(|v| v.as_str())
-            .map(|s| s.to_string())
-            .unwrap_or_else(|| unwrap_error_body(status.as_u16(), &raw_text));
-        return Err(msg);
-    }
-
-    body.get("product_key")
-        .and_then(|v| v.as_str())
-        .map(|s| s.to_string())
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| "Trial server response missing product_key".to_string())
+    let billing_url = format!("{}/billing", backend_url.trim().trim_end_matches('/'));
+    Err(format!(
+        "Trials require a signed-in Nefertiti account. Visit {} to activate your 14-day free trial and copy your personal Product Key.",
+        billing_url
+    ))
 }
 
 fn unwrap_error_body(status: u16, body: &str) -> String {

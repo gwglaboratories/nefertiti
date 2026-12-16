@@ -72,7 +72,7 @@ export const TrialOfferModal: React.FC<Props> = ({
                 Your Computer Is Working Hard ({triggerLabel})
               </div>
               <div style={{ fontSize: '0.78rem', color: '#fbbf24' }}>
-                Try Nefertiti Cloud Free for 14 Days — No Credit Card, No Personal Info
+                Try Nefertiti Cloud Free for 14 Days — Sign In on the Website to Claim Your Key
               </div>
             </div>
           </div>
@@ -106,7 +106,7 @@ export const TrialOfferModal: React.FC<Props> = ({
         >
           <div style={{ display: 'flex', alignItems: 'center', gap: '0.4rem' }}>
             <ShieldCheck size={14} color="#34d399" />
-            <span><strong>No credit card &amp; no personal info</strong> — uses an anonymous key stored in your Password Vault</span>
+            <span><strong>No credit card required for Stage 1</strong> — sign in at nefertitiai.com/billing to activate your 14-day trial and copy your personal Product Key</span>
           </div>
           <div style={{ display: 'flex', alignItems: 'center', gap: '0.4rem' }}>
             <ShieldCheck size={14} color="#34d399" />
@@ -132,7 +132,7 @@ export const TrialOfferModal: React.FC<Props> = ({
             </button>
             <button className="btn btn-lime" onClick={onActivateTrial}>
               <Sparkles size={14} />
-              <span>Start Free 14-Day Trial</span>
+              <span>Claim 14-Day Free Trial on Website</span>
             </button>
           </div>
         </div>

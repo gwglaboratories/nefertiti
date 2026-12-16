@@ -16,6 +16,7 @@ use axum::{
 };
 mod deliverables_email;
 mod orchestrator;
+mod polar_billing;
 mod pq_paid_bridge;
 use deliverables_email::{
     cleanup_task_workspace, collect_workspace_deliverables, derive_task_title, html_escape,
@@ -419,6 +420,7 @@ struct AppState {
     pq_fifo_queue: Arc<pq_paid_bridge::PqFifoQueueState>,
     product_key_secret: String,
     static_product_keys: Vec<String>,
+    polar_config: polar_billing::PolarConfig,
 }
 
 
@@ -696,6 +698,8 @@ fn init_db(pool: &r2d2::Pool<SqliteConnectionManager>) -> Result<(), Box<dyn std
         "CREATE INDEX IF NOT EXISTS idx_conversations_session ON conversations(session_id);",
         [],
     )?;
+
+    polar_billing::init_sqlite_tables(&conn)?;
 
     Ok(())
 }
@@ -1199,7 +1203,7 @@ fn extract_mlkem_header_session<'a>(headers: &'a HeaderMap) -> Option<&'a str> {
         .filter(|s| !s.is_empty())
 }
 
-fn verify_pq_paid_auth(
+async fn verify_pq_paid_auth(
     headers: &HeaderMap,
     state: &AppState,
 ) -> Result<pq_paid_bridge::VerifiedProductKey, (StatusCode, Json<Value>)> {
@@ -1223,6 +1227,48 @@ fn verify_pq_paid_auth(
         )
     })?;
 
+    // 1. Check DB-backed personal Product Key (NFRT-KEY-...) tied to live user_entitlements
+    if candidate.to_ascii_uppercase().starts_with("NFRT-KEY-") {
+        let key_hash = polar_billing::hash_product_key(&candidate);
+        if let Ok(Some(ent)) = polar_billing::get_entitlement_by_key_hash(
+            state.pg_pool.as_ref(),
+            state.db.as_ref(),
+            &key_hash,
+        )
+        .await
+        {
+            let now_ts = chrono::Utc::now().timestamp();
+            if ent.has_hosted_access(now_ts) {
+                let effective = ent.effective_state(now_ts);
+                let expires_at = match effective {
+                    "trial_nocard" | "trial_card" => ent.trial_ends_at,
+                    "active_paid" => ent.current_period_end,
+                    _ => None,
+                };
+                return Ok(pq_paid_bridge::VerifiedProductKey {
+                    tier: effective.to_ascii_uppercase(),
+                    expires_at,
+                    account_hash: pq_paid_bridge::hash_account_bucket(&ent.user_id),
+                });
+            }
+            return Err((
+                StatusCode::UNAUTHORIZED,
+                Json(json!({
+                    "error": format!(
+                        "Your Nefertiti Cloud plan is '{}' and no longer active. Sign in at {}/billing to continue.",
+                        ent.effective_state(now_ts),
+                        state.hive_base_url.trim_end_matches('/')
+                    )
+                })),
+            ));
+        }
+        return Err((
+            StatusCode::UNAUTHORIZED,
+            Json(json!({ "error": "Invalid or revoked Nefertiti Product Key" })),
+        ));
+    }
+
+    // 2. Static allowlist / legacy signed keys
     if let Ok(verified) = pq_paid_bridge::verify_product_key(
         &candidate,
         &state.product_key_secret,
@@ -1231,6 +1277,7 @@ fn verify_pq_paid_auth(
         return Ok(verified);
     }
 
+    // 3. Authenticated website JWT
     if let Ok(sub) = verify_ws_jwt(&candidate, &state.jwt_secret) {
         return Ok(pq_paid_bridge::VerifiedProductKey {
             tier: "JWT".to_string(),
@@ -1245,7 +1292,8 @@ fn verify_pq_paid_auth(
     ))
 }
 
-// POST /api/pq/trial/issue — Anonymous 14-day trial Product Key (no card, no PII, ML-KEM encrypted)
+// POST /api/pq/trial/issue — Disabled for anonymous desktop clients.
+// Free trials require an authenticated website account so usage is bound to a verified user/email.
 async fn pq_issue_trial_key_handler(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -1258,32 +1306,13 @@ async fn pq_issue_trial_key_handler(
             Err((code, msg)) => return (code, Json(json!({ "error": msg }))),
         };
 
-    let bucket = raw_val
-        .get("session_id")
-        .and_then(|v| v.as_str())
-        .or(fallback_sid)
-        .unwrap_or("anon");
-
-    if !state.pq_fifo_queue.allow_trial_issue(bucket).await {
-        return (
-            StatusCode::TOO_MANY_REQUESTS,
-            Json(format_mlkem_response_with_key(
-                json!({ "error": "A 14-day trial key was already issued for this session." }),
-                &ss,
-            )),
-        );
-    }
-
-    let trial_key = pq_paid_bridge::mint_signed_product_key(&state.product_key_secret, "TRIAL", 14);
+    let billing_url = format!("{}/billing", state.hive_base_url.trim_end_matches('/'));
     let resp = json!({
-        "status": "ok",
-        "tier": "TRIAL",
-        "valid_days": 14,
-        "product_key": trial_key,
-        "zero_pii": true,
-        "message": "Anonymous 14-day Paid Plan trial key issued. Store in your Local Vault."
+        "error": "Anonymous trial key issuance is disabled. Please sign in on the Nefertiti website to activate your 14-day free trial and copy your personal Product Key.",
+        "billing_url": billing_url,
+        "code": "AUTH_REQUIRED_FOR_TRIAL"
     });
-    (StatusCode::OK, Json(format_mlkem_response_with_key(resp, &ss)))
+    (StatusCode::FORBIDDEN, Json(format_mlkem_response_with_key(resp, &ss)))
 }
 
 // POST /api/pq/chat — Ephemeral No-Logs LLM API Pass-Through (ML-KEM-768 encrypted, RAM-only guardrails, zero DB/logs)
@@ -1292,7 +1321,7 @@ async fn pq_ephemeral_chat_handler(
     headers: HeaderMap,
     Json(raw_val): Json<Value>,
 ) -> impl IntoResponse {
-    let verified = match verify_pq_paid_auth(&headers, &state) {
+    let verified = match verify_pq_paid_auth(&headers, &state).await {
         Ok(v) => v,
         Err(err_resp) => return err_resp,
     };
@@ -1508,7 +1537,7 @@ async fn pq_hosted_mcp_handler(
     headers: HeaderMap,
     Json(raw_val): Json<Value>,
 ) -> impl IntoResponse {
-    if let Err(err_resp) = verify_pq_paid_auth(&headers, &state) {
+    if let Err(err_resp) = verify_pq_paid_auth(&headers, &state).await {
         return err_resp;
     }
 
@@ -1600,7 +1629,7 @@ async fn pq_fifo_enqueue_handler(
     headers: HeaderMap,
     Json(raw_val): Json<Value>,
 ) -> impl IntoResponse {
-    if let Err(err_resp) = verify_pq_paid_auth(&headers, &state) {
+    if let Err(err_resp) = verify_pq_paid_auth(&headers, &state).await {
         return err_resp;
     }
 
@@ -1639,7 +1668,7 @@ async fn pq_fifo_status_handler(
     headers: HeaderMap,
     Json(raw_val): Json<Value>,
 ) -> impl IntoResponse {
-    if let Err(err_resp) = verify_pq_paid_auth(&headers, &state) {
+    if let Err(err_resp) = verify_pq_paid_auth(&headers, &state).await {
         return err_resp;
     }
 
@@ -1695,7 +1724,7 @@ async fn pq_email_final_result_handler(
     headers: HeaderMap,
     Json(raw_val): Json<Value>,
 ) -> impl IntoResponse {
-    if let Err(err_resp) = verify_pq_paid_auth(&headers, &state) {
+    if let Err(err_resp) = verify_pq_paid_auth(&headers, &state).await {
         return err_resp;
     }
 
@@ -1943,6 +1972,44 @@ async fn handle_ws_mlkem_socket(mut socket: WebSocket, state: AppState) {
                                         let payment_method = inner_val.get("payment_method").and_then(|v| v.as_str()).unwrap_or("Simulated Payment");
                                         tracing::info!("📥 [WS MLKEM] Request topup_billing (${}) for ws_user_id='{}'", amount, ws_user_id);
                                         let res_json = perform_topup(&state, &ws_user_id, amount, payment_method).await.unwrap_or_else(|(_, e)| json!({ "error": e }));
+                                        json!({ "data": res_json })
+                                    }
+                                    "get_entitlement_status" => {
+                                        tracing::info!("📥 [WS MLKEM] Request get_entitlement_status for ws_user_id='{}'", ws_user_id);
+                                        let res_json = perform_get_entitlement_status(&state, &ws_user_id).await.unwrap_or_else(|e| json!({ "error": e }));
+                                        json!({ "data": res_json })
+                                    }
+                                    "activate_nocard_trial" => {
+                                        tracing::info!("📥 [WS MLKEM] Request activate_nocard_trial for ws_user_id='{}'", ws_user_id);
+                                        let res_json = perform_activate_nocard_trial(&state, &ws_user_id).await.unwrap_or_else(|e| json!({ "error": e }));
+                                        json!({ "data": res_json })
+                                    }
+                                    "create_polar_checkout" => {
+                                        let allow_trial = inner_val.get("allow_trial").and_then(|v| v.as_bool()).unwrap_or(true);
+                                        let success_url = inner_val.get("success_url").and_then(|v| v.as_str()).map(|s| s.to_string());
+                                        tracing::info!("📥 [WS MLKEM] Request create_polar_checkout (allow_trial={}) for ws_user_id='{}'", allow_trial, ws_user_id);
+                                        let res_json = perform_create_polar_checkout(&state, &ws_user_id, allow_trial, success_url.as_deref()).await.unwrap_or_else(|e| json!({ "error": e }));
+                                        json!({ "data": res_json })
+                                    }
+                                    "upgrade_trial_early" => {
+                                        tracing::info!("📥 [WS MLKEM] Request upgrade_trial_early for ws_user_id='{}'", ws_user_id);
+                                        let res_json = perform_upgrade_trial_early(&state, &ws_user_id).await.unwrap_or_else(|e| json!({ "error": e }));
+                                        json!({ "data": res_json })
+                                    }
+                                    "sync_polar_checkout" => {
+                                        let checkout_id = inner_val.get("checkout_id").and_then(|v| v.as_str()).unwrap_or("");
+                                        tracing::info!("📥 [WS MLKEM] Request sync_polar_checkout '{}' for ws_user_id='{}'", checkout_id, ws_user_id);
+                                        let res_json = perform_sync_polar_checkout(&state, &ws_user_id, checkout_id).await.unwrap_or_else(|e| json!({ "error": e }));
+                                        json!({ "data": res_json })
+                                    }
+                                    "create_polar_portal" => {
+                                        tracing::info!("📥 [WS MLKEM] Request create_polar_portal for ws_user_id='{}'", ws_user_id);
+                                        let res_json = perform_create_polar_portal(&state, &ws_user_id).await.unwrap_or_else(|e| json!({ "error": e }));
+                                        json!({ "data": res_json })
+                                    }
+                                    "rotate_product_key" => {
+                                        tracing::info!("📥 [WS MLKEM] Request rotate_product_key for ws_user_id='{}'", ws_user_id);
+                                        let res_json = perform_rotate_product_key(&state, &ws_user_id).await.unwrap_or_else(|e| json!({ "error": e }));
                                         json!({ "data": res_json })
                                     }
                                     "pull_vault" => {
@@ -2241,6 +2308,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     });
     let product_key_secret = pq_paid_bridge::resolve_product_key_secret(&jwt_secret);
     let static_product_keys = pq_paid_bridge::load_static_product_keys_from_env();
+    let polar_config = polar_billing::PolarConfig::from_env(&hive_base_url);
+    tracing::info!(
+        "💳 Polar billing config: api_configured={}, webhook_configured={}, api_base={}",
+        polar_config.is_api_configured(),
+        polar_config.is_webhook_configured(),
+        polar_config.api_base_url
+    );
 
     let state = AppState {
         db,
@@ -2283,6 +2357,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         pq_fifo_queue,
         product_key_secret,
         static_product_keys,
+        polar_config,
     };
 
 async fn security_headers_middleware(
@@ -2343,6 +2418,7 @@ async fn security_headers_middleware(
         .route("/api/billing/balance", get(mlkem_required_handler))
         .route("/api/billing/topup", post(mlkem_required_handler))
         .route("/api/billing/history", get(mlkem_required_handler))
+        .route("/api/webhooks/polar", post(polar_webhook_handler))
         .route("/api/conversations", get(mlkem_required_handler))
         .route("/api/conversations/:id", get(mlkem_required_handler).delete(mlkem_required_handler))
         .route("/api/conversations/:id/project", get(mlkem_required_handler).post(mlkem_required_handler))
@@ -5441,6 +5517,625 @@ async fn admin_check_inactivity_handler(
             Err((status, Json(json!({ "error": e }))))
         }
     }
+}
+
+// ── Polar.sh Public Webhook Callback ──────────────────────────────────────────
+// POST /api/webhooks/polar — Public HTTPS webhook callback secured by Standard Webhooks HMAC-SHA256.
+async fn polar_webhook_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    raw_body: axum::body::Bytes,
+) -> impl IntoResponse {
+    if !state.polar_config.is_webhook_configured() {
+        tracing::error!("❌ Polar webhook received but POLAR_WEBHOOK_SECRET is not configured");
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({ "error": "Polar webhook secret not configured" })),
+        );
+    }
+
+    let now_ts = chrono::Utc::now().timestamp();
+    let verified = match polar_billing::verify_polar_webhook_signature(
+        &raw_body,
+        &headers,
+        &state.polar_config.webhook_secret,
+        now_ts,
+        polar_billing::WEBHOOK_TIMESTAMP_TOLERANCE_SECS,
+    ) {
+        Ok(v) => v,
+        Err(reason) => {
+            tracing::warn!("🚫 Polar webhook signature verification failed: {}", reason);
+            return (
+                StatusCode::UNAUTHORIZED,
+                Json(json!({ "error": reason })),
+            );
+        }
+    };
+
+    let payload: Value = match serde_json::from_slice(&raw_body) {
+        Ok(v) => v,
+        Err(e) => {
+            tracing::warn!("🚫 Polar webhook invalid JSON payload: {}", e);
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "error": format!("Invalid JSON payload: {}", e) })),
+            );
+        }
+    };
+
+    match polar_billing::apply_polar_webhook_event(
+        state.pg_pool.as_ref(),
+        state.db.as_ref(),
+        &verified.webhook_id,
+        &payload,
+    )
+    .await
+    {
+        Ok(res) => {
+            if let (Some(uid), Some(new_key)) = (res.user_id.as_deref(), res.newly_minted_product_key.as_deref()) {
+                if let Err(ve) = save_product_key_to_user_vault(&state, uid, new_key).await {
+                    tracing::warn!("⚠️ Failed saving webhook-minted product key to vault for {}: {}", uid, ve);
+                }
+            }
+            tracing::info!(
+                "✅ Polar webhook processed: id={} type={} dup={} user={:?} state={:?} commercial={:?}",
+                verified.webhook_id,
+                res.event_type,
+                res.duplicate,
+                res.user_id,
+                res.new_state,
+                res.commercial_use_allowed
+            );
+            (
+                StatusCode::OK,
+                Json(json!({
+                    "received": true,
+                    "webhook_id": verified.webhook_id,
+                    "event_type": res.event_type,
+                    "duplicate": res.duplicate,
+                    "state": res.new_state,
+                    "commercial_use_allowed": res.commercial_use_allowed,
+                })),
+            )
+        }
+        Err(e) => {
+            tracing::error!("❌ Polar webhook processing error (id={}): {}", verified.webhook_id, e);
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": e })),
+            )
+        }
+    }
+}
+
+// ── Polar.sh Authenticated Entitlement & Vault Product Key Operations ─────────
+
+const PRODUCT_KEY_SECRET_SERVICE: &str = "nefertiti_product_key";
+
+fn derive_user_secret_aes_key(state: &AppState) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    hasher.update(b"nfrt-user-secret-v1:");
+    hasher.update(state.product_key_secret.as_bytes());
+    let digest = hasher.finalize();
+    let mut key = [0u8; 32];
+    key.copy_from_slice(&digest);
+    key
+}
+
+async fn get_user_email_by_id(state: &AppState, user_id: &str) -> Result<Option<String>, String> {
+    if let Some(pg) = state.pg_pool.as_ref() {
+        let client = pg.get().await.map_err(|e| format!("PG pool error: {}", e))?;
+        let row = client
+            .query_opt("SELECT email FROM users WHERE id = $1", &[&user_id])
+            .await
+            .map_err(|e| format!("PG lookup user email failed: {}", e))?;
+        return Ok(row.map(|r| r.get(0)));
+    }
+    if let Some(db) = state.db.as_ref() {
+        let conn = db.get().map_err(|e| format!("SQLite pool error: {}", e))?;
+        let email: Option<String> = conn
+            .query_row("SELECT email FROM users WHERE id = ?1", [user_id], |r| r.get(0))
+            .optional()
+            .map_err(|e| format!("SQLite lookup user email failed: {}", e))?;
+        return Ok(email);
+    }
+    Err("No database configured".to_string())
+}
+
+async fn save_product_key_to_user_vault(
+    state: &AppState,
+    user_id: &str,
+    product_key: &str,
+) -> Result<(), String> {
+    let aes_key_bytes = derive_user_secret_aes_key(state);
+    let cipher = Aes256Gcm::new(Key::<Aes256Gcm>::from_slice(&aes_key_bytes));
+    let mut nonce_bytes = [0u8; 12];
+    rand::rngs::OsRng.fill_bytes(&mut nonce_bytes);
+    let payload_json = serde_json::to_vec(&json!({
+        "product_key": product_key,
+        "updated_at": chrono::Utc::now().timestamp()
+    }))
+    .map_err(|e| format!("Failed serializing product key secret: {}", e))?;
+
+    let ciphertext = cipher
+        .encrypt(Nonce::from_slice(&nonce_bytes), payload_json.as_ref())
+        .map_err(|_| "AES-256-GCM encryption failed for product key vault entry".to_string())?;
+    let encrypted_hex = hex::encode(ciphertext);
+    let iv_hex = hex::encode(nonce_bytes);
+    let secret_id = Uuid::new_v4().to_string();
+
+    if let Some(pg) = state.pg_pool.as_ref() {
+        let client = pg.get().await.map_err(|e| format!("PG pool error: {}", e))?;
+        client
+            .execute(
+                "INSERT INTO user_secrets (id, user_id, service_name, encrypted_payload, iv, created_at, updated_at)
+                 VALUES ($1, $2, $3, $4, $5, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
+                 ON CONFLICT (user_id, service_name) DO UPDATE SET
+                    encrypted_payload = EXCLUDED.encrypted_payload,
+                    iv = EXCLUDED.iv,
+                    updated_at = CURRENT_TIMESTAMP",
+                &[&secret_id, &user_id, &PRODUCT_KEY_SECRET_SERVICE, &encrypted_hex, &iv_hex],
+            )
+            .await
+            .map_err(|e| format!("PG upsert user_secrets failed: {}", e))?;
+    } else if let Some(db) = state.db.as_ref() {
+        let conn = db.get().map_err(|e| format!("SQLite pool error: {}", e))?;
+        conn.execute(
+            "INSERT INTO user_secrets (id, user_id, service_name, encrypted_payload, iv, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
+             ON CONFLICT(user_id, service_name) DO UPDATE SET
+                encrypted_payload = excluded.encrypted_payload,
+                iv = excluded.iv,
+                updated_at = CURRENT_TIMESTAMP",
+            rusqlite::params![secret_id, user_id, PRODUCT_KEY_SECRET_SERVICE, encrypted_hex, iv_hex],
+        )
+        .map_err(|e| format!("SQLite upsert user_secrets failed: {}", e))?;
+    }
+
+    // Best-effort sync to Vaultwarden so the key is visible in the user's Credentials Vault UI
+    let sync_req = SyncVaultRequest {
+        projects: None,
+        credentials: Some(vec![CredentialPayload {
+            id: format!("nfrt-product-key-{}", user_id),
+            title: "Nefertiti Cloud Product Key".to_string(),
+            username: Some(user_id.to_string()),
+            password: None,
+            url: Some(state.hive_base_url.clone()),
+            notes: Some("Personal Nefertiti Cloud Product Key for hive-gui (automatically managed by your subscription stage).".to_string()),
+            project_id: None,
+            api_key: Some(product_key.to_string()),
+            secret_key: None,
+            custom_fields: None,
+        }]),
+        deleted_credential_ids: None,
+        deleted_project_ids: None,
+    };
+    if let Err(e) = perform_vaultwarden_sync(state, user_id, sync_req).await {
+        tracing::debug!("ℹ️ Best-effort Vaultwarden sync for product key skipped/unavailable: {}", e);
+    }
+
+    Ok(())
+}
+
+async fn read_product_key_from_user_vault(
+    state: &AppState,
+    user_id: &str,
+) -> Result<Option<String>, String> {
+    let row: Option<(String, String)> = if let Some(pg) = state.pg_pool.as_ref() {
+        let client = pg.get().await.map_err(|e| format!("PG pool error: {}", e))?;
+        client
+            .query_opt(
+                "SELECT encrypted_payload, iv FROM user_secrets WHERE user_id = $1 AND service_name = $2",
+                &[&user_id, &PRODUCT_KEY_SECRET_SERVICE],
+            )
+            .await
+            .map_err(|e| format!("PG read user_secrets failed: {}", e))?
+            .map(|r| (r.get(0), r.get(1)))
+    } else if let Some(db) = state.db.as_ref() {
+        let conn = db.get().map_err(|e| format!("SQLite pool error: {}", e))?;
+        conn.query_row(
+            "SELECT encrypted_payload, iv FROM user_secrets WHERE user_id = ?1 AND service_name = ?2",
+            rusqlite::params![user_id, PRODUCT_KEY_SECRET_SERVICE],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()
+        .map_err(|e| format!("SQLite read user_secrets failed: {}", e))?
+    } else {
+        None
+    };
+
+    let Some((enc_hex, iv_hex)) = row else {
+        return Ok(None);
+    };
+    let ciphertext = hex::decode(enc_hex).map_err(|_| "Corrupt encrypted_payload hex".to_string())?;
+    let iv = hex::decode(iv_hex).map_err(|_| "Corrupt iv hex".to_string())?;
+    if iv.len() != 12 {
+        return Err("Invalid AES-GCM IV length".to_string());
+    }
+    let aes_key_bytes = derive_user_secret_aes_key(state);
+    let cipher = Aes256Gcm::new(Key::<Aes256Gcm>::from_slice(&aes_key_bytes));
+    let plain = cipher
+        .decrypt(Nonce::from_slice(&iv), ciphertext.as_ref())
+        .map_err(|_| "Failed decrypting product key from vault".to_string())?;
+    let val: Value =
+        serde_json::from_slice(&plain).map_err(|_| "Corrupt product key JSON in vault".to_string())?;
+    Ok(val
+        .get("product_key")
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string()))
+}
+
+fn format_entitlement_json(
+    ent: &polar_billing::UserEntitlement,
+    stage1_eligible: bool,
+    product_key_plain: Option<String>,
+    polar_configured: bool,
+) -> Value {
+    let now = chrono::Utc::now().timestamp();
+    let effective = ent.effective_state(now);
+    let days_remaining = match effective {
+        "trial_nocard" | "trial_card" => ent
+            .trial_ends_at
+            .map(|end| ((end - now).max(0) + 86_399) / 86_400),
+        "active_paid" => ent
+            .current_period_end
+            .map(|end| ((end - now).max(0) + 86_399) / 86_400),
+        _ => None,
+    };
+
+    json!({
+        "user_id": ent.user_id,
+        "entitlement_state": effective,
+        "stored_state": ent.entitlement_state,
+        "hosted_access_allowed": ent.has_hosted_access(now),
+        "commercial_use_allowed": ent.is_commercial_allowed(now),
+        "has_paid_order": ent.has_paid_order,
+        "polar_status": ent.polar_status,
+        "has_polar_subscription": ent.polar_subscription_id.is_some(),
+        "trial_started_at": ent.trial_started_at,
+        "trial_ends_at": ent.trial_ends_at,
+        "current_period_end": ent.current_period_end,
+        "days_remaining": days_remaining,
+        "has_product_key": ent.product_key_hash.is_some(),
+        "product_key_prefix": ent.product_key_prefix,
+        "product_key": product_key_plain,
+        "stage1_eligible": stage1_eligible,
+        "polar_configured": polar_configured,
+        "plan_name": "Beta",
+        "plan_price_usd": 19,
+        "updated_at": ent.updated_at,
+    })
+}
+
+async fn perform_get_entitlement_status(
+    state: &AppState,
+    user_id: &str,
+) -> Result<serde_json::Value, String> {
+    let ent = polar_billing::get_entitlement_by_user(
+        state.pg_pool.as_ref(),
+        state.db.as_ref(),
+        user_id,
+    )
+    .await?
+    .unwrap_or_else(|| polar_billing::UserEntitlement::empty_for(user_id));
+
+    let email = get_user_email_by_id(state, user_id).await?;
+    let stage1_eligible = if ent.entitlement_state != "none" {
+        false
+    } else if let Some(ref e) = email {
+        if polar_billing::is_disposable_email_domain(e) {
+            false
+        } else {
+            let h = polar_billing::hash_canonical_email(e);
+            !polar_billing::has_claimed_stage1_trial(state.pg_pool.as_ref(), state.db.as_ref(), &h)
+                .await?
+        }
+    } else {
+        false
+    };
+
+    let vault_key = if ent.product_key_hash.is_some() {
+        read_product_key_from_user_vault(state, user_id)
+            .await
+            .unwrap_or(None)
+    } else {
+        None
+    };
+
+    Ok(format_entitlement_json(
+        &ent,
+        stage1_eligible,
+        vault_key,
+        state.polar_config.is_api_configured(),
+    ))
+}
+
+async fn perform_activate_nocard_trial(
+    state: &AppState,
+    user_id: &str,
+) -> Result<serde_json::Value, String> {
+    let email = get_user_email_by_id(state, user_id)
+        .await?
+        .ok_or_else(|| "Account email not found; please sign in with a valid account.".to_string())?;
+
+    if polar_billing::is_disposable_email_domain(&email) {
+        return Err("Disposable email domains are not eligible for the no-card free trial. You can still start the 14-day card-on-file trial.".to_string());
+    }
+
+    let existing = polar_billing::get_entitlement_by_user(
+        state.pg_pool.as_ref(),
+        state.db.as_ref(),
+        user_id,
+    )
+    .await?;
+
+    if let Some(ref ent) = existing {
+        if ent.entitlement_state != "none" {
+            return Err("Your account has already activated a trial or subscription.".to_string());
+        }
+    }
+
+    let email_hash = polar_billing::hash_canonical_email(&email);
+    let newly_claimed = polar_billing::record_stage1_trial_claim(
+        state.pg_pool.as_ref(),
+        state.db.as_ref(),
+        &email_hash,
+        user_id,
+    )
+    .await?;
+
+    if !newly_claimed {
+        return Err("A 14-day no-card free trial has already been claimed for this email. You can continue with the 14-day card-on-file trial or upgrade directly.".to_string());
+    }
+
+    let (ent, product_key) = polar_billing::build_stage1_entitlement(existing, user_id);
+    polar_billing::upsert_entitlement(state.pg_pool.as_ref(), state.db.as_ref(), &ent).await?;
+    save_product_key_to_user_vault(state, user_id, &product_key).await?;
+
+    tracing::info!(
+        "🎉 Activated Stage 1 (14-day no-card) trial for user_id='{}' key_prefix={:?}",
+        user_id,
+        ent.product_key_prefix
+    );
+
+    Ok(format_entitlement_json(
+        &ent,
+        false,
+        Some(product_key),
+        state.polar_config.is_api_configured(),
+    ))
+}
+
+async fn perform_create_polar_checkout(
+    state: &AppState,
+    user_id: &str,
+    allow_trial: bool,
+    success_url_override: Option<&str>,
+) -> Result<serde_json::Value, String> {
+    let email = get_user_email_by_id(state, user_id).await?;
+    let checkout = polar_billing::create_polar_checkout(
+        &state.http_client,
+        &state.polar_config,
+        user_id,
+        email.as_deref(),
+        allow_trial,
+        success_url_override,
+    )
+    .await?;
+
+    let url = checkout
+        .get("url")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| "Polar checkout response missing checkout URL".to_string())?;
+    let id = checkout
+        .get("id")
+        .and_then(|v| v.as_str())
+        .unwrap_or_default();
+
+    Ok(json!({
+        "checkout_id": id,
+        "checkout_url": url,
+        "allow_trial": allow_trial,
+        "is_payment_required": checkout.get("is_payment_required").and_then(|v| v.as_bool()).unwrap_or(!allow_trial),
+    }))
+}
+
+async fn perform_upgrade_trial_early(
+    state: &AppState,
+    user_id: &str,
+) -> Result<serde_json::Value, String> {
+    let ent = polar_billing::get_entitlement_by_user(
+        state.pg_pool.as_ref(),
+        state.db.as_ref(),
+        user_id,
+    )
+    .await?
+    .ok_or_else(|| "No active subscription found for early upgrade.".to_string())?;
+
+    let sub_id = ent
+        .polar_subscription_id
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "No card-on-file trial subscription found. Use checkout with allow_trial=false to upgrade immediately.".to_string())?;
+
+    let updated_sub =
+        polar_billing::end_polar_trial_early(&state.http_client, &state.polar_config, sub_id)
+            .await?;
+
+    let (synced_ent, new_key) = polar_billing::sync_entitlement_from_polar_subscription(
+        state.pg_pool.as_ref(),
+        state.db.as_ref(),
+        user_id,
+        &updated_sub,
+        false, // `order.paid` webhook confirms funds cleared and flips commercial_use_allowed=true
+    )
+    .await?;
+
+    if let Some(ref k) = new_key {
+        let _ = save_product_key_to_user_vault(state, user_id, k).await;
+    }
+
+    let vault_key = match new_key {
+        Some(k) => Some(k),
+        None => read_product_key_from_user_vault(state, user_id)
+            .await
+            .unwrap_or(None),
+    };
+
+    Ok(format_entitlement_json(
+        &synced_ent,
+        false,
+        vault_key,
+        state.polar_config.is_api_configured(),
+    ))
+}
+
+async fn perform_sync_polar_checkout(
+    state: &AppState,
+    user_id: &str,
+    checkout_id: &str,
+) -> Result<serde_json::Value, String> {
+    if checkout_id.trim().is_empty() {
+        return perform_get_entitlement_status(state, user_id).await;
+    }
+
+    let checkout =
+        polar_billing::get_polar_checkout(&state.http_client, &state.polar_config, checkout_id)
+            .await?;
+
+    let status = checkout
+        .get("status")
+        .and_then(|v| v.as_str())
+        .unwrap_or_default();
+
+    // Ensure this checkout belongs to the authenticated user (if external_customer_id is present)
+    if let Some(ext_id) = checkout
+        .get("external_customer_id")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+    {
+        if ext_id != user_id {
+            return Err("Checkout does not belong to the authenticated user.".to_string());
+        }
+    }
+
+    if status == "succeeded" || status == "confirmed" {
+        if let Some(sub_id) = checkout
+            .get("subscription_id")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+        {
+            if let Ok(sub) = polar_billing::get_polar_subscription(
+                &state.http_client,
+                &state.polar_config,
+                sub_id,
+            )
+            .await
+            {
+                let paid_now = checkout
+                    .get("is_payment_required")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false)
+                    && checkout
+                        .get("total_amount")
+                        .and_then(|v| v.as_i64())
+                        .unwrap_or(0)
+                        > 0
+                    && status == "succeeded";
+
+                let (synced_ent, new_key) =
+                    polar_billing::sync_entitlement_from_polar_subscription(
+                        state.pg_pool.as_ref(),
+                        state.db.as_ref(),
+                        user_id,
+                        &sub,
+                        paid_now,
+                    )
+                    .await?;
+
+                if let Some(ref k) = new_key {
+                    let _ = save_product_key_to_user_vault(state, user_id, k).await;
+                }
+                let vault_key = match new_key {
+                    Some(k) => Some(k),
+                    None => read_product_key_from_user_vault(state, user_id)
+                        .await
+                        .unwrap_or(None),
+                };
+
+                return Ok(format_entitlement_json(
+                    &synced_ent,
+                    false,
+                    vault_key,
+                    state.polar_config.is_api_configured(),
+                ));
+            }
+        }
+    }
+
+    perform_get_entitlement_status(state, user_id).await
+}
+
+async fn perform_create_polar_portal(
+    state: &AppState,
+    user_id: &str,
+) -> Result<serde_json::Value, String> {
+    let ent = polar_billing::get_entitlement_by_user(
+        state.pg_pool.as_ref(),
+        state.db.as_ref(),
+        user_id,
+    )
+    .await?;
+
+    let customer_id = ent.as_ref().and_then(|e| e.polar_customer_id.as_deref());
+    let session = polar_billing::create_polar_customer_portal_session(
+        &state.http_client,
+        &state.polar_config,
+        user_id,
+        customer_id,
+    )
+    .await?;
+
+    let portal_url = session
+        .get("customer_portal_url")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| "Polar customer session response missing customer_portal_url".to_string())?;
+
+    Ok(json!({
+        "portal_url": portal_url,
+    }))
+}
+
+async fn perform_rotate_product_key(
+    state: &AppState,
+    user_id: &str,
+) -> Result<serde_json::Value, String> {
+    let mut ent = polar_billing::get_entitlement_by_user(
+        state.pg_pool.as_ref(),
+        state.db.as_ref(),
+        user_id,
+    )
+    .await?
+    .ok_or_else(|| "Activate a free trial or subscription before generating a Product Key.".to_string())?;
+
+    let now = chrono::Utc::now().timestamp();
+    if !ent.has_hosted_access(now) {
+        return Err("Your plan is not active; cannot rotate Product Key.".to_string());
+    }
+
+    let new_key = polar_billing::mint_personal_product_key();
+    ent.product_key_hash = Some(polar_billing::hash_product_key(&new_key));
+    ent.product_key_prefix = Some(polar_billing::product_key_prefix(&new_key));
+    ent.updated_at = now;
+    polar_billing::upsert_entitlement(state.pg_pool.as_ref(), state.db.as_ref(), &ent).await?;
+    save_product_key_to_user_vault(state, user_id, &new_key).await?;
+
+    Ok(format_entitlement_json(
+        &ent,
+        false,
+        Some(new_key),
+        state.polar_config.is_api_configured(),
+    ))
 }
 
 // ── Billing Handlers ──────────────────────────────────────────────────────────
@@ -10689,6 +11384,15 @@ mod tests {
             pq_fifo_queue: pq_paid_bridge::PqFifoQueueState::new(),
             product_key_secret: "phase3-product-key-secret-0123456789".to_string(),
             static_product_keys: vec![],
+            polar_config: polar_billing::PolarConfig {
+                access_token: "polar_oat_test".to_string(),
+                organization_id: "org_test".to_string(),
+                organization_slug: "test-sandbox".to_string(),
+                beta_product_id: "prod_beta_test".to_string(),
+                api_base_url: "http://127.0.0.1:1/v1".to_string(),
+                webhook_secret: "whsec_KioqKioqKioqKioqKioqKioqKioqKioqKioqKioqKio=".to_string(),
+                success_url: "http://127.0.0.1/billing/success?checkout_id={CHECKOUT_ID}".to_string(),
+            },
         }
     }
 
@@ -10702,6 +11406,7 @@ mod tests {
             .route("/api/billing/balance", get(mlkem_required_handler))
             .route("/api/billing/topup", post(mlkem_required_handler))
             .route("/api/billing/history", get(mlkem_required_handler))
+            .route("/api/webhooks/polar", post(polar_webhook_handler))
             .route("/api/chat", post(api_chat_handler))
             .route("/api/admin/users", get(mlkem_required_handler))
             .route("/api/admin/users/:id", delete(mlkem_required_handler))
@@ -10942,10 +11647,12 @@ mod tests {
         unsafe { std::env::set_var("CLOUD_OLLAMA_BASE_URL", format!("http://{}", llm_addr)); }
 
         let state = build_phase3_test_state(None, format!("http://{}", gr_addr));
+        let product_key = pq_paid_bridge::mint_signed_product_key(&state.product_key_secret, "TRIAL", 14);
         let base = spawn_phase3_router(state).await;
         let client = reqwest::Client::new();
 
         let (sid, ss) = establish_test_mlkem_session(&client, &base).await;
+        // Anonymous /api/pq/trial/issue must now be rejected (403) directing users to website sign-in
         let trial_env = encrypt_test_envelope(&sid, &ss, json!({}));
         let trial_resp = client
             .post(format!("{}/api/pq/trial/issue", base))
@@ -10953,9 +11660,9 @@ mod tests {
             .send()
             .await
             .unwrap();
-        assert_eq!(trial_resp.status(), reqwest::StatusCode::OK);
+        assert_eq!(trial_resp.status(), reqwest::StatusCode::FORBIDDEN);
         let trial_dec = decrypt_test_envelope(&ss, &trial_resp.json::<serde_json::Value>().await.unwrap());
-        let product_key = trial_dec["product_key"].as_str().unwrap().to_string();
+        assert_eq!(trial_dec["code"], "AUTH_REQUIRED_FOR_TRIAL");
 
         // First GUARDRAIL_ABUSE_MAX_REFUSALS calls are refused in-memory (never leaking raw LLM output)
         for _ in 0..pq_paid_bridge::GUARDRAIL_ABUSE_MAX_REFUSALS {
@@ -11234,6 +11941,197 @@ mod tests {
         assert_eq!(msgs[0]["tier"], "T2.5");
         assert_eq!(msgs[1]["tier"], "T2.5");
         assert!(msgs[2]["tier"].is_null());
+
+        let _ = std::fs::remove_file(&db_file);
+    }
+
+    #[tokio::test]
+    async fn test_polar_webhook_endpoint_verifies_signature_and_updates_entitlements() {
+        let db_file = std::env::temp_dir().join(format!("nefertiti_polar_wh_{}.db", Uuid::new_v4()));
+        let mgr = SqliteConnectionManager::file(&db_file);
+        let pool = r2d2::Pool::new(mgr).unwrap();
+        init_db(&pool).unwrap();
+        {
+            let conn = pool.get().unwrap();
+            conn.execute(
+                "INSERT INTO users (id, username, email, password_hash, created_at) VALUES ('u_polar_1', 'polar_user', 'polar@nefertitiai.com', 'hash', 100)",
+                [],
+            )
+            .unwrap();
+        }
+
+        let state = build_phase3_test_state(Some(pool.clone()), "http://127.0.0.1:1".to_string());
+        let secret = state.polar_config.webhook_secret.clone();
+        let base = spawn_phase3_router(state).await;
+        let client = reqwest::Client::new();
+        let now = chrono::Utc::now().timestamp();
+
+        // 1. Invalid signature -> 401 Unauthorized
+        let bad_body = br#"{"type":"subscription.created","data":{"id":"sub_bad","status":"trialing"}}"#;
+        let r_bad = client
+            .post(format!("{}/api/webhooks/polar", base))
+            .header("webhook-id", "wh_bad_1")
+            .header("webhook-timestamp", now.to_string())
+            .header("webhook-signature", "v1,AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=")
+            .body(bad_body.to_vec())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_bad.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+        // 2. Valid Stage 2 subscription.created (trialing) -> 200 OK, trial_card, commercial=false
+        let stage2_body = serde_json::to_vec(&json!({
+            "type": "subscription.created",
+            "data": {
+                "id": "sub_live_1",
+                "status": "trialing",
+                "customer_id": "cust_live_1",
+                "trial_end": "2026-12-30T00:00:00Z",
+                "customer": {
+                    "id": "cust_live_1",
+                    "external_id": "u_polar_1",
+                    "email": "polar@nefertitiai.com"
+                }
+            }
+        }))
+        .unwrap();
+        let sig2 = polar_billing::compute_standard_webhook_signature("wh_stage2", now, &stage2_body, &secret).unwrap();
+        let r2 = client
+            .post(format!("{}/api/webhooks/polar", base))
+            .header("webhook-id", "wh_stage2")
+            .header("webhook-timestamp", now.to_string())
+            .header("webhook-signature", sig2.clone())
+            .body(stage2_body.clone())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r2.status(), reqwest::StatusCode::OK);
+        let j2: serde_json::Value = r2.json().await.unwrap();
+        assert_eq!(j2["state"], "trial_card");
+        assert_eq!(j2["commercial_use_allowed"], false);
+        assert_eq!(j2["duplicate"], false);
+
+        // 3. Replay of same webhook-id -> 200 OK with duplicate=true
+        let r2_dup = client
+            .post(format!("{}/api/webhooks/polar", base))
+            .header("webhook-id", "wh_stage2")
+            .header("webhook-timestamp", now.to_string())
+            .header("webhook-signature", sig2)
+            .body(stage2_body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r2_dup.status(), reqwest::StatusCode::OK);
+        let j2_dup: serde_json::Value = r2_dup.json().await.unwrap();
+        assert_eq!(j2_dup["duplicate"], true);
+
+        // 4. Valid Stage 3 order.paid ($19.00) -> 200 OK, active_paid, commercial=true
+        let stage3_body = serde_json::to_vec(&json!({
+            "type": "order.paid",
+            "data": {
+                "id": "ord_live_19",
+                "subscription_id": "sub_live_1",
+                "total_amount": 1900,
+                "customer": { "external_id": "u_polar_1" }
+            }
+        }))
+        .unwrap();
+        let sig3 = polar_billing::compute_standard_webhook_signature("wh_stage3", now, &stage3_body, &secret).unwrap();
+        let r3 = client
+            .post(format!("{}/api/webhooks/polar", base))
+            .header("webhook-id", "wh_stage3")
+            .header("webhook-timestamp", now.to_string())
+            .header("webhook-signature", sig3)
+            .body(stage3_body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r3.status(), reqwest::StatusCode::OK);
+        let j3: serde_json::Value = r3.json().await.unwrap();
+        assert_eq!(j3["state"], "active_paid");
+        assert_eq!(j3["commercial_use_allowed"], true);
+
+        let ent = polar_billing::get_entitlement_by_user(None, Some(&pool), "u_polar_1")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(ent.entitlement_state, "active_paid");
+        assert!(ent.commercial_use_allowed);
+        assert!(ent.product_key_hash.is_some());
+
+        let _ = std::fs::remove_file(&db_file);
+    }
+
+    #[tokio::test]
+    async fn test_stage1_nocard_trial_vault_key_rotation_and_anti_abuse() {
+        let db_file = std::env::temp_dir().join(format!("nefertiti_stage1_{}.db", Uuid::new_v4()));
+        let mgr = SqliteConnectionManager::file(&db_file);
+        let pool = r2d2::Pool::new(mgr).unwrap();
+        init_db(&pool).unwrap();
+        {
+            let conn = pool.get().unwrap();
+            conn.execute(
+                "INSERT INTO users (id, username, email, password_hash, created_at) VALUES ('u_s1', 'alice', 'A.Lice+test@gmail.com', 'hash', 100)",
+                [],
+            ).unwrap();
+            conn.execute(
+                "INSERT INTO users (id, username, email, password_hash, created_at) VALUES ('u_s1_alias', 'alice2', 'alice+second@googlemail.com', 'hash', 101)",
+                [],
+            ).unwrap();
+            conn.execute(
+                "INSERT INTO users (id, username, email, password_hash, created_at) VALUES ('u_disp', 'throwaway', 'bob@mailinator.com', 'hash', 102)",
+                [],
+            ).unwrap();
+        }
+
+        let state = build_phase3_test_state(Some(pool.clone()), "http://127.0.0.1:1".to_string());
+
+        // 1. Disposable email blocked from Stage 1
+        assert!(perform_activate_nocard_trial(&state, "u_disp").await.is_err());
+
+        // 2. Stage 1 activation succeeds once, mints personal NFRT-KEY-..., saves to vault
+        let res1 = perform_activate_nocard_trial(&state, "u_s1").await.unwrap();
+        assert_eq!(res1["entitlement_state"], "trial_nocard");
+        assert_eq!(res1["commercial_use_allowed"], false);
+        assert_eq!(res1["hosted_access_allowed"], true);
+        let key1 = res1["product_key"].as_str().unwrap().to_string();
+        assert!(key1.starts_with("NFRT-KEY-"));
+
+        // Verify persisted encrypted in user_secrets vault
+        let vault_key = read_product_key_from_user_vault(&state, "u_s1").await.unwrap();
+        assert_eq!(vault_key.as_deref(), Some(key1.as_str()));
+
+        // 3. Key authenticates via verify_pq_paid_auth
+        let mut h = HeaderMap::new();
+        h.insert("x-nefertiti-product-key", axum::http::HeaderValue::from_str(&key1).unwrap());
+        let verified = verify_pq_paid_auth(&h, &state).await.expect("Stage 1 key must authenticate");
+        assert_eq!(verified.tier, "TRIAL_NOCARD");
+
+        // 4. Gmail dot + alias variant blocked by canonicalized trial_claims
+        assert!(perform_activate_nocard_trial(&state, "u_s1_alias").await.is_err());
+
+        // 5. Key rotation invalidates old key immediately and activates new key
+        let rot = perform_rotate_product_key(&state, "u_s1").await.unwrap();
+        let key2 = rot["product_key"].as_str().unwrap().to_string();
+        assert_ne!(key1, key2);
+        assert!(verify_pq_paid_auth(&h, &state).await.is_err(), "old key must fail after rotation");
+        let mut h2 = HeaderMap::new();
+        h2.insert("x-nefertiti-product-key", axum::http::HeaderValue::from_str(&key2).unwrap());
+        assert!(verify_pq_paid_auth(&h2, &state).await.is_ok(), "rotated key must authenticate");
+
+        // 6. Account deletion removes user_entitlements, but trial_claims persists against re-signup abuse
+        let _ = perform_delete_account(&state, "u_s1").await;
+        {
+            let conn = pool.get().unwrap();
+            conn.execute(
+                "INSERT INTO users (id, username, email, password_hash, created_at) VALUES ('u_s1_recreated', 'alice_new', 'alice@gmail.com', 'hash', 200)",
+                [],
+            ).unwrap();
+        }
+        assert!(
+            perform_activate_nocard_trial(&state, "u_s1_recreated").await.is_err(),
+            "re-created account with same email must not get another Stage 1 trial"
+        );
 
         let _ = std::fs::remove_file(&db_file);
     }

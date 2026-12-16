@@ -225,6 +225,7 @@ version = "0.1.0"
 dependencies = [
  "aes-gcm",
  "axum",
+ "base64",
  "bcrypt",
  "bytes",
  "chrono",
@@ -248,6 +249,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.10.9",
+ "subtle",
  "tokio",
  "tokio-postgres",
  "tokio-postgres-rustls",

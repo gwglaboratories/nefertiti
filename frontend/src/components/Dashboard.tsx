@@ -6,7 +6,7 @@ import { useVisualViewport } from '../hooks/useVisualViewport';
 import { MessageBubble } from './MessageBubble';
 import type { Message, Agent, ConversationSession } from '../types/hive.types';
 import { 
-  Send, Trash2, Cpu, Activity, Mic, MicOff, Volume2, VolumeX, User, LogOut, Settings, Key,
+  Send, Trash2, Cpu, Activity, Mic, MicOff, Volume2, VolumeX, User, LogOut, Settings, Key, CreditCard,
   History, Plus, MessageSquare, PanelLeftClose, PanelLeftOpen, ShieldAlert, Eye, Bug, ArrowDown, X
 } from 'lucide-react';
 
@@ -195,6 +195,34 @@ const UserMenu: React.FC<UserMenuProps> = ({ isMobile = false, kanbanMode = 'liv
               >
                 <Key size={17} style={{ color: '#c0fd12' }} />
                 <span>Vault Credentials</span>
+              </Link>
+
+              <Link 
+                to="/billing" 
+                onClick={() => setIsOpen(false)} 
+                style={{ 
+                  display: 'flex', 
+                  alignItems: 'center', 
+                  gap: '0.75rem', 
+                  padding: '0.65rem 0.75rem', 
+                  borderRadius: '0.75rem', 
+                  color: '#f8fafc', 
+                  textDecoration: 'none',
+                  fontSize: '0.875rem',
+                  fontWeight: 600,
+                  transition: 'all 0.15s ease'
+                }}
+                onMouseEnter={(e) => {
+                  e.currentTarget.style.backgroundColor = 'rgba(192, 253, 18, 0.12)';
+                  e.currentTarget.style.color = '#c0fd12';
+                }}
+                onMouseLeave={(e) => {
+                  e.currentTarget.style.backgroundColor = 'transparent';
+                  e.currentTarget.style.color = '#f8fafc';
+                }}
+              >
+                <CreditCard size={17} style={{ color: '#c0fd12' }} />
+                <span>Cloud Plan &amp; Billing</span>
               </Link>
 
               {(user?.is_admin || user?.role === 'admin') && (

@@ -419,32 +419,22 @@ export const App: React.FC = () => {
 
   const handleActivateTrial = async () => {
     setTrialModalMetrics(null);
-    setConnecting(true);
     setError(null);
     setBanner(null);
+    const baseUrl = (settings.hive_backend_url || 'https://www.nefertitiai.com').replace(/\/+$/, '');
+    const billingUrl = `${baseUrl}/billing`;
     try {
       if (isTauriRuntime()) {
         await SecurityBridge.dismissTrialOffer(false);
-        const status = await SecurityBridge.activateFree14DayTrial(settings.hive_backend_url);
-        setHiveStatus(status);
-        const [s, caps, sk] = await Promise.all([
-          SecurityBridge.getSettings(),
-          SecurityBridge.getHostedMcpCapabilities(),
-          SecurityBridge.vaultGetSubscriptionKeyStatus(),
-        ]);
-        setSettings(s);
-        setMcpCaps(caps);
-        setSubKeyStatus(sk);
-        setTab('hive');
-        setBanner(
-          'Your free 14-day trial is active with quantum-safe encryption! Unlock your Password Vault to save the trial key for next time.'
-        );
       }
+      window.open(billingUrl, '_blank', 'noopener,noreferrer');
+      setTab('hive');
+      setBanner(
+        `Opened ${billingUrl} in your browser. Sign in to activate your 14-day free trial (or subscribe to Beta), then paste your personal Product Key below.`
+      );
     } catch (e: unknown) {
       setTab('hive');
       setError(e instanceof Error ? e.message : String(e));
-    } finally {
-      setConnecting(false);
     }
   };
 

@@ -70,3 +70,46 @@ export interface BillingTransaction {
   description?: string;
   created_at: number;
 }
+
+export type EntitlementState =
+  | 'none'
+  | 'trial_nocard'
+  | 'trial_card'
+  | 'active_paid'
+  | 'past_due'
+  | 'expired'
+  | 'revoked';
+
+export interface EntitlementStatus {
+  user_id: string;
+  entitlement_state: EntitlementState;
+  stored_state: string;
+  hosted_access_allowed: boolean;
+  commercial_use_allowed: boolean;
+  has_paid_order: boolean;
+  polar_status?: string | null;
+  has_polar_subscription: boolean;
+  trial_started_at?: number | null;
+  trial_ends_at?: number | null;
+  current_period_end?: number | null;
+  days_remaining?: number | null;
+  has_product_key: boolean;
+  product_key_prefix?: string | null;
+  product_key?: string | null;
+  stage1_eligible: boolean;
+  polar_configured: boolean;
+  plan_name: string;
+  plan_price_usd: number;
+  updated_at: number;
+}
+
+export interface PolarCheckoutResponse {
+  checkout_id: string;
+  checkout_url: string;
+  allow_trial: boolean;
+  is_payment_required: boolean;
+}
+
+export interface PolarPortalResponse {
+  portal_url: string;
+}
