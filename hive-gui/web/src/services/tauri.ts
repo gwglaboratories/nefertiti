@@ -40,6 +40,9 @@ export const SecurityBridge = {
   async runPostureScan(): Promise<PostureReport> {
     return invoke<PostureReport>('run_posture_scan');
   },
+  async getPassiveSecurityFindings(): Promise<LocalFinding[]> {
+    return invoke<LocalFinding[]>('get_passive_security_findings');
+  },
   async getPacketStatus(): Promise<PacketCaptureStatus> {
     return invoke<PacketCaptureStatus>('get_packet_status');
   },

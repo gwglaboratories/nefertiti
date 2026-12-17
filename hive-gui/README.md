@@ -2,13 +2,13 @@
 
 **Nefertiti Hive GUI** is a privacy-first, **offline-by-default** native desktop application (Rust + Tauri v2 + React) that brings together the entire local Nefertiti experience into a single downloadable package:
 
-- **Overview** — Local security posture score, OS firewall status, packet buffer count, Local Routa status, and Local Vault status
-- **Auditable Network Monitor** — Native Linux `AF_PACKET` raw packet capture across all interfaces into a volatile 50,000-packet ring buffer (zero automatic disk logging) with a smooth scrollbar, **`Ctrl+F` audit search bar**, Pause/Freeze, CSV/JSON export, and Active Sockets view
-- **Chat & Queen Goal Confirmation** — Offline-by-default local LLM chat (`127.0.0.1`) with automatic multi-step goal decomposition into local Routa Kanban backlog cards
+- **Overview & Quick Start Guide** — Local security posture score, OS firewall status, always-on passive intrusion alerts, Laya Decision Model background downloader, bundled NeMo Guardrails integrity verification (required for Paid Plan compatibility), Local Routa status, and Local Vault status
+- **Auditable Network Monitor & Passive Intrusion Detection** — Native Linux `AF_PACKET` raw packet capture across all interfaces into a volatile 50,000-packet ring buffer (zero automatic disk logging) with live passive port-scan, sensitive-port probe, and offline-mode leak alerting directly into **Security Alerts**, plus **`Ctrl+F` audit search**, Pause/Freeze, CSV/JSON export, and Active Sockets view
+- **Chat & Queen Goal Confirmation** — Offline-by-default local LLM chat (`127.0.0.1`) with clarifying questions, automatic multi-step goal decomposition, background task approval, and synthesized chat completion notifications
 - **Routa Kanban Board** — Bundled native **`routa`** sidecar binary (`127.0.0.1`) with Backlog → To Do → In Progress → Review → Done columns plus an embedded Full Routa UI toggle
 - **Local Encrypted Credential Vault** — PBKDF2-HMAC-SHA256 (200,000 iterations) + AES-256-GCM local vault (`0600` file on your PC, zero cloud credential storage) with a **pre-built `Nefertiti Paid Subscription Key` container**
-- **Post-Quantum Encrypted Paid Plan Bridge** — Opt-in **NIST FIPS 203 ML-KEM-768 + AES-256-GCM** encrypted tunnel connecting your PC to Nefertiti's hosted No-Logs LLM API pass-through, Hosted Hive Mind MCP capability discovery, and ephemeral FIFO Backlog Queue (all user data purged post-processing)
-- **95% Local CPU / RAM Load Monitor** — Automatically detects sustained ≥ 95% local CPU or RAM load in Offline Mode and offers a free, no-credit-card, no-personal-info 14-day Paid Plan trial
+- **Post-Quantum Encrypted Paid Plan Bridge** — Opt-in **NIST FIPS 203 ML-KEM-768 + AES-256-GCM** encrypted tunnel connecting your PC to Nefertiti's hosted No-Logs LLM API pass-through, Hosted Hive Mind MCP capability discovery, and ephemeral FIFO Backlog Queue (all user data processed in RAM and purged post-processing)
+- **95% Local CPU / RAM Load Monitor** — Automatically detects sustained ≥ 95% local CPU or RAM load in Offline Mode and directs users to activate a **7-day free trial (card on file via Polar)** or Beta monthly subscription at `https://www.nefertitiai.com/billing`
 
 ---
 
@@ -57,11 +57,12 @@ ollama serve
 You can change the local LLM URL or model name anytime in the **Settings** tab.
 
 ### Step 6 — Optional: Activate a Paid Plan (Post-Quantum Encrypted Bridge)
-When you purchase a subscription (or activate a 14-day free trial):
-1. Unlock **Local Vault** and paste your Product Key (e.g. `NFRT-PRO-XXXX-XXXX`) into the pre-built **`Nefertiti Paid Subscription Key`** container.
-2. Open **Plan & PQ Bridge**, confirm your Hosted Nefertiti Server URL, and click **Establish Post-Quantum Paid Bridge**.
-3. The app performs a live **ML-KEM-768 (FIPS 203)** key exchange (`/api/mlkem/public-key` → `/api/mlkem/exchange`) and encrypts Paid Plan LLM pass-through calls, Hosted Hive Mind MCP syncs, and Kanban FIFO Backlog dispatches with **AES-256-GCM** + `X-Ephemeral-Purge: true`.
-4. Click **Disconnect & Wipe PQ Keys** anytime to return to 100% Offline Mode.
+When you subscribe to Beta (or start a **7-day free trial** with card on file via Polar at `https://www.nefertitiai.com/billing`):
+1. Sign in at `https://www.nefertitiai.com/billing`, start your 7-day free trial or Paid Beta subscription, and copy your personal Product Key (`NFRT-KEY-...`, also saved in your web Vault).
+2. Unlock **Local Vault** in `hive-gui` (or open **Cloud Plan** directly) and paste your Product Key into the pre-built **`Nefertiti Paid Subscription Key`** container.
+3. Open **Cloud Plan**, confirm your Hosted Nefertiti Server URL, and click **Connect Cloud Plan** (requires unmodified bundled **NeMo Guardrails** — removing or modifying Guardrails violates Terms of Service and disables Paid Plan compatibility).
+4. The app performs a live **ML-KEM-768 (FIPS 203)** key exchange (`/api/mlkem/public-key` → `/api/mlkem/exchange`) and encrypts Paid Plan LLM pass-through calls, Hosted Hive Mind MCP syncs, and Kanban FIFO Backlog dispatches with **AES-256-GCM** + `X-Ephemeral-Purge: true`.
+5. Click **Disconnect (Go Offline)** anytime to return to 100% Offline Mode.
 
 ---
 
@@ -137,7 +138,7 @@ hive-gui/
 │       ├── chat_router.rs     # Offline local LLM router, Queen Goal Confirmation & PQ Paid pass-through
 │       ├── pq_bridge.rs       # NIST FIPS 203 ML-KEM-768 + AES-256-GCM post-quantum bridge
 │       ├── hive_bridge.rs     # Paid Plan MCP capability discovery & ephemeral FIFO queue dispatcher
-│       ├── resource_monitor.rs# 95% CPU / RAM monitor triggering 14-day free trial offer
+│       ├── resource_monitor.rs# 95% CPU / RAM monitor prompting 7-day Polar trial via website
 │       └── commands.rs        # Tauri IPC handlers
 └── web/                       # Embedded React 19 + TypeScript + Vite UI
 ```

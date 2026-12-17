@@ -15,6 +15,7 @@ import { HiveBridgePanel } from './components/HiveBridgePanel';
 import { KanbanPanel } from './components/KanbanPanel';
 import { NetworkMonitor } from './components/NetworkMonitor';
 import { OverviewPanel } from './components/OverviewPanel';
+import { QuickStartModal } from './components/QuickStartModal';
 import { SettingsPanel } from './components/SettingsPanel';
 import { TrialOfferModal } from './components/TrialOfferModal';
 import { VaultPanel } from './components/VaultPanel';
@@ -106,6 +107,23 @@ export const App: React.FC = () => {
   const [banner, setBanner] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [unreadChatResults, setUnreadChatResults] = useState(0);
+  const [passiveFindings, setPassiveFindings] = useState<LocalFinding[]>([]);
+  const [showQuickStart, setShowQuickStart] = useState<boolean>(() => {
+    try {
+      return window.localStorage.getItem('nefertiti_hive_quickstart_seen_v1') !== 'true';
+    } catch {
+      return false;
+    }
+  });
+
+  const closeQuickStart = () => {
+    setShowQuickStart(false);
+    try {
+      window.localStorage.setItem('nefertiti_hive_quickstart_seen_v1', 'true');
+    } catch {
+      // ignore storage errors
+    }
+  };
 
   const runScan = useCallback(async () => {
     if (!isTauriRuntime()) return;
@@ -124,13 +142,14 @@ export const App: React.FC = () => {
   const refreshNetwork = useCallback(async () => {
     if (!isTauriRuntime()) return;
     try {
-      const [snap, pktStatus, rStatus, engStatus, vStatus, skStatus] = await Promise.all([
+      const [snap, pktStatus, rStatus, engStatus, vStatus, skStatus, passive] = await Promise.all([
         SecurityBridge.getNetworkSnapshot(),
         SecurityBridge.getPacketStatus(),
         SecurityBridge.routaStatus(),
         SecurityBridge.enginesStatus().catch(() => null),
         SecurityBridge.vaultStatus(),
         SecurityBridge.vaultGetSubscriptionKeyStatus(),
+        SecurityBridge.getPassiveSecurityFindings().catch(() => [] as LocalFinding[]),
       ]);
       setNetwork(snap);
       setPacketStatus(pktStatus);
@@ -138,6 +157,7 @@ export const App: React.FC = () => {
       if (engStatus) setEnginesStatus(engStatus);
       setVaultStatus(vStatus);
       setSubKeyStatus(skStatus);
+      setPassiveFindings(passive);
     } catch (e: unknown) {
       setError(e instanceof Error ? e.message : String(e));
     }
@@ -453,8 +473,15 @@ export const App: React.FC = () => {
       detected_at: f.detected_at ?? new Date().toISOString(),
       remediation_report: f.remediation_report ?? null,
     }));
-    return [...local, ...hive];
-  }, [posture, hiveOverview]);
+    const seenIds = new Set(local.map((f) => f.id));
+    const uniquePassive = passiveFindings.filter((f) => !seenIds.has(f.id));
+    return [...uniquePassive, ...local, ...hive];
+  }, [posture, hiveOverview, passiveFindings]);
+
+  const uniquePassiveCount = useMemo(() => {
+    const localIds = new Set((posture?.findings ?? []).map((f) => f.id));
+    return passiveFindings.filter((f) => f.status !== 'remediated' && !localIds.has(f.id)).length;
+  }, [posture, passiveFindings]);
 
   const openCount = combinedFindings.filter((f) => f.status !== 'remediated').length;
 
@@ -612,6 +639,8 @@ export const App: React.FC = () => {
             onScan={runScan}
             onStartLayaDownload={handleStartLayaDownload}
             onCancelLayaDownload={handleCancelLayaDownload}
+            onOpenQuickStart={() => setShowQuickStart(true)}
+            passiveAlertCount={uniquePassiveCount}
             onNavigate={setTab}
           />
         )}
@@ -651,6 +680,7 @@ export const App: React.FC = () => {
             settings={settings}
             hiveStatus={hiveStatus}
             subKeyStatus={subKeyStatus}
+            guardrailsIntegrity={enginesStatus?.guardrails_integrity ?? null}
             hiveOverview={hiveOverview}
             mcpCaps={mcpCaps}
             connecting={connecting}
@@ -674,6 +704,19 @@ export const App: React.FC = () => {
           />
         )}
       </main>
+
+      {showQuickStart && (
+        <QuickStartModal
+          posture={posture}
+          enginesStatus={enginesStatus}
+          vaultStatus={vaultStatus}
+          hiveStatus={hiveStatus}
+          onScan={runScan}
+          onStartLayaDownload={handleStartLayaDownload}
+          onNavigate={setTab}
+          onClose={closeQuickStart}
+        />
+      )}
 
       {trialModalMetrics && !hiveStatus.paid_plan_enabled && (
         <TrialOfferModal

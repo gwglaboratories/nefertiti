@@ -12,8 +12,8 @@
 //!   buffer and displaying a clear non-root `setcap` privilege hint.
 
 use crate::models::{
-    CaptureMode, NetworkSnapshot, PacketBatchResponse, PacketCaptureStatus, PacketDirection,
-    PacketRecord, PrivacyClass,
+    CaptureMode, LocalFinding, NetworkSnapshot, PacketBatchResponse, PacketCaptureStatus,
+    PacketDirection, PacketRecord, PrivacyClass,
 };
 use crate::net_monitor::is_loopback_or_unspecified;
 use chrono::{SecondsFormat, Utc};
@@ -240,6 +240,148 @@ impl PacketCaptureEngine {
         };
 
         PacketBatchResponse { status, packets }
+    }
+
+    /// Passive RAM-only intrusion & unauthorized-access anomaly analyzer.
+    /// Surfaces live alerts into the Security Alerts (`FindingsPanel`) tab without writing logs to disk:
+    /// 1. Inbound port-scan bursts (remote host probing >= 8 distinct local ports).
+    /// 2. Repeated inbound probes to sensitive service ports (SSH/RDP/DB/Docker/Nefertiti).
+    /// 3. Unexpected external network traffic from Nefertiti while running in Offline Mode.
+    pub fn detect_passive_anomalies(
+        &self,
+        latest_net: Option<&NetworkSnapshot>,
+        local_only_mode: bool,
+    ) -> Vec<LocalFinding> {
+        const SENSITIVE_PORTS: &[u16] = &[22, 23, 2375, 3306, 3389, 5432, 6379, 27017, 42617];
+        const PORT_SCAN_DISTINCT_THRESHOLD: usize = 8;
+        const SENSITIVE_PROBE_COUNT_THRESHOLD: usize = 5;
+
+        let mut findings: Vec<LocalFinding> = Vec::new();
+        let now_iso = Utc::now().to_rfc3339();
+
+        let mut inbound_ports_by_ip: HashMap<String, HashSet<u16>> = HashMap::new();
+        let mut sensitive_hits: HashMap<(String, u16), usize> = HashMap::new();
+        let mut offline_nefertiti_dests: HashMap<String, usize> = HashMap::new();
+
+        if let Ok(guard) = self.inner.read() {
+            // Analyze the most recent 5,000 packets in RAM
+            let start = guard.records.len().saturating_sub(5_000);
+            for rec in guard.records.iter().skip(start) {
+                // 1 & 2: Inbound non-loopback traffic anomalies
+                if matches!(rec.direction, PacketDirection::Inbound)
+                    && !is_loopback_or_unspecified(&rec.src_ip)
+                {
+                    if let Some(dst_port) = rec.dst_port {
+                        inbound_ports_by_ip
+                            .entry(rec.src_ip.clone())
+                            .or_default()
+                            .insert(dst_port);
+
+                        if SENSITIVE_PORTS.contains(&dst_port) {
+                            *sensitive_hits
+                                .entry((rec.src_ip.clone(), dst_port))
+                                .or_insert(0) += 1;
+                        }
+                    }
+                }
+
+                // 3: Unexpected external Nefertiti traffic in Offline Mode
+                if local_only_mode
+                    && rec.is_nefertiti_process
+                    && matches!(rec.privacy_class, PrivacyClass::External)
+                {
+                    let target = match rec.dst_port {
+                        Some(p) => format!("{}:{}", rec.dst_ip, p),
+                        None => rec.dst_ip.clone(),
+                    };
+                    *offline_nefertiti_dests.entry(target).or_insert(0) += 1;
+                }
+            }
+        }
+
+        // Also inspect latest OS socket snapshot for offline-mode external connections
+        if local_only_mode {
+            if let Some(net) = latest_net {
+                for c in &net.connections {
+                    if c.is_nefertiti_process && matches!(c.privacy_class, PrivacyClass::External) {
+                        let target = format!("{}:{}", c.remote_addr, c.remote_port);
+                        *offline_nefertiti_dests.entry(target).or_insert(0) += 1;
+                    }
+                }
+            }
+        }
+
+        let mut scan_ips: Vec<(String, usize)> = inbound_ports_by_ip
+            .into_iter()
+            .filter(|(_, ports)| ports.len() >= PORT_SCAN_DISTINCT_THRESHOLD)
+            .map(|(ip, ports)| (ip, ports.len()))
+            .collect();
+        scan_ips.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+
+        for (src_ip, port_count) in scan_ips.into_iter().take(10) {
+            findings.push(LocalFinding {
+                id: format!("passive-portscan-{}", src_ip),
+                severity: "HIGH".to_string(),
+                category: "network-intrusion".to_string(),
+                title: format!("Passive Intrusion Alert: Port Scan From {}", src_ip),
+                description: format!(
+                    "Passive network monitor detected {} distinct destination ports probed by remote host {} in recent traffic.",
+                    port_count, src_ip
+                ),
+                target: src_ip.clone(),
+                recommendation: "Verify your host firewall rules and consider blocking this remote IP if unrecognized.".to_string(),
+                source: "passive-monitor".to_string(),
+                status: "open".to_string(),
+                detected_at: now_iso.clone(),
+                remediation_report: None,
+            });
+        }
+
+        let mut sens_list: Vec<((String, u16), usize)> = sensitive_hits
+            .into_iter()
+            .filter(|(_, count)| *count >= SENSITIVE_PROBE_COUNT_THRESHOLD)
+            .collect();
+        sens_list.sort_by(|a, b| b.1.cmp(&a.1));
+
+        for ((src_ip, port), count) in sens_list.into_iter().take(10) {
+            findings.push(LocalFinding {
+                id: format!("passive-sensitive-probe-{}-{}", src_ip, port),
+                severity: "HIGH".to_string(),
+                category: "unauthorized-access".to_string(),
+                title: format!("Repeated Inbound Access Probes on Port {} ({})", port, src_ip),
+                description: format!(
+                    "Passive monitor observed {} inbound packets from {} targeting sensitive local port {}.",
+                    count, src_ip, port
+                ),
+                target: format!("{}:{}", src_ip, port),
+                recommendation: "Ensure strong authentication/key-only access and restrict inbound ingress to trusted IPs.".to_string(),
+                source: "passive-monitor".to_string(),
+                status: "open".to_string(),
+                detected_at: now_iso.clone(),
+                remediation_report: None,
+            });
+        }
+
+        for (target, count) in offline_nefertiti_dests.into_iter().take(10) {
+            findings.push(LocalFinding {
+                id: format!("passive-offline-leak-{}", target),
+                severity: "HIGH".to_string(),
+                category: "unauthorized-access".to_string(),
+                title: format!("Unexpected External Traffic in Offline Mode ({})", target),
+                description: format!(
+                    "Nefertiti is in Offline Mode, yet {} external packet(s)/connection(s) were observed targeting {}.",
+                    count, target
+                ),
+                target,
+                recommendation: "Inspect the Network Monitor tab to confirm whether Web Research or a Cloud Plan was intentionally enabled.".to_string(),
+                source: "passive-monitor".to_string(),
+                status: "open".to_string(),
+                detected_at: now_iso.clone(),
+                remediation_report: None,
+            });
+        }
+
+        findings
     }
 
     pub fn export_json(&self) -> Result<String, String> {
@@ -1498,5 +1640,83 @@ mod tests {
         assert!(csv.starts_with("seq,timestamp,interface,"));
         assert!(csv.contains("\"SYN,ACK\""));
         assert!(csv.contains("\"packet, \"\"124\"\"\""));
+    }
+
+    #[test]
+    fn test_passive_intrusion_detector_flags_port_scan_sensitive_probe_and_offline_leak() {
+        let engine = PacketCaptureEngine::new(500, vec![]);
+
+        // 1. Port scan from 203.0.113.55 across 10 distinct local ports
+        for port in 8000..8010u16 {
+            engine.push_record(PacketRecord {
+                seq: 0,
+                timestamp: "2026-12-17T00:00:00Z".to_string(),
+                interface: "eth0".to_string(),
+                direction: PacketDirection::Inbound,
+                protocol: "TCP".to_string(),
+                src_ip: "203.0.113.55".to_string(),
+                src_port: Some(50000 + port),
+                dst_ip: "10.0.0.5".to_string(),
+                dst_port: Some(port),
+                length: 60,
+                flags: "SYN".to_string(),
+                info: "SYN".to_string(),
+                process_name: None,
+                pid: None,
+                is_nefertiti_process: false,
+                privacy_class: PrivacyClass::External,
+            });
+        }
+
+        // 2. Repeated SSH probes (port 22) from 198.51.100.9
+        for i in 0..6u16 {
+            engine.push_record(PacketRecord {
+                seq: 0,
+                timestamp: "2026-12-17T00:00:01Z".to_string(),
+                interface: "eth0".to_string(),
+                direction: PacketDirection::Inbound,
+                protocol: "TCP".to_string(),
+                src_ip: "198.51.100.9".to_string(),
+                src_port: Some(41000 + i),
+                dst_ip: "10.0.0.5".to_string(),
+                dst_port: Some(22),
+                length: 60,
+                flags: "SYN".to_string(),
+                info: "SSH probe".to_string(),
+                process_name: Some("sshd".to_string()),
+                pid: Some(42),
+                is_nefertiti_process: false,
+                privacy_class: PrivacyClass::External,
+            });
+        }
+
+        // 3. Unexpected external Nefertiti outbound packet while in Offline Mode
+        engine.push_record(PacketRecord {
+            seq: 0,
+            timestamp: "2026-12-17T00:00:02Z".to_string(),
+            interface: "eth0".to_string(),
+            direction: PacketDirection::Outbound,
+            protocol: "TCP".to_string(),
+            src_ip: "10.0.0.5".to_string(),
+            src_port: Some(54321),
+            dst_ip: "198.51.100.77".to_string(),
+            dst_port: Some(443),
+            length: 120,
+            flags: "PSH,ACK".to_string(),
+            info: "unexpected".to_string(),
+            process_name: Some("nefertiti-hive-manager".to_string()),
+            pid: Some(99),
+            is_nefertiti_process: true,
+            privacy_class: PrivacyClass::External,
+        });
+
+        let findings = engine.detect_passive_anomalies(None, true);
+        assert!(findings.iter().any(|f| f.id == "passive-portscan-203.0.113.55"));
+        assert!(findings.iter().any(|f| f.id == "passive-sensitive-probe-198.51.100.9-22"));
+        assert!(findings.iter().any(|f| f.id == "passive-offline-leak-198.51.100.77:443"));
+
+        // When NOT in offline mode, the offline-leak finding should not be emitted
+        let online_findings = engine.detect_passive_anomalies(None, false);
+        assert!(!online_findings.iter().any(|f| f.id.starts_with("passive-offline-leak-")));
     }
 }

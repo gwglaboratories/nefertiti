@@ -12,6 +12,7 @@ import {
 import type {
   AppSettings,
   AppTab,
+  GuardrailsIntegrityStatus,
   HiveConnectionStatus,
   HiveOverviewData,
   HostedMcpCapabilities,
@@ -22,6 +23,7 @@ interface Props {
   settings: AppSettings;
   hiveStatus: HiveConnectionStatus;
   subKeyStatus: SubscriptionKeyStatus | null;
+  guardrailsIntegrity?: GuardrailsIntegrityStatus | null;
   hiveOverview: HiveOverviewData | null;
   mcpCaps: HostedMcpCapabilities | null;
   connecting: boolean;
@@ -44,6 +46,7 @@ export const HiveBridgePanel: React.FC<Props> = ({
   settings,
   hiveStatus,
   subKeyStatus,
+  guardrailsIntegrity,
   hiveOverview,
   mcpCaps,
   connecting,
@@ -75,8 +78,11 @@ export const HiveBridgePanel: React.FC<Props> = ({
     setAuthToken('');
   };
 
+  const guardrailsBlocked = Boolean(guardrailsIntegrity && !guardrailsIntegrity.verified);
+
   const canConnect =
     !connecting &&
+    !guardrailsBlocked &&
     backendUrl.trim().length > 0 &&
     (authToken.trim().length > 0 || Boolean(subKeyStatus?.configured));
 
@@ -95,6 +101,23 @@ export const HiveBridgePanel: React.FC<Props> = ({
           Offline by default. Connect a Cloud Plan for faster private AI chat and cloud task processing — protected with quantum-safe encryption, and your data is deleted immediately after processing.
         </p>
       </div>
+
+      {/* Guardrails Tamper / Paid Plan Incompatibility Warning */}
+      {guardrailsBlocked && (
+        <div
+          className="card"
+          style={{
+            borderColor: 'rgba(248, 113, 113, 0.55)',
+            background: 'rgba(127, 29, 29, 0.28)',
+            color: '#fecaca',
+            fontSize: '0.82rem',
+            lineHeight: 1.5,
+          }}
+        >
+          <strong>Paid Plan Unavailable — NeMo Guardrails Integrity Failed:</strong>{' '}
+          {guardrailsIntegrity?.reason ?? 'Bundled NeMo Guardrails files were removed or modified.'} Removing or modifying Guardrails violates Nefertiti&apos;s Terms of Service and makes this installation incompatible with the Paid Plan.
+        </div>
+      )}
 
       {/* Encryption Status Card */}
       <div

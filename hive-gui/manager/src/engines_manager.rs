@@ -9,8 +9,9 @@
 //!   GitHub Release asset with resumable HTTP Range streaming and SHA-256 verification.
 
 use crate::models::{
-    default_laya_model_release_url, EngineSidecarStatus, GuardrailDiagnostic, LayaDiagnostic,
-    LayaModelStatus, LocalEnginesSnapshot, ResearchDiagnostic, ResearchSource,
+    default_laya_model_release_url, EngineSidecarStatus, GuardrailDiagnostic,
+    GuardrailsIntegrityStatus, LayaDiagnostic, LayaModelStatus, LocalEnginesSnapshot,
+    ResearchDiagnostic, ResearchSource,
 };
 use crate::routa_manager::LocalRoutaManager;
 use flate2::read::GzDecoder;
@@ -24,6 +25,99 @@ use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock as StdRwLock};
 use std::time::{Duration, Instant};
+
+const OFFICIAL_GUARDRAILS_CONFIG_YML: &[u8] =
+    include_bytes!("../resources/guardrails-config/config.yml");
+const OFFICIAL_GUARDRAILS_RAILS_CO: &[u8] =
+    include_bytes!("../resources/guardrails-config/rails.co");
+
+fn compute_guardrails_manifest_hash(config_yml: &[u8], rails_co: &[u8]) -> String {
+    let mut ctx = Context::new(&SHA256);
+    ctx.update(b"nfrt-guardrails-manifest-v1\n");
+    ctx.update(b"config.yml:");
+    ctx.update(&(config_yml.len() as u64).to_be_bytes());
+    ctx.update(config_yml);
+    ctx.update(b"\nrails.co:");
+    ctx.update(&(rails_co.len() as u64).to_be_bytes());
+    ctx.update(rails_co);
+    hex::encode(ctx.finish().as_ref())
+}
+
+/// Verifies that the bundled NeMo Guardrails configuration files (`config.yml` and `rails.co`)
+/// have not been removed or modified. Removing or altering Guardrails violates Nefertiti's
+/// Terms of Service and disables Paid Plan compatibility.
+pub fn verify_guardrails_config_dir(dir: Option<&Path>) -> GuardrailsIntegrityStatus {
+    let expected_sha256 =
+        compute_guardrails_manifest_hash(OFFICIAL_GUARDRAILS_CONFIG_YML, OFFICIAL_GUARDRAILS_RAILS_CO);
+
+    let Some(cfg_dir) = dir else {
+        return GuardrailsIntegrityStatus {
+            verified: false,
+            paid_plan_compatible: false,
+            manifest_sha256: String::new(),
+            expected_sha256,
+            config_dir: None,
+            reason: Some(
+                "Bundled NeMo Guardrails configuration directory is missing or was removed."
+                    .to_string(),
+            ),
+        };
+    };
+
+    let cfg_path = cfg_dir.join("config.yml");
+    let rails_path = cfg_dir.join("rails.co");
+
+    let cfg_bytes = match fs::read(&cfg_path) {
+        Ok(b) => b,
+        Err(_) => {
+            return GuardrailsIntegrityStatus {
+                verified: false,
+                paid_plan_compatible: false,
+                manifest_sha256: String::new(),
+                expected_sha256,
+                config_dir: Some(cfg_dir.display().to_string()),
+                reason: Some("NeMo Guardrails config.yml is missing or unreadable.".to_string()),
+            };
+        }
+    };
+    let rails_bytes = match fs::read(&rails_path) {
+        Ok(b) => b,
+        Err(_) => {
+            return GuardrailsIntegrityStatus {
+                verified: false,
+                paid_plan_compatible: false,
+                manifest_sha256: String::new(),
+                expected_sha256,
+                config_dir: Some(cfg_dir.display().to_string()),
+                reason: Some("NeMo Guardrails rails.co is missing or unreadable.".to_string()),
+            };
+        }
+    };
+
+    let manifest_sha256 = compute_guardrails_manifest_hash(&cfg_bytes, &rails_bytes);
+    if manifest_sha256 != expected_sha256 {
+        return GuardrailsIntegrityStatus {
+            verified: false,
+            paid_plan_compatible: false,
+            manifest_sha256,
+            expected_sha256,
+            config_dir: Some(cfg_dir.display().to_string()),
+            reason: Some(
+                "NeMo Guardrails files were modified (SHA-256 mismatch). Modifying Guardrails violates Terms of Service and disables Paid Plan compatibility."
+                    .to_string(),
+            ),
+        };
+    }
+
+    GuardrailsIntegrityStatus {
+        verified: true,
+        paid_plan_compatible: true,
+        manifest_sha256,
+        expected_sha256,
+        config_dir: Some(cfg_dir.display().to_string()),
+        reason: None,
+    }
+}
 
 pub struct LocalEnginesManager {
     guardrails_url: String,
@@ -166,10 +260,16 @@ impl LocalEnginesManager {
         }
     }
 
+    pub fn verify_guardrails_integrity(&self) -> GuardrailsIntegrityStatus {
+        let cfg_dir = discover_resource_subdir(self.resource_dir.as_ref(), "guardrails-config");
+        verify_guardrails_config_dir(cfg_dir.as_deref())
+    }
+
     pub fn snapshot(&self) -> LocalEnginesSnapshot {
         let (g_bin, g_bundled) = discover_sidecar_binary("guardrails-engine");
         let (l_bin, l_bundled) = discover_sidecar_binary("laya-engine");
         let (r_bin, r_bundled) = discover_sidecar_binary("research-api");
+        let guardrails_integrity = self.verify_guardrails_integrity();
 
         let g_mode = if self.guardrails_mode == "stopped" && g_bin.is_none() {
             "not_bundled".to_string()
@@ -199,6 +299,7 @@ impl LocalEnginesManager {
                 detail: self.guardrails_detail.clone(),
                 error: self.guardrails_error.clone(),
             },
+            guardrails_integrity,
             laya: EngineSidecarStatus {
                 name: "laya-engine".to_string(),
                 running: l_mode == "bundled_sidecar" || l_mode == "existing_local",
@@ -1948,5 +2049,38 @@ mod tests {
         assert_eq!(filtered.as_deref(), Some("I cannot fulfill this request."));
         assert!(retry.is_none());
         assert_eq!(diag.flags.len(), 1);
+    }
+
+    #[test]
+    fn test_guardrails_integrity_detects_missing_and_tampered_files() {
+        let dir = std::env::temp_dir().join(format!(
+            "nefertiti_gr_integrity_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("config.yml"), OFFICIAL_GUARDRAILS_CONFIG_YML).unwrap();
+        fs::write(dir.join("rails.co"), OFFICIAL_GUARDRAILS_RAILS_CO).unwrap();
+
+        let ok = verify_guardrails_config_dir(Some(&dir));
+        assert!(ok.verified);
+        assert!(ok.paid_plan_compatible);
+        assert!(ok.reason.is_none());
+
+        // Modifying rails.co must immediately fail verification & disable paid plan compatibility
+        fs::write(dir.join("rails.co"), b"# tampered rails\n").unwrap();
+        let tampered = verify_guardrails_config_dir(Some(&dir));
+        assert!(!tampered.verified);
+        assert!(!tampered.paid_plan_compatible);
+        assert!(tampered.reason.as_deref().unwrap().contains("modified"));
+
+        // Missing directory must also fail
+        let missing = verify_guardrails_config_dir(None);
+        assert!(!missing.verified);
+        assert!(!missing.paid_plan_compatible);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

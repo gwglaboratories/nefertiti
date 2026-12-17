@@ -180,7 +180,10 @@ pub async fn run_posture_scan(
     state: State<'_, SharedManagerState>,
 ) -> Result<PostureReport, String> {
     let settings = state.settings.read().await.clone();
-    let report = tokio::task::spawn_blocking(move || {
+    let local_only_mode = state.hive.read().await.local_only_mode;
+    let gr_integrity = state.engines.read().await.verify_guardrails_integrity();
+
+    let (net, mut rep) = tokio::task::spawn_blocking(move || {
         let net = capture_network_snapshot(&settings.trusted_hosts);
         let rep = run_local_posture_scan(&settings.extra_scan_paths, &net);
         (net, rep)
@@ -188,9 +191,53 @@ pub async fn run_posture_scan(
     .await
     .map_err(|e| format!("Posture scan worker failed: {}", e))?;
 
-    *state.last_network.write().await = Some(report.0);
-    *state.last_posture.write().await = Some(report.1.clone());
-    Ok(report.1)
+    // Merge live passive intrusion / unauthorized-access anomalies into Security Alerts
+    let passive = state
+        .packet_engine
+        .detect_passive_anomalies(Some(&net), local_only_mode);
+    for pf in passive {
+        if !rep.findings.iter().any(|f| f.id == pf.id) {
+            rep.posture_score = rep.posture_score.saturating_sub(10);
+            rep.findings.push(pf);
+        }
+    }
+
+    // Flag NeMo Guardrails tampering as a CRITICAL security alert
+    if !gr_integrity.verified {
+        rep.posture_score = rep.posture_score.saturating_sub(25);
+        rep.findings.push(crate::models::LocalFinding {
+            id: "local-guardrails-integrity-failed".to_string(),
+            severity: "CRITICAL".to_string(),
+            category: "guardrails-integrity".to_string(),
+            title: "NeMo Guardrails Integrity Check Failed (Paid Plan Incompatible)".to_string(),
+            description: gr_integrity.reason.unwrap_or_else(|| {
+                "Bundled NeMo Guardrails files were removed or modified.".to_string()
+            }),
+            target: gr_integrity
+                .config_dir
+                .unwrap_or_else(|| "resources/guardrails-config".to_string()),
+            recommendation: "Reinstall the official Nefertiti Hive package to restore unmodified NeMo Guardrails and Paid Plan compatibility.".to_string(),
+            source: "local".to_string(),
+            status: "open".to_string(),
+            detected_at: chrono::Utc::now().to_rfc3339(),
+            remediation_report: None,
+        });
+    }
+
+    *state.last_network.write().await = Some(net);
+    *state.last_posture.write().await = Some(rep.clone());
+    Ok(rep)
+}
+
+#[tauri::command]
+pub async fn get_passive_security_findings(
+    state: State<'_, SharedManagerState>,
+) -> Result<Vec<crate::models::LocalFinding>, String> {
+    let local_only_mode = state.hive.read().await.local_only_mode;
+    let last_net = state.last_network.read().await.clone();
+    Ok(state
+        .packet_engine
+        .detect_passive_anomalies(last_net.as_ref(), local_only_mode))
 }
 
 #[tauri::command]
@@ -1549,6 +1596,24 @@ pub async fn connect_hive(
     let url = backend_url.trim().trim_end_matches('/').to_string();
     if url.is_empty() {
         return Err("Hosted Hive Backend URL is required.".to_string());
+    }
+
+    // Enforce NeMo Guardrails integrity before allowing Paid Plan connectivity (ToS requirement)
+    let gr_integrity = state.engines.read().await.verify_guardrails_integrity();
+    if !gr_integrity.verified {
+        let detail = gr_integrity.reason.unwrap_or_else(|| {
+            "Bundled NeMo Guardrails files are missing or modified.".to_string()
+        });
+        let msg = format!(
+            "Paid Plan incompatible: {} Removing or modifying NeMo Guardrails violates Nefertiti's Terms of Service. Reinstall the official package to restore Paid Plan access.",
+            detail
+        );
+        let mut guard = state.hive.write().await;
+        guard.connected = false;
+        guard.local_only_mode = true;
+        guard.paid_plan_enabled = false;
+        guard.last_error = Some(msg.clone());
+        return Err(msg);
     }
 
     // Resolve credential: explicit input OR automatically read from the pre-built Local Vault Subscription Key container

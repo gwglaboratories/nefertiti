@@ -586,6 +586,20 @@ export const ChatPanel: React.FC<Props> = ({
                       Confirm Your Task Plan
                     </div>
 
+                    <div
+                      style={{
+                        fontSize: '0.74rem',
+                        color: '#94a3b8',
+                        marginBottom: '0.55rem',
+                        lineHeight: 1.45,
+                      }}
+                    >
+                      Approved tasks run autonomously in the background and notify you here when complete.{' '}
+                      <span style={{ color: '#fde68a' }}>
+                        Note: local background tasks may cause a temporary performance slowdown even on high-end hardware.
+                      </span>
+                    </div>
+
                     <ol style={{ margin: '0 0 0.65rem 1.2rem', padding: 0, fontSize: '0.8rem', color: '#cbd5e1', display: 'flex', flexDirection: 'column', gap: '0.35rem' }}>
                       {proposal.suggested_steps.map((step, i) => (
                         <li key={i}>

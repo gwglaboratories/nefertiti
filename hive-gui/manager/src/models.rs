@@ -290,8 +290,19 @@ pub struct LayaModelStatus {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GuardrailsIntegrityStatus {
+    pub verified: bool,
+    pub paid_plan_compatible: bool,
+    pub manifest_sha256: String,
+    pub expected_sha256: String,
+    pub config_dir: Option<String>,
+    pub reason: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LocalEnginesSnapshot {
     pub guardrails: EngineSidecarStatus,
+    pub guardrails_integrity: GuardrailsIntegrityStatus,
     pub laya: EngineSidecarStatus,
     pub research: EngineSidecarStatus,
     pub laya_model: LayaModelStatus,

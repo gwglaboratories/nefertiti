@@ -216,8 +216,18 @@ export interface LayaModelStatus {
   error: string | null;
 }
 
+export interface GuardrailsIntegrityStatus {
+  verified: boolean;
+  paid_plan_compatible: boolean;
+  manifest_sha256: string;
+  expected_sha256: string;
+  config_dir: string | null;
+  reason: string | null;
+}
+
 export interface LocalEnginesSnapshot {
   guardrails: EngineSidecarStatus;
+  guardrails_integrity?: GuardrailsIntegrityStatus;
   laya: EngineSidecarStatus;
   research: EngineSidecarStatus;
   laya_model: LayaModelStatus;

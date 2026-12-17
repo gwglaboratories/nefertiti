@@ -41,6 +41,8 @@ interface Props {
   onScan: () => void;
   onStartLayaDownload: () => void;
   onCancelLayaDownload: () => void;
+  onOpenQuickStart: () => void;
+  passiveAlertCount: number;
   onNavigate: (tab: AppTab) => void;
 }
 
@@ -57,10 +59,13 @@ export const OverviewPanel: React.FC<Props> = ({
   onScan,
   onStartLayaDownload,
   onCancelLayaDownload,
+  onOpenQuickStart,
+  passiveAlertCount,
   onNavigate,
 }) => {
   const [dismissedModelBanner, setDismissedModelBanner] = useState(false);
   const layaModel = enginesStatus?.laya_model ?? null;
+  const guardrailsIntegrity = enginesStatus?.guardrails_integrity ?? null;
   const formatMb = (bytes: number) => `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
   const score = posture?.posture_score ?? 100;
   const scoreColor = score >= 85 ? '#34d399' : score >= 60 ? '#fbbf24' : '#f87171';
@@ -68,6 +73,7 @@ export const OverviewPanel: React.FC<Props> = ({
   const openHive = (hiveOverview?.security_agent?.findings ?? []).filter(
     (f) => f.status !== 'remediated'
   ).length;
+  const totalOpenAlerts = openLocal + openHive + passiveAlertCount;
   const nefertitiExternal = network?.nefertiti_external_count ?? 0;
 
   return (
@@ -86,6 +92,10 @@ export const OverviewPanel: React.FC<Props> = ({
         </div>
 
         <div style={{ display: 'flex', gap: '0.5rem', flexWrap: 'wrap' }}>
+          <button className="btn" onClick={onOpenQuickStart}>
+            <ShieldCheck size={14} color="#c0fd12" />
+            <span>Quick Start</span>
+          </button>
           <button className="btn" onClick={() => onNavigate('chat')}>
             <MessageSquare size={14} />
             <span>Open Chat</span>
@@ -100,6 +110,31 @@ export const OverviewPanel: React.FC<Props> = ({
           </button>
         </div>
       </div>
+
+      {/* Guardrails Tamper / Paid Plan Incompatibility Alert */}
+      {guardrailsIntegrity && !guardrailsIntegrity.verified && (
+        <div
+          className="card"
+          style={{
+            borderColor: 'rgba(248, 113, 113, 0.55)',
+            background: 'rgba(127, 29, 29, 0.28)',
+            display: 'flex',
+            alignItems: 'flex-start',
+            gap: '0.7rem',
+          }}
+        >
+          <ShieldAlert size={20} color="#f87171" style={{ flexShrink: 0, marginTop: '2px' }} />
+          <div>
+            <div style={{ fontWeight: 800, fontSize: '0.9rem', color: '#fecaca' }}>
+              NeMo Guardrails Integrity Failed — Paid Plan Incompatible
+            </div>
+            <div style={{ fontSize: '0.79rem', color: '#fca5a5', marginTop: '0.15rem', lineHeight: 1.45 }}>
+              {guardrailsIntegrity.reason ?? 'Bundled NeMo Guardrails files were removed or modified.'}{' '}
+              Removing or modifying Guardrails violates Nefertiti&apos;s Terms of Service and disables Paid Plan access. Reinstall the official package to restore compatibility.
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* Offline-by-Default / Cloud Plan Status Banner */}
       <div
@@ -214,13 +249,13 @@ export const OverviewPanel: React.FC<Props> = ({
               fontSize: '1.5rem',
               fontWeight: 800,
               marginTop: '0.35rem',
-              color: openLocal + openHive === 0 ? '#34d399' : '#fbbf24',
+              color: totalOpenAlerts === 0 ? '#34d399' : '#fbbf24',
             }}
           >
-            {openLocal + openHive}
+            {totalOpenAlerts}
           </div>
           <div style={{ fontSize: '0.77rem', color: '#94a3b8', marginTop: '0.2rem' }}>
-            {openLocal} on this PC{hiveStatus.connected ? ` · ${openHive} in cloud` : ''}
+            {openLocal} scan{passiveAlertCount > 0 ? ` · ${passiveAlertCount} live passive` : ' · passive scan active'}{hiveStatus.connected ? ` · ${openHive} cloud` : ''}
           </div>
         </div>
 
@@ -230,17 +265,30 @@ export const OverviewPanel: React.FC<Props> = ({
           </div>
           <div
             style={{
-              fontSize: '1.2rem',
+              fontSize: '1.15rem',
               fontWeight: 800,
               marginTop: '0.45rem',
-              color: enginesStatus?.guardrails.running ? '#34d399' : '#94a3b8',
+              color:
+                guardrailsIntegrity && !guardrailsIntegrity.verified
+                  ? '#f87171'
+                  : enginesStatus?.guardrails.running
+                  ? '#34d399'
+                  : '#94a3b8',
             }}
           >
-            {enginesStatus?.guardrails.running ? 'READY' : 'STANDBY'}
+            {guardrailsIntegrity && !guardrailsIntegrity.verified
+              ? 'TAMPERED'
+              : enginesStatus?.guardrails.running
+              ? 'READY · VERIFIED'
+              : 'VERIFIED'}
           </div>
           <div style={{ fontSize: '0.75rem', color: '#94a3b8', marginTop: '0.25rem', display: 'flex', alignItems: 'center', gap: '0.3rem' }}>
-            <ShieldCheck size={12} />
-            <span>{enginesStatus?.guardrails.detail ?? 'Local loopback safety filter'}</span>
+            <ShieldCheck size={12} color={guardrailsIntegrity && !guardrailsIntegrity.verified ? '#f87171' : '#34d399'} />
+            <span>
+              {guardrailsIntegrity && !guardrailsIntegrity.verified
+                ? 'Paid Plan disabled (ToS)'
+                : enginesStatus?.guardrails.detail ?? 'Bundled safety filter (required for Paid Plan)'}
+            </span>
           </div>
         </div>
 

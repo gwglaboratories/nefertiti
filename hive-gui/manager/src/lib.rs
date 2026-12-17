@@ -17,7 +17,8 @@ use commands::{
     dismiss_trial_offer, engines_start_or_connect, engines_status, engines_stop,
     establish_pq_tunnel, export_audit_json, export_packets_csv, export_packets_json,
     fetch_hive_overview, get_hive_status, get_hosted_mcp_capabilities, get_network_snapshot,
-    get_packet_status, get_packets, get_settings, get_system_resources, kanban_commit_goal,
+    get_packet_status, get_packets, get_passive_security_findings, get_settings,
+    get_system_resources, kanban_commit_goal,
     kanban_create_card, kanban_delegate_next_backlog_fifo, kanban_delete_card, kanban_get_board,
     kanban_move_card, kanban_poll_cloud_jobs, laya_model_cancel_download,
     laya_model_import_archive, laya_model_start_download, laya_model_status,
@@ -116,6 +117,7 @@ pub fn run() {
             // Security & Packet Monitor
             get_network_snapshot,
             run_posture_scan,
+            get_passive_security_findings,
             get_packet_status,
             get_packets,
             set_packet_capture_paused,
