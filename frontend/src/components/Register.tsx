@@ -373,41 +373,127 @@ export const Register: React.FC = () => {
 
       {/* Google SSO Completion Modal (Invitation Code & 18+/Policy Consent) */}
       {showGoogleInviteModal && (
-        <div style={{ position: 'fixed', inset: 0, backgroundColor: 'rgba(0,0,0,0.5)', backdropFilter: 'blur(4px)', display: 'flex', alignItems: 'center', justifyContent: 'center', zIndex: 50, padding: '1rem' }}>
+        <div
+          style={{
+            position: 'fixed',
+            inset: 0,
+            backgroundColor: 'rgba(4, 6, 12, 0.8)',
+            backdropFilter: 'blur(8px)',
+            WebkitBackdropFilter: 'blur(8px)',
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'center',
+            zIndex: 50,
+            padding: '1rem',
+          }}
+        >
           <motion.div
-            initial={{ opacity: 0, scale: 0.9 }}
-            animate={{ opacity: 1, scale: 1 }}
-            style={{ width: '100%', maxWidth: '24rem', backgroundColor: '#ffffff', borderRadius: '1.25rem', padding: '1.5rem', boxShadow: '0 20px 25px -5px rgba(0,0,0,0.1)', border: '1px solid rgba(212, 175, 55, 0.2)' }}
+            initial={{ opacity: 0, scale: 0.94, y: 10 }}
+            animate={{ opacity: 1, scale: 1, y: 0 }}
+            style={{
+              width: '100%',
+              maxWidth: '26rem',
+              background: 'linear-gradient(180deg, rgba(20, 23, 34, 0.98) 0%, rgba(12, 14, 22, 0.99) 100%)',
+              borderRadius: '1.5rem',
+              padding: '1.75rem',
+              boxShadow: '0 24px 64px rgba(0, 0, 0, 0.72), 0 0 36px rgba(192, 253, 18, 0.08)',
+              border: '1px solid rgba(192, 253, 18, 0.3)',
+              color: '#f8fafc',
+            }}
           >
-            <div style={{ textAlign: 'center', marginBottom: '1.25rem' }}>
-              <div style={{ width: '3.5rem', height: '3.5rem', margin: '0 auto 0.75rem', backgroundColor: 'var(--gold-muted)', borderRadius: '1rem', display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
-                <Key size={28} style={{ color: 'var(--gold-dark)' }} />
+            <div style={{ textAlign: 'center', marginBottom: '1.35rem' }}>
+              <div
+                style={{
+                  width: '3.5rem',
+                  height: '3.5rem',
+                  margin: '0 auto 0.9rem',
+                  backgroundColor: 'rgba(192, 253, 18, 0.12)',
+                  border: '1px solid rgba(192, 253, 18, 0.35)',
+                  borderRadius: '1rem',
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'center',
+                  boxShadow: '0 0 24px rgba(192, 253, 18, 0.14)',
+                }}
+              >
+                <Key size={26} style={{ color: '#c0fd12' }} />
               </div>
-              <h3 style={{ fontSize: '1.25rem', fontWeight: 700, color: 'var(--gold-dark)', margin: '0 0 0.25rem 0' }}>
+              <h3 style={{ fontSize: '1.3rem', fontWeight: 800, color: '#ffffff', margin: '0 0 0.4rem 0', letterSpacing: '-0.02em' }}>
                 {googleNeedsInvite ? 'Complete Beta Registration' : 'Confirm Age & Policies'}
               </h3>
-              <p style={{ fontSize: '0.875rem', color: '#64748b', margin: 0, lineHeight: 1.4 }}>
+              <p style={{ fontSize: '0.84rem', color: '#94a3b8', margin: 0, lineHeight: 1.55 }}>
                 {googleNeedsInvite
-                  ? 'Please enter your beta invitation code and confirm your age and policy acceptance to finish Google sign-up.'
-                  : 'Please confirm that you are 18 or older and accept our policies to finish Google sign-up.'}
+                  ? 'Enter your beta invitation code and confirm your age and policy acceptance to finish signing up with Google.'
+                  : 'Confirm that you are 18 or older and accept our policies to finish signing up with Google.'}
               </p>
             </div>
 
             {error && (
-              <div style={{ padding: '0.75rem', backgroundColor: '#fef2f2', border: '1px solid #fee2e2', borderRadius: '0.5rem', color: '#dc2626', fontSize: '0.875rem', marginBottom: '1rem' }}>
+              <div
+                style={{
+                  padding: '0.75rem 0.9rem',
+                  backgroundColor: 'rgba(239, 68, 68, 0.14)',
+                  border: '1px solid rgba(248, 113, 113, 0.4)',
+                  borderRadius: '0.75rem',
+                  color: '#fecaca',
+                  fontSize: '0.82rem',
+                  lineHeight: 1.45,
+                  marginBottom: '1rem',
+                }}
+              >
                 {error}
               </div>
             )}
 
             {googleNeedsInvite && (
-              <div style={{ marginBottom: '1rem' }}>
-                <input
-                  type="text"
-                  value={invitationCode}
-                  onChange={(e) => updateInvitationCode(e.target.value)}
-                  placeholder="Enter Beta Code (e.g. NEF-BETA-2026)"
-                  style={{ width: '100%', padding: '0.75rem 1rem', border: '1px solid rgba(212, 175, 55, 0.3)', borderRadius: '0.75rem', fontSize: '0.875rem', color: '#0f172a', outline: 'none', boxSizing: 'border-box' }}
-                />
+              <div style={{ marginBottom: '1.1rem' }}>
+                <label
+                  htmlFor="register-beta-code-input"
+                  style={{
+                    display: 'block',
+                    fontSize: '0.72rem',
+                    fontWeight: 700,
+                    letterSpacing: '0.08em',
+                    textTransform: 'uppercase',
+                    color: '#94a3b8',
+                    marginBottom: '0.45rem',
+                  }}
+                >
+                  Beta Invitation Code
+                </label>
+                <div style={{ position: 'relative' }}>
+                  <Key
+                    size={16}
+                    style={{
+                      position: 'absolute',
+                      left: '0.9rem',
+                      top: '50%',
+                      transform: 'translateY(-50%)',
+                      color: '#c0fd12',
+                      pointerEvents: 'none',
+                    }}
+                  />
+                  <input
+                    id="register-beta-code-input"
+                    type="text"
+                    value={invitationCode}
+                    onChange={(e) => updateInvitationCode(e.target.value)}
+                    placeholder="e.g. NEF-BETA-YYW4Z"
+                    style={{
+                      width: '100%',
+                      padding: '0.8rem 1rem 0.8rem 2.55rem',
+                      backgroundColor: '#080b13',
+                      border: '1px solid rgba(192, 253, 18, 0.3)',
+                      borderRadius: '0.85rem',
+                      fontSize: '0.9rem',
+                      fontFamily: 'var(--mono)',
+                      letterSpacing: '0.04em',
+                      color: '#ffffff',
+                      outline: 'none',
+                      boxSizing: 'border-box',
+                    }}
+                  />
+                </div>
               </div>
             )}
 
@@ -416,8 +502,12 @@ export const Register: React.FC = () => {
               style={{
                 display: 'flex',
                 alignItems: 'flex-start',
-                gap: '0.55rem',
-                marginBottom: '1.25rem',
+                gap: '0.65rem',
+                marginBottom: '1.35rem',
+                padding: '0.8rem 0.9rem',
+                borderRadius: '0.85rem',
+                backgroundColor: 'rgba(255, 255, 255, 0.03)',
+                border: '1px solid rgba(255, 255, 255, 0.09)',
                 cursor: 'pointer',
               }}
             >
@@ -426,15 +516,15 @@ export const Register: React.FC = () => {
                 type="checkbox"
                 checked={consentAccepted}
                 onChange={(e) => updateConsentAccepted(e.target.checked)}
-                style={{ marginTop: '0.15rem', width: '1rem', height: '1rem', flexShrink: 0, cursor: 'pointer' }}
+                style={{ marginTop: '0.15rem', width: '1rem', height: '1rem', flexShrink: 0, cursor: 'pointer', accentColor: '#c0fd12' }}
               />
-              <span style={{ fontSize: '0.8rem', color: '#334155', lineHeight: 1.4 }}>
-                I confirm that I am at least <strong>18 years old</strong> and agree to the{' '}
-                <Link to="/terms-of-service" target="_blank" rel="noopener noreferrer" style={{ color: 'var(--gold-dark)', textDecoration: 'underline' }}>
+              <span style={{ fontSize: '0.8rem', color: '#cbd5e1', lineHeight: 1.5 }}>
+                I confirm that I am at least <strong style={{ color: '#ffffff' }}>18 years old</strong> and agree to the{' '}
+                <Link to="/terms-of-service" target="_blank" rel="noopener noreferrer" style={{ color: '#c0fd12', textDecoration: 'underline', fontWeight: 600 }}>
                   Terms of Service
                 </Link>{' '}
                 and{' '}
-                <Link to="/privacy-policy" target="_blank" rel="noopener noreferrer" style={{ color: 'var(--gold-dark)', textDecoration: 'underline' }}>
+                <Link to="/privacy-policy" target="_blank" rel="noopener noreferrer" style={{ color: '#c0fd12', textDecoration: 'underline', fontWeight: 600 }}>
                   Privacy Policy
                 </Link>
                 .
@@ -445,7 +535,17 @@ export const Register: React.FC = () => {
               <button
                 type="button"
                 onClick={() => setShowGoogleInviteModal(false)}
-                style={{ flex: 1, padding: '0.75rem', border: '1px solid #cbd5e1', backgroundColor: '#f8fafc', borderRadius: '0.75rem', color: '#475569', fontWeight: 600, fontSize: '0.875rem', cursor: 'pointer' }}
+                style={{
+                  flex: 1,
+                  padding: '0.8rem 1rem',
+                  border: '1px solid rgba(255, 255, 255, 0.14)',
+                  backgroundColor: 'rgba(255, 255, 255, 0.05)',
+                  borderRadius: '0.85rem',
+                  color: '#cbd5e1',
+                  fontWeight: 600,
+                  fontSize: '0.875rem',
+                  cursor: 'pointer',
+                }}
               >
                 Cancel
               </button>
@@ -453,7 +553,19 @@ export const Register: React.FC = () => {
                 type="button"
                 disabled={loading || !consentAccepted || (googleNeedsInvite && !invitationCode.trim())}
                 onClick={() => handleGoogleLogin(null, invitationCode, consentAccepted)}
-                style={{ flex: 1, padding: '0.75rem', border: 'none', backgroundColor: 'var(--gold-dark)', borderRadius: '0.75rem', color: '#ffffff', fontWeight: 600, fontSize: '0.875rem', cursor: loading || !consentAccepted || (googleNeedsInvite && !invitationCode.trim()) ? 'not-allowed' : 'pointer', opacity: loading || !consentAccepted || (googleNeedsInvite && !invitationCode.trim()) ? 0.6 : 1 }}
+                style={{
+                  flex: 1.35,
+                  padding: '0.8rem 1rem',
+                  border: 'none',
+                  backgroundColor: '#c0fd12',
+                  borderRadius: '0.85rem',
+                  color: '#08090d',
+                  fontWeight: 800,
+                  fontSize: '0.875rem',
+                  boxShadow: '0 6px 22px rgba(192, 253, 18, 0.25)',
+                  cursor: loading || !consentAccepted || (googleNeedsInvite && !invitationCode.trim()) ? 'not-allowed' : 'pointer',
+                  opacity: loading || !consentAccepted || (googleNeedsInvite && !invitationCode.trim()) ? 0.45 : 1,
+                }}
               >
                 {loading ? 'Submitting...' : 'Complete Sign Up'}
               </button>
