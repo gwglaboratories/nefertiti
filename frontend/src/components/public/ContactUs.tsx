@@ -50,9 +50,9 @@ export const ContactUs: React.FC = () => (
       <div className="pub-container">
         <div className="pub-cta">
           <div className="pub-icon" style={{ margin: '0 auto 1.25rem' }}><Rocket size={24} /></div>
-          <h2 className="pub-h2">Looking for the beta signup?</h2>
-          <p className="pub-lead" style={{ marginBottom: '2rem' }}>Get early access to Nefertiti AI as soon as it's ready.</p>
-          <Link to="/chat-with-nefertiti" className="pub-btn pub-btn-primary" id="contact-beta">Access Beta</Link>
+          <h2 className="pub-h2">Ready to try Nefertiti AI?</h2>
+          <p className="pub-lead" style={{ marginBottom: '2rem' }}>Download the free desktop app for Windows, macOS, or Linux — no invitation code required.</p>
+          <Link to="/download" className="pub-btn pub-btn-primary" id="contact-download">Download Nefertiti</Link>
         </div>
       </div>
     </section>

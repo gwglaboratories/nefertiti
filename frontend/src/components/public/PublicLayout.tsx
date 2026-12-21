@@ -4,7 +4,7 @@ import { Menu, X } from 'lucide-react';
 import '../../styles/public.css';
 import { FEATURES } from '../../config/features';
 
-export const GITHUB_URL = 'https://github.com';
+export const GITHUB_URL = 'https://github.com/gwglaboratories/nefertiti';
 export const CONTACT_EMAIL = 'support@gwglaboratories.com';
 
 interface Props {
@@ -53,8 +53,8 @@ export const PublicLayout: React.FC<Props> = ({ title, description, children }) 
           <NavLink to="/our-mission" className={linkCls} id="nav-mission">Our Mission</NavLink>
           {FEATURES.auth && <NavLink to="/login" className={linkCls} id="nav-login">Sign in</NavLink>}
           {FEATURES.auth && FEATURES.registration && <NavLink to="/register" className={linkCls} id="nav-register">Register</NavLink>}
-          <Link to="/chat-with-nefertiti" className="pub-btn pub-btn-primary pub-btn-sm" id="nav-chat">
-            Chat with Nefertiti
+          <Link to="/download" className="pub-btn pub-btn-primary pub-btn-sm" id="nav-download">
+            Download Nefertiti
           </Link>
         </nav>
       </header>
@@ -75,16 +75,16 @@ export const PublicLayout: React.FC<Props> = ({ title, description, children }) 
           <div>
             <h4>Site Map</h4>
             <Link to="/">Home</Link>
+            <Link to="/download">Download</Link>
             <Link to="/contact-us">Contact Us</Link>
             <Link to="/our-mission">Our Mission</Link>
-            <Link to="/chat-with-nefertiti">Chat with Nefertiti</Link>
             {FEATURES.auth && <Link to="/login">Sign in</Link>}
             {FEATURES.auth && FEATURES.registration && <Link to="/register">Register</Link>}
           </div>
           <div>
             <h4>Get Involved</h4>
-            <Link to="/open-beta-waitlist-signup">Open beta waitlist</Link>
-            <Link to="/closed-beta-waitlist-signup">Closed beta testing</Link>
+            <Link to="/download">Download Desktop App</Link>
+            <Link to="/billing">Upgrade to Cloud Plan</Link>
             <a href={GITHUB_URL} target="_blank" rel="noopener noreferrer">GitHub</a>
             <Link to="/privacy-policy">Privacy Policy</Link>
             <Link to="/terms-of-service">Terms of Service</Link>

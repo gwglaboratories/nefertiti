@@ -4,6 +4,7 @@ import {
   Circle,
   Cpu,
   Download,
+  ExternalLink,
   KeyRound,
   Link2,
   MessageSquare,
@@ -11,6 +12,7 @@ import {
   Sparkles,
   X,
 } from 'lucide-react';
+import { SecurityBridge } from '../services/tauri';
 import type {
   AppTab,
   HiveConnectionStatus,
@@ -18,6 +20,8 @@ import type {
   PostureReport,
   VaultStatus,
 } from '../types/security';
+
+const OLLAMA_DOWNLOAD_URL = 'https://ollama.com/download';
 
 interface Props {
   posture: PostureReport | null;
@@ -44,11 +48,14 @@ export const QuickStartModal: React.FC<Props> = ({
   const layaDownloading = Boolean(enginesStatus?.laya_model?.downloading);
   const vaultReady = Boolean(vaultStatus?.initialized);
   const scanDone = Boolean(posture?.scanned_at);
-  const guardrailsOk = enginesStatus?.guardrails_integrity?.verified ?? true;
 
   const jump = (tab: AppTab) => {
     onNavigate(tab);
     onClose();
+  };
+
+  const openExternal = (url: string) => {
+    SecurityBridge.openExternalUrl(url).catch(() => {});
   };
 
   return (
@@ -268,11 +275,31 @@ export const QuickStartModal: React.FC<Props> = ({
                   4. Start Chatting (Offline Ollama or Hosted Cloud Plan)
                 </div>
                 <div style={{ fontSize: '0.77rem', color: '#94a3b8', marginTop: '0.15rem' }}>
-                  Chat offline with a local Ollama model on gaming-PC hardware, or connect a <strong>Cloud Plan</strong> (7-day card trial or Paid Beta via nefertitiai.com/billing) for post-quantum encrypted, RAM-only server offloading with zero logs.
+                  Chat offline with a local Ollama model on gaming-PC hardware, or connect a <strong>Cloud Plan</strong> (7-day card trial or Paid Beta via{' '}
+                  <a
+                    href="https://www.nefertitiai.com/billing"
+                    onClick={(e) => {
+                      e.preventDefault();
+                      openExternal('https://www.nefertitiai.com/billing');
+                    }}
+                    style={{ color: '#38bdf8', textDecoration: 'underline' }}
+                  >
+                    nefertitiai.com/billing
+                  </a>
+                  ) for post-quantum encrypted, RAM-only server offloading with zero logs.
                 </div>
               </div>
             </div>
-            <div style={{ display: 'flex', gap: '0.4rem' }}>
+            <div style={{ display: 'flex', gap: '0.4rem', flexWrap: 'wrap' }}>
+              <button
+                type="button"
+                className="btn"
+                onClick={() => openExternal(OLLAMA_DOWNLOAD_URL)}
+                title="Open https://ollama.com/download in your browser"
+              >
+                <ExternalLink size={14} color="#38bdf8" />
+                <span>Download Ollama</span>
+              </button>
               <button type="button" className="btn" onClick={() => jump('chat')}>
                 <MessageSquare size={14} />
                 <span>Chat</span>
@@ -283,21 +310,6 @@ export const QuickStartModal: React.FC<Props> = ({
               </button>
             </div>
           </div>
-        </div>
-
-        {/* Built-in NeMo Guardrails Policy Notice */}
-        <div
-          style={{
-            padding: '0.75rem 0.9rem',
-            borderRadius: '0.65rem',
-            background: guardrailsOk ? 'rgba(52, 211, 153, 0.09)' : 'rgba(239, 68, 68, 0.14)',
-            border: `1px solid ${guardrailsOk ? 'rgba(52, 211, 153, 0.35)' : 'rgba(248, 113, 113, 0.45)'}`,
-            fontSize: '0.77rem',
-            color: guardrailsOk ? '#a7f3d0' : '#fecaca',
-            lineHeight: 1.5,
-          }}
-        >
-          <strong>Built-in NeMo Guardrails ({guardrailsOk ? 'Verified' : 'Integrity Warning'}):</strong> NeMo Guardrails ships bundled to inhibit illegal or explicit content. Any removal or modification of Guardrails violates our Terms of Service and makes this installation incompatible with the Paid Plan.
         </div>
 
         <div style={{ display: 'flex', justifyContent: 'flex-end' }}>

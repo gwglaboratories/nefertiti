@@ -501,7 +501,7 @@ impl LocalEnginesManager {
                 })
                 .filter(|s| !s.is_empty())
                 .unwrap_or_else(|| "direct-http".to_string());
-            self.research_detail = Some(format!("T2/T2.5 Research API ready ({})", backends));
+            self.research_detail = Some(format!("Research API ready ({})", backends));
             self.research_error = None;
             return;
         }
@@ -540,7 +540,7 @@ impl LocalEnginesManager {
                                 .filter(|s| !s.is_empty())
                                 .unwrap_or_else(|| "direct-http".to_string());
                             self.research_detail =
-                                Some(format!("Bundled T2/T2.5 Research API ({})", backends));
+                                Some(format!("Bundled Research API ({})", backends));
                             self.research_error = None;
                             return;
                         }

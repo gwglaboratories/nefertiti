@@ -12,7 +12,7 @@ import { SecurityMonitor } from './components/SecurityMonitor';
 import { PublicDemo } from './components/PublicDemo';
 import { OurMission } from './components/public/OurMission';
 import { ContactUs } from './components/public/ContactUs';
-import { ChatWithNefertiti } from './components/public/ChatWithNefertiti';
+import { DownloadPage } from './components/public/DownloadPage';
 import { BetaSignup } from './components/public/BetaSignup';
 import { TermsOfService } from './components/public/TermsOfService';
 import { AuthService } from './services/auth.service';
@@ -44,7 +44,8 @@ function App() {
         <Route path="/contact-us" element={<ContactUs />} />
         <Route path="/privacy-policy" element={<PrivacyPolicy />} />
         <Route path="/terms-of-service" element={<TermsOfService />} />
-        <Route path="/chat-with-nefertiti" element={<ChatWithNefertiti />} />
+        <Route path="/download" element={<DownloadPage />} />
+        <Route path="/chat-with-nefertiti" element={<Navigate to="/download" replace />} />
         <Route path="/closed-beta-waitlist-signup" element={<BetaSignup key="closed" kind="closed" />} />
         <Route path="/open-beta-waitlist-signup" element={<BetaSignup key="open" kind="open" />} />
         {/* Legacy aliases */}

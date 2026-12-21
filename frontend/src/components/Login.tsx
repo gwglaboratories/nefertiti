@@ -223,9 +223,9 @@ export const Login: React.FC = () => {
               </>
             ) : (
               <>
-                Registration is currently closed.{' '}
-                <Link to="/chat-with-nefertiti" style={{ color: 'var(--gold-dark)', fontWeight: 600, textDecoration: 'none' }}>
-                  Join the waitlist
+                Want the offline desktop app?{' '}
+                <Link to="/download" style={{ color: 'var(--gold-dark)', fontWeight: 600, textDecoration: 'none' }}>
+                  Download Nefertiti
                 </Link>
               </>
             )}

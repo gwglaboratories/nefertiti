@@ -2281,7 +2281,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mlkem_encaps = mlkem_decaps.encapsulation_key().clone();
 
     let beta_invitation_only = std::env::var("BETA_INVITATION_ONLY")
-        .unwrap_or_else(|_| "TRUE".to_string())
+        .unwrap_or_else(|_| "FALSE".to_string())
         .to_uppercase() == "TRUE";
 
     let admin_emails: Vec<String> = std::env::var("ADMIN_EMAILS")

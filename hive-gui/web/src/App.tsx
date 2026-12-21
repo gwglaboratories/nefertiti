@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   Globe,
@@ -8,6 +8,7 @@ import {
   MessageSquare,
   Settings,
   Shield,
+  X,
 } from 'lucide-react';
 import { ChatPanel } from './components/ChatPanel';
 import { FindingsPanel } from './components/FindingsPanel';
@@ -32,7 +33,6 @@ import type {
   NetworkSnapshot,
   PacketCaptureStatus,
   PostureReport,
-  RoutaStatus,
   SubscriptionKeyStatus,
   SystemResourceMetrics,
   VaultStatus,
@@ -89,12 +89,12 @@ export const App: React.FC = () => {
   const [posture, setPosture] = useState<PostureReport | null>(null);
   const [network, setNetwork] = useState<NetworkSnapshot | null>(null);
   const [packetStatus, setPacketStatus] = useState<PacketCaptureStatus | null>(null);
-  const [routaStatus, setRoutaStatus] = useState<RoutaStatus | null>(null);
   const [enginesStatus, setEnginesStatus] = useState<LocalEnginesSnapshot | null>(null);
   const [vaultStatus, setVaultStatus] = useState<VaultStatus | null>(null);
   const [subKeyStatus, setSubKeyStatus] = useState<SubscriptionKeyStatus | null>(null);
   const [resources, setResources] = useState<SystemResourceMetrics | null>(null);
   const [trialModalMetrics, setTrialModalMetrics] = useState<SystemResourceMetrics | null>(null);
+  const mainAreaRef = useRef<HTMLElement | null>(null);
 
   const [settings, setSettings] = useState<AppSettings>(DEFAULT_SETTINGS);
   const [hiveStatus, setHiveStatus] = useState<HiveConnectionStatus>(DEFAULT_HIVE_STATUS);
@@ -142,10 +142,9 @@ export const App: React.FC = () => {
   const refreshNetwork = useCallback(async () => {
     if (!isTauriRuntime()) return;
     try {
-      const [snap, pktStatus, rStatus, engStatus, vStatus, skStatus, passive] = await Promise.all([
+      const [snap, pktStatus, engStatus, vStatus, skStatus, passive] = await Promise.all([
         SecurityBridge.getNetworkSnapshot(),
         SecurityBridge.getPacketStatus(),
-        SecurityBridge.routaStatus(),
         SecurityBridge.enginesStatus().catch(() => null),
         SecurityBridge.vaultStatus(),
         SecurityBridge.vaultGetSubscriptionKeyStatus(),
@@ -153,7 +152,6 @@ export const App: React.FC = () => {
       ]);
       setNetwork(snap);
       setPacketStatus(pktStatus);
-      setRoutaStatus(rStatus);
       if (engStatus) setEnginesStatus(engStatus);
       setVaultStatus(vStatus);
       setSubKeyStatus(skStatus);
@@ -246,6 +244,7 @@ export const App: React.FC = () => {
     if (tab === 'chat' && unreadChatResults > 0) {
       setUnreadChatResults(0);
     }
+    mainAreaRef.current?.scrollTo({ top: 0 });
   }, [tab, unreadChatResults]);
 
   const handleConnectHive = async (params: {
@@ -377,8 +376,8 @@ export const App: React.FC = () => {
     }
     setBanner(
       enabled
-        ? 'Web Research enabled — Tier 2 / 2.5 chat queries will use the local Research API.'
-        : 'Web Research disabled — Tier 2 / 2.5 queries stay strictly offline.'
+        ? 'Web Research enabled — research chat queries will use the local Research API.'
+        : 'Web Research disabled — chat queries stay strictly offline.'
     );
   };
 
@@ -447,7 +446,7 @@ export const App: React.FC = () => {
       if (isTauriRuntime()) {
         await SecurityBridge.dismissTrialOffer(false);
       }
-      window.open(billingUrl, '_blank', 'noopener,noreferrer');
+      await SecurityBridge.openExternalUrl(billingUrl);
       setTab('hive');
       setBanner(
         `Opened ${billingUrl} in your browser. Sign in to activate your 7-day free trial (or subscribe to Beta), then paste your personal Product Key below.`
@@ -593,7 +592,7 @@ export const App: React.FC = () => {
         </div>
       </aside>
 
-      <main className="main-area">
+      <main ref={mainAreaRef} className="main-area">
         {error && (
           <div
             style={{
@@ -604,9 +603,21 @@ export const App: React.FC = () => {
               border: '1px solid rgba(239,68,68,0.45)',
               color: '#fca5a5',
               fontSize: '0.83rem',
+              display: 'flex',
+              justifyContent: 'space-between',
+              alignItems: 'center',
+              gap: '0.75rem',
             }}
           >
-            {error}
+            <span>{error}</span>
+            <button
+              type="button"
+              onClick={() => setError(null)}
+              aria-label="Dismiss error"
+              style={{ background: 'transparent', border: 'none', color: '#fca5a5', cursor: 'pointer', padding: '0.15rem', display: 'flex' }}
+            >
+              <X size={15} />
+            </button>
           </div>
         )}
         {banner && (
@@ -619,9 +630,21 @@ export const App: React.FC = () => {
               border: '1px solid rgba(16,185,129,0.45)',
               color: '#6ee7b7',
               fontSize: '0.83rem',
+              display: 'flex',
+              justifyContent: 'space-between',
+              alignItems: 'center',
+              gap: '0.75rem',
             }}
           >
-            {banner}
+            <span>{banner}</span>
+            <button
+              type="button"
+              onClick={() => setBanner(null)}
+              aria-label="Dismiss notice"
+              style={{ background: 'transparent', border: 'none', color: '#6ee7b7', cursor: 'pointer', padding: '0.15rem', display: 'flex' }}
+            >
+              <X size={15} />
+            </button>
           </div>
         )}
 
@@ -630,7 +653,6 @@ export const App: React.FC = () => {
             posture={posture}
             network={network}
             packetStatus={packetStatus}
-            routaStatus={routaStatus}
             enginesStatus={enginesStatus}
             vaultStatus={vaultStatus}
             hiveStatus={hiveStatus}

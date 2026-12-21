@@ -23,7 +23,7 @@ export const Register: React.FC = () => {
   const consentAcceptedRef = React.useRef(false);
   const invitationCodeRef = React.useRef(initialCode);
   const navigate = useNavigate();
-  if (!FEATURES.registration) return <Navigate to="/chat-with-nefertiti" replace />;
+  if (!FEATURES.registration) return <Navigate to="/download" replace />;
 
   const updateConsentAccepted = (checked: boolean) => {
     consentAcceptedRef.current = checked;
@@ -197,20 +197,22 @@ export const Register: React.FC = () => {
 
         <form onSubmit={handleSubmit} className="space-y-6">
           <div className="space-y-4">
-            <div className="relative">
-              <div className="absolute inset-y-0 left-0 pl-3 flex items-center pointer-events-none" style={{ position: 'absolute', top: 0, bottom: 0, left: 0, paddingLeft: '0.75rem', display: 'flex', alignItems: 'center', pointerEvents: 'none' }}>
-                <Key size={18} style={{ color: '#64748b' }} />
+            {FEATURES.invitationOnly && (
+              <div className="relative">
+                <div className="absolute inset-y-0 left-0 pl-3 flex items-center pointer-events-none" style={{ position: 'absolute', top: 0, bottom: 0, left: 0, paddingLeft: '0.75rem', display: 'flex', alignItems: 'center', pointerEvents: 'none' }}>
+                  <Key size={18} style={{ color: '#64748b' }} />
+                </div>
+                <input
+                  type="text"
+                  value={invitationCode}
+                  onChange={(e) => updateInvitationCode(e.target.value)}
+                  className="w-full pl-10 pr-4 py-3 rounded-xl transition-all outline-none text-sm"
+                  required
+                  placeholder="Beta Invitation Code (e.g. NEF-BETA-2026)"
+                  style={{ width: '100%', paddingLeft: '2.5rem', paddingRight: '1rem', paddingTop: '0.75rem', paddingBottom: '0.75rem', backgroundColor: 'rgba(255, 255, 255, 0.05)', border: '1px solid rgba(192, 253, 18, 0.2)', borderRadius: '0.75rem', fontSize: '0.875rem', color: '#ffffff', outline: 'none' }}
+                />
               </div>
-              <input
-                type="text"
-                value={invitationCode}
-                onChange={(e) => updateInvitationCode(e.target.value)}
-                className="w-full pl-10 pr-4 py-3 rounded-xl transition-all outline-none text-sm"
-                required={FEATURES.invitationOnly}
-                placeholder={FEATURES.invitationOnly ? 'Beta Invitation Code (e.g. NEF-BETA-2026)' : 'Invitation Code (optional)'}
-                style={{ width: '100%', paddingLeft: '2.5rem', paddingRight: '1rem', paddingTop: '0.75rem', paddingBottom: '0.75rem', backgroundColor: 'rgba(255, 255, 255, 0.05)', border: '1px solid rgba(192, 253, 18, 0.2)', borderRadius: '0.75rem', fontSize: '0.875rem', color: '#ffffff', outline: 'none' }}
-              />
-            </div>
+            )}
 
             <div className="relative">
               <div className="absolute inset-y-0 left-0 pl-3 flex items-center pointer-events-none" style={{ position: 'absolute', top: 0, bottom: 0, left: 0, paddingLeft: '0.75rem', display: 'flex', alignItems: 'center', pointerEvents: 'none' }}>

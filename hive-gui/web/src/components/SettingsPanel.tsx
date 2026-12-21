@@ -26,7 +26,6 @@ export const SettingsPanel: React.FC<Props> = ({
   const [localLlmModel, setLocalLlmModel] = useState(settings.local_llm_model);
   const [localRoutaUrl, setLocalRoutaUrl] = useState(settings.local_routa_url);
   const [localRoutaBinary, setLocalRoutaBinary] = useState(settings.local_routa_binary);
-  const [localGuardrailsUrl, setLocalGuardrailsUrl] = useState(settings.local_guardrails_url);
   const [localLayaUrl, setLocalLayaUrl] = useState(settings.local_laya_url);
   const [localResearchUrl, setLocalResearchUrl] = useState(settings.local_research_url);
   const [webResearchEnabled, setWebResearchEnabled] = useState(settings.web_research_enabled);
@@ -47,7 +46,6 @@ export const SettingsPanel: React.FC<Props> = ({
     setLocalLlmModel(settings.local_llm_model);
     setLocalRoutaUrl(settings.local_routa_url);
     setLocalRoutaBinary(settings.local_routa_binary);
-    setLocalGuardrailsUrl(settings.local_guardrails_url);
     setLocalLayaUrl(settings.local_laya_url);
     setLocalResearchUrl(settings.local_research_url);
     setWebResearchEnabled(settings.web_research_enabled);
@@ -77,7 +75,7 @@ export const SettingsPanel: React.FC<Props> = ({
         local_llm_model: localLlmModel.trim() || 'llama3.2',
         local_routa_url: localRoutaUrl.trim() || 'http://127.0.0.1:3210',
         local_routa_binary: localRoutaBinary.trim(),
-        local_guardrails_url: localGuardrailsUrl.trim() || 'http://127.0.0.1:8000',
+        local_guardrails_url: settings.local_guardrails_url || 'http://127.0.0.1:8000',
         local_laya_url: localLayaUrl.trim() || 'http://127.0.0.1:8088',
         local_research_url: localResearchUrl.trim() || 'http://127.0.0.1:8180',
         web_research_enabled: webResearchEnabled,
@@ -153,15 +151,11 @@ export const SettingsPanel: React.FC<Props> = ({
             />
           </label>
           <label style={{ display: 'flex', flexDirection: 'column', gap: '0.3rem', fontSize: '0.8rem', color: '#cbd5e1' }}>
-            <span>Local Guardrails Engine Address</span>
-            <input type="text" value={localGuardrailsUrl} onChange={(e) => setLocalGuardrailsUrl(e.target.value)} />
-          </label>
-          <label style={{ display: 'flex', flexDirection: 'column', gap: '0.3rem', fontSize: '0.8rem', color: '#cbd5e1' }}>
             <span>Local Laya Engine Address</span>
             <input type="text" value={localLayaUrl} onChange={(e) => setLocalLayaUrl(e.target.value)} />
           </label>
           <label style={{ display: 'flex', flexDirection: 'column', gap: '0.3rem', fontSize: '0.8rem', color: '#cbd5e1' }}>
-            <span>Local Research API Address (T2/T2.5)</span>
+            <span>Local Research API Address</span>
             <input type="text" value={localResearchUrl} onChange={(e) => setLocalResearchUrl(e.target.value)} />
           </label>
           <label style={{ display: 'flex', flexDirection: 'column', gap: '0.3rem', fontSize: '0.8rem', color: '#cbd5e1' }}>
@@ -174,7 +168,7 @@ export const SettingsPanel: React.FC<Props> = ({
           </label>
         </div>
 
-        {/* Opt-In Web Research for Tier 2 / Tier 2.5 */}
+        {/* Opt-In Web Research */}
         <div
           style={{
             padding: '0.8rem 0.9rem',
@@ -193,10 +187,10 @@ export const SettingsPanel: React.FC<Props> = ({
               onChange={(e) => setWebResearchEnabled(e.target.checked)}
               style={{ width: '16px', height: '16px', accentColor: '#c0fd12' }}
             />
-            <span>Enable Web Research via bundled Research API for Tier 2 / Tier 2.5 queries</span>
+            <span>Enable Web Research via bundled Research API</span>
           </label>
           <div style={{ fontSize: '0.75rem', color: '#94a3b8' }}>
-            Off by default to keep Nefertiti strictly offline. When enabled, prompts classified by Laya as T2 or T2.5 (or containing URLs) retrieve live grounded web sources via the local Research API sidecar.
+            Off by default to keep Nefertiti strictly offline. When enabled, research prompts (or prompts containing URLs) retrieve live grounded web sources via the local Research API sidecar.
           </div>
         </div>
 

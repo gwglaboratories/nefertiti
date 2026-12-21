@@ -159,6 +159,7 @@ impl PacketCaptureEngine {
     pub fn clear(&self) -> PacketCaptureStatus {
         if let Ok(mut guard) = self.inner.write() {
             guard.records.clear();
+            guard.total_captured = 0;
             guard.dropped_count = 0;
             guard.localhost_packets = 0;
             guard.trusted_hive_packets = 0;

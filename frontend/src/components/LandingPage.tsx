@@ -1,11 +1,11 @@
 import React from 'react';
 import { Link } from 'react-router-dom';
 import { motion } from 'framer-motion';
-import { MessageSquare, Megaphone, Cpu, ShieldCheck, Lock, HardDrive, Users, ArrowRight } from 'lucide-react';
+import { Download, Megaphone, ShieldCheck, Lock, HardDrive, Users, ArrowRight } from 'lucide-react';
 import { PublicLayout } from './public/PublicLayout';
 
 const pillars = [
-  { icon: HardDrive, title: 'AI Ownership', body: 'Anything your AI finds stays yours. Run industry-standard tools on your own machine.' },
+  { icon: HardDrive, title: 'AI Ownership', body: 'Anything your AI generates stays yours. Run industry-standard tools on your own machine.' },
   { icon: Users, title: 'Non-technical Interface', body: 'Dozens of open-source projects united in one friendly environment anyone can use.' },
   { icon: Lock, title: 'Private, Local & Secure', body: 'AI network monitoring protects you from AI-enabled viruses and surveillance.' },
 ];
@@ -26,26 +26,39 @@ export const LandingPage: React.FC = () => (
             Nefertiti AI gives regular people access to cutting-edge AI tools without giving up ownership. Use industry-standard tools on your own machine through our user-friendly interface, or join our hosted community cloud for faster speeds without compromising your privacy or security.
           </p>
           <div style={{ display: 'flex', gap: '1rem', flexWrap: 'wrap' }}>
-            <Link to="/chat-with-nefertiti" className="pub-btn pub-btn-primary" id="hero-chat"><MessageSquare size={18} /> Chat</Link>
+            <Link to="/download" className="pub-btn pub-btn-primary" id="hero-download"><Download size={18} /> Download</Link>
             <Link to="/contact-us" className="pub-btn pub-btn-ghost" id="hero-contact">Contact us <Megaphone size={18} style={{ color: 'var(--pub-accent)' }} /></Link>
           </div>
         </motion.div>
 
-        <motion.div initial={{ opacity: 0, scale: 0.9 }} animate={{ opacity: 1, scale: 1 }} transition={{ duration: 0.8 }} style={{ display: 'flex', justifyContent: 'center' }}>
-          <div className="pub-card" style={{
-            width: '100%', maxWidth: 420, aspectRatio: '1', display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center', textAlign: 'center',
-            background: 'radial-gradient(circle, rgba(192,253,18,0.15) 0%, rgba(18,20,29,0.8) 70%)', boxShadow: '0 20px 60px rgba(0,0,0,0.5)',
-          }}>
-            <motion.div className="pub-icon" style={{ width: '5rem', height: '5rem', borderRadius: '1.5rem' }}
-              animate={{ boxShadow: ['0 0 20px rgba(192,253,18,0.2)', '0 0 45px rgba(192,253,18,0.5)', '0 0 20px rgba(192,253,18,0.2)'] }}
-              transition={{ duration: 3, repeat: Infinity }}>
-              <Cpu size={42} />
-            </motion.div>
-            <h2 className="pub-h3">Sovereign AI Node Active</h2>
-            <p style={{ color: 'var(--pub-dim)', fontSize: '.9rem', margin: 0, lineHeight: 1.5 }}>
-              Zero data leakage. Post-quantum encrypted vault and multi-agent coordination layer.
-            </p>
-          </div>
+        <motion.div
+          initial={{ opacity: 0, scale: 0.94 }}
+          animate={{ opacity: 1, scale: 1 }}
+          transition={{ duration: 0.9 }}
+          style={{
+            display: 'flex',
+            justifyContent: 'center',
+            alignItems: 'center',
+            position: 'relative',
+          }}
+        >
+          <img
+            src="/nefertiti-cat.png"
+            alt="Nefertiti AI geometric cat emblem"
+            style={{
+              width: '100%',
+              maxWidth: '460px',
+              height: 'auto',
+              opacity: 0.55,
+              pointerEvents: 'none',
+              userSelect: 'none',
+              filter: 'drop-shadow(0 0 28px rgba(192, 253, 18, 0.08))',
+              WebkitMaskImage:
+                'radial-gradient(ellipse 72% 72% at 50% 50%, rgba(0,0,0,1) 45%, rgba(0,0,0,0.68) 72%, rgba(0,0,0,0) 98%)',
+              maskImage:
+                'radial-gradient(ellipse 72% 72% at 50% 50%, rgba(0,0,0,1) 45%, rgba(0,0,0,0.68) 72%, rgba(0,0,0,0) 98%)',
+            }}
+          />
         </motion.div>
       </div>
     </section>
@@ -69,7 +82,7 @@ export const LandingPage: React.FC = () => (
       <div className="pub-narrow" style={{ textAlign: 'center' }}>
         <h2 className="pub-h2">Who, what and why</h2>
         <p className="pub-text" style={{ fontSize: '1.12rem', margin: 0 }}>
-          We are a small team of regular people who see a problem: regular people can only get access to top-quality AI by utilizing corporate-owned systems. On top of that, regular people have no defense against AI-enabled viruses and surveillance. With Nefertiti AI installed on your system, you not only get access to AI network monitoring to protect you from modern threats, but you also maintain ownership of any information your AI finds. On top of that, you get access to the same top-of-the-line tools that corporations are utilizing without giving up control of your own data and privacy. Nefertiti AI gives you the tools to navigate the modern world while maintaining ownership, privacy, and security.
+          We are a small team of regular people who see a problem: regular people can only get access to top-quality AI by utilizing corporate-owned systems. On top of that, regular people have no defense against AI-enabled viruses and surveillance. With Nefertiti AI installed on your system, you not only get access to AI network monitoring to protect you from modern threats, but you also maintain ownership of any information your AI generates. On top of that, you get access to the same top-of-the-line tools that corporations are utilizing without giving up control of your own data and privacy. Nefertiti AI gives you the tools to navigate the modern world while maintaining ownership, privacy, and security.
         </p>
       </div>
     </section>
@@ -95,10 +108,10 @@ export const LandingPage: React.FC = () => (
       <div className="pub-container">
         <div className="pub-cta">
           <div className="pub-icon" style={{ margin: '0 auto 1.25rem' }}><ShieldCheck size={24} /></div>
-          <h2 className="pub-h2">Be among the first to try Nefertiti</h2>
-          <p className="pub-lead" style={{ marginBottom: '2rem' }}>Join the open beta waitlist, apply for closed beta testing, or enter your early access code.</p>
+          <h2 className="pub-h2">Ready to try Nefertiti?</h2>
+          <p className="pub-lead" style={{ marginBottom: '2rem' }}>Download Nefertiti AI free for Windows, macOS, or Linux — or connect a Cloud Plan to offload processing while keeping your data on your computer.</p>
           <div style={{ display: 'flex', gap: '1rem', justifyContent: 'center', flexWrap: 'wrap' }}>
-            <Link to="/chat-with-nefertiti" className="pub-btn pub-btn-primary" id="cta-access">Get access <ArrowRight size={18} /></Link>
+            <Link to="/download" className="pub-btn pub-btn-primary" id="cta-download">Download Nefertiti <ArrowRight size={18} /></Link>
             <Link to="/our-mission" className="pub-btn pub-btn-ghost" id="cta-mission">Read our mission</Link>
           </div>
         </div>

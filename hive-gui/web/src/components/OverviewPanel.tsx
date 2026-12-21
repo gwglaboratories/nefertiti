@@ -24,7 +24,6 @@ import type {
   NetworkSnapshot,
   PacketCaptureStatus,
   PostureReport,
-  RoutaStatus,
   VaultStatus,
 } from '../types/security';
 
@@ -32,7 +31,6 @@ interface Props {
   posture: PostureReport | null;
   network: NetworkSnapshot | null;
   packetStatus: PacketCaptureStatus | null;
-  routaStatus: RoutaStatus | null;
   enginesStatus: LocalEnginesSnapshot | null;
   vaultStatus: VaultStatus | null;
   hiveStatus: HiveConnectionStatus;
@@ -50,7 +48,6 @@ export const OverviewPanel: React.FC<Props> = ({
   posture,
   network,
   packetStatus,
-  routaStatus,
   enginesStatus,
   vaultStatus,
   hiveStatus,
@@ -92,19 +89,19 @@ export const OverviewPanel: React.FC<Props> = ({
         </div>
 
         <div style={{ display: 'flex', gap: '0.5rem', flexWrap: 'wrap' }}>
-          <button className="btn" onClick={onOpenQuickStart}>
+          <button type="button" className="btn" onClick={onOpenQuickStart}>
             <ShieldCheck size={14} color="#c0fd12" />
             <span>Quick Start</span>
           </button>
-          <button className="btn" onClick={() => onNavigate('chat')}>
+          <button type="button" className="btn" onClick={() => onNavigate('chat')}>
             <MessageSquare size={14} />
             <span>Open Chat</span>
           </button>
-          <button className="btn" onClick={() => onNavigate('kanban')}>
+          <button type="button" className="btn" onClick={() => onNavigate('kanban')}>
             <Kanban size={14} />
             <span>Open Task Board</span>
           </button>
-          <button className="btn btn-lime" onClick={onScan} disabled={scanning}>
+          <button type="button" className="btn btn-lime" onClick={onScan} disabled={scanning}>
             <RefreshCw size={15} />
             <span>{scanning ? 'Checking Security...' : 'Run Security Check'}</span>
           </button>
@@ -170,7 +167,7 @@ export const OverviewPanel: React.FC<Props> = ({
             </div>
           </div>
         </div>
-        <button className="btn" onClick={() => onNavigate('network')}>
+        <button type="button" className="btn" onClick={() => onNavigate('network')}>
           <Globe size={14} />
           <span>View Network Monitor</span>
         </button>
@@ -192,27 +189,13 @@ export const OverviewPanel: React.FC<Props> = ({
 
         <div className="card" style={{ cursor: 'pointer' }} onClick={() => onNavigate('network')}>
           <div style={{ fontSize: '0.73rem', color: '#94a3b8', textTransform: 'uppercase' }}>
-            Captured Network Activity
+            Active Network Connections
           </div>
           <div style={{ fontSize: '1.5rem', fontWeight: 800, marginTop: '0.35rem', color: '#38bdf8' }}>
-            {(packetStatus?.buffered_count ?? 0).toLocaleString()}
+            {(network?.total_connections ?? 0).toLocaleString()}
           </div>
           <div style={{ fontSize: '0.77rem', color: '#94a3b8', marginTop: '0.2rem' }}>
-            {packetStatus?.mode === 'RAW_PACKET' ? 'Full Traffic Capture' : 'Basic Connection View'} · {(packetStatus?.external_packets ?? 0).toLocaleString()} outside
-          </div>
-        </div>
-
-        <div className="card" style={{ cursor: 'pointer' }} onClick={() => onNavigate('kanban')}>
-          <div style={{ fontSize: '0.73rem', color: '#94a3b8', textTransform: 'uppercase' }}>
-            Task Board
-          </div>
-          <div style={{ fontSize: '1.25rem', fontWeight: 800, marginTop: '0.45rem', color: '#c0fd12' }}>
-            {routaStatus?.mode === 'routa_sidecar' || routaStatus?.mode === 'routa_existing'
-              ? 'READY'
-              : 'OFFLINE READY'}
-          </div>
-          <div style={{ fontSize: '0.77rem', color: '#94a3b8', marginTop: '0.25rem' }}>
-            Running privately on this PC
+            {(network?.external_count ?? 0).toLocaleString()} outside · {packetStatus?.mode === 'RAW_PACKET' ? 'Full Traffic Monitor' : 'Connection Monitor'}
           </div>
         </div>
 
@@ -261,39 +244,6 @@ export const OverviewPanel: React.FC<Props> = ({
 
         <div className="card" style={{ cursor: 'pointer' }} onClick={() => onNavigate('settings')}>
           <div style={{ fontSize: '0.73rem', color: '#94a3b8', textTransform: 'uppercase' }}>
-            NeMo Guardrails
-          </div>
-          <div
-            style={{
-              fontSize: '1.15rem',
-              fontWeight: 800,
-              marginTop: '0.45rem',
-              color:
-                guardrailsIntegrity && !guardrailsIntegrity.verified
-                  ? '#f87171'
-                  : enginesStatus?.guardrails.running
-                  ? '#34d399'
-                  : '#94a3b8',
-            }}
-          >
-            {guardrailsIntegrity && !guardrailsIntegrity.verified
-              ? 'TAMPERED'
-              : enginesStatus?.guardrails.running
-              ? 'READY · VERIFIED'
-              : 'VERIFIED'}
-          </div>
-          <div style={{ fontSize: '0.75rem', color: '#94a3b8', marginTop: '0.25rem', display: 'flex', alignItems: 'center', gap: '0.3rem' }}>
-            <ShieldCheck size={12} color={guardrailsIntegrity && !guardrailsIntegrity.verified ? '#f87171' : '#34d399'} />
-            <span>
-              {guardrailsIntegrity && !guardrailsIntegrity.verified
-                ? 'Paid Plan disabled (ToS)'
-                : enginesStatus?.guardrails.detail ?? 'Bundled safety filter (required for Paid Plan)'}
-            </span>
-          </div>
-        </div>
-
-        <div className="card" style={{ cursor: 'pointer' }} onClick={() => onNavigate('settings')}>
-          <div style={{ fontSize: '0.73rem', color: '#94a3b8', textTransform: 'uppercase' }}>
             Laya Decision Engine
           </div>
           <div
@@ -326,7 +276,7 @@ export const OverviewPanel: React.FC<Props> = ({
 
         <div className="card" style={{ cursor: 'pointer' }} onClick={() => onNavigate('settings')}>
           <div style={{ fontSize: '0.73rem', color: '#94a3b8', textTransform: 'uppercase' }}>
-            Research API (T2/T2.5)
+            Research API
           </div>
           <div
             style={{
@@ -340,7 +290,7 @@ export const OverviewPanel: React.FC<Props> = ({
           </div>
           <div style={{ fontSize: '0.75rem', color: '#94a3b8', marginTop: '0.25rem', display: 'flex', alignItems: 'center', gap: '0.3rem' }}>
             <Globe size={12} />
-            <span>{enginesStatus?.research?.detail ?? 'Opt-in web retrieval for T2 / T2.5'}</span>
+            <span>{enginesStatus?.research?.detail ?? 'Opt-in live web retrieval'}</span>
           </div>
         </div>
       </div>
@@ -457,7 +407,7 @@ export const OverviewPanel: React.FC<Props> = ({
               </div>
             </div>
           </div>
-          <button className="btn" onClick={() => onNavigate('hive')}>
+          <button type="button" className="btn" onClick={() => onNavigate('hive')}>
             <ShieldAlert size={14} />
             <span>Open Cloud Plan</span>
           </button>

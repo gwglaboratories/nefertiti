@@ -90,7 +90,7 @@ export const OurMission: React.FC = () => (
           </p>
           <div style={{ display: 'flex', gap: '1rem', justifyContent: 'center', flexWrap: 'wrap' }}>
             <a href={GITHUB_URL} target="_blank" rel="noopener noreferrer" className="pub-btn pub-btn-primary" id="mission-github"><GitBranch size={18} /> Get involved on GitHub</a>
-            <Link to="/chat-with-nefertiti" className="pub-btn pub-btn-ghost" id="mission-join">Join the beta</Link>
+            <Link to="/download" className="pub-btn pub-btn-ghost" id="mission-download">Download Nefertiti</Link>
           </div>
         </div>
       </div>

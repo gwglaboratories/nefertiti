@@ -21,7 +21,7 @@ use commands::{
     get_system_resources, kanban_commit_goal,
     kanban_create_card, kanban_delegate_next_backlog_fifo, kanban_delete_card, kanban_get_board,
     kanban_move_card, kanban_poll_cloud_jobs, laya_model_cancel_download,
-    laya_model_import_archive, laya_model_start_download, laya_model_status,
+    laya_model_import_archive, laya_model_start_download, laya_model_status, open_external_url,
     poll_active_cloud_jobs_inner, routa_start_or_connect, routa_status, routa_stop,
     run_posture_scan, set_packet_capture_paused, sync_hosted_mcp, update_settings,
     vault_clear_subscription_key, vault_delete, vault_get_subscription_key_status, vault_list,
@@ -174,6 +174,8 @@ pub fn run() {
             get_hosted_mcp_capabilities,
             fetch_hive_overview,
             delegate_remediation_to_hive,
+            // Native OS browser URL launcher
+            open_external_url,
         ])
         .build(tauri::generate_context!())
         .expect("error while building Nefertiti Hive GUI")

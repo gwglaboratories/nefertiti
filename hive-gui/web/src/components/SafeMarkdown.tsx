@@ -1,7 +1,13 @@
 import React from 'react';
+import { SecurityBridge } from '../services/tauri';
 
 interface Props {
   content: string;
+}
+
+function handleLinkClick(e: React.MouseEvent<HTMLAnchorElement>, href: string) {
+  e.preventDefault();
+  SecurityBridge.openExternalUrl(href).catch(() => {});
 }
 
 /**
@@ -48,7 +54,13 @@ function renderInline(text: string, keyPrefix: string): React.ReactNode[] {
       const href = match[4];
       if (isSafeUrl(href)) {
         nodes.push(
-          <a key={key} href={href} target="_blank" rel="noopener noreferrer">
+          <a
+            key={key}
+            href={href}
+            target="_blank"
+            rel="noopener noreferrer"
+            onClick={(e) => handleLinkClick(e, href)}
+          >
             {label}
           </a>
         );
@@ -64,7 +76,13 @@ function renderInline(text: string, keyPrefix: string): React.ReactNode[] {
     } else if (match[11]) {
       const href = match[11];
       nodes.push(
-        <a key={key} href={href} target="_blank" rel="noopener noreferrer">
+        <a
+          key={key}
+          href={href}
+          target="_blank"
+          rel="noopener noreferrer"
+          onClick={(e) => handleLinkClick(e, href)}
+        >
           {href}
         </a>
       );

@@ -259,6 +259,14 @@ export const SecurityBridge = {
   async delegateRemediationToHive(finding: LocalFinding): Promise<DelegateResult> {
     return invoke<DelegateResult>('delegate_remediation_to_hive', { finding });
   },
+  async openExternalUrl(url: string): Promise<void> {
+    const trimmed = url.trim();
+    if (!trimmed) return;
+    if (isTauriRuntime()) {
+      return invoke<void>('open_external_url', { url: trimmed });
+    }
+    window.open(trimmed, '_blank', 'noopener,noreferrer');
+  },
 
   async onNetworkSnapshot(cb: (snapshot: NetworkSnapshot) => void): Promise<UnlistenFn> {
     if (!isTauriRuntime()) {

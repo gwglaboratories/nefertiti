@@ -7,7 +7,6 @@ import {
   Kanban,
   MessageSquare,
   Send,
-  ShieldCheck,
   Sparkles,
   Trash2,
 } from 'lucide-react';
@@ -18,7 +17,6 @@ import type {
   AppTab,
   ChatMessage,
   GoalConfirmationRequest,
-  GuardrailDiagnostic,
   HiveConnectionStatus,
   LayaDiagnostic,
   ResearchDiagnostic,
@@ -38,9 +36,8 @@ const DIAGNOSTICS_STORAGE_KEY = 'nefertiti_hive_gui_chat_diagnostics';
 const PipelineDiagnosticsCard: React.FC<{
   laya?: LayaDiagnostic | null;
   research?: ResearchDiagnostic | null;
-  guardrail?: GuardrailDiagnostic | null;
   route: string;
-}> = ({ laya, research, guardrail, route }) => {
+}> = ({ laya, research, route }) => {
   const meta = laya
     ? TIER_META[laya.tier] ?? {
         label: laya.tier === 'UNAVAILABLE' ? 'Laya Engine Offline' : 'Classified Tier',
@@ -52,13 +49,6 @@ const PipelineDiagnosticsCard: React.FC<{
   const sortedProbs = laya
     ? Object.entries(laya.probabilities ?? {}).sort((a, b) => b[1] - a[1])
     : [];
-
-  const guardColor =
-    guardrail?.status === 'PASSED'
-      ? { color: '#6ee7b7', bg: 'rgba(52,211,153,0.16)', border: 'rgba(52,211,153,0.4)' }
-      : guardrail?.status === 'REFUSAL'
-      ? { color: '#fca5a5', bg: 'rgba(239,68,68,0.16)', border: 'rgba(239,68,68,0.4)' }
-      : { color: '#fde68a', bg: 'rgba(251,191,36,0.16)', border: 'rgba(251,191,36,0.4)' };
 
   return (
     <div
@@ -143,7 +133,7 @@ const PipelineDiagnosticsCard: React.FC<{
         </>
       )}
 
-      {/* 2. Research API Row (T2 / T2.5) */}
+      {/* 2. Research API Row */}
       {research && (
         <div
           style={{
@@ -158,7 +148,7 @@ const PipelineDiagnosticsCard: React.FC<{
             <div style={{ display: 'flex', alignItems: 'center', gap: '0.45rem', flexWrap: 'wrap' }}>
               <Globe size={13} color={research.invoked ? '#38bdf8' : '#94a3b8'} />
               <span style={{ fontWeight: 700, color: '#94a3b8', letterSpacing: '0.03em', textTransform: 'uppercase', fontSize: '0.67rem' }}>
-                Research API ({research.tier})
+                Research API
               </span>
               <span
                 className="pill"
@@ -185,56 +175,25 @@ const PipelineDiagnosticsCard: React.FC<{
             <div style={{ display: 'flex', flexDirection: 'column', gap: '0.15rem', paddingLeft: '0.2rem', fontSize: '0.7rem', color: '#94a3b8' }}>
               {research.sources.slice(0, 4).map((s, idx) => (
                 <div key={idx} style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                  • <strong style={{ color: '#cbd5e1' }}>{s.title}</strong> ({s.source}) {s.url ? `— ${s.url}` : ''}
+                  • <strong style={{ color: '#cbd5e1' }}>{s.title}</strong> ({s.source})
+                  {s.url ? (
+                    <>
+                      {' — '}
+                      <a
+                        href={s.url}
+                        onClick={(e) => {
+                          e.preventDefault();
+                          SecurityBridge.openExternalUrl(s.url).catch(() => {});
+                        }}
+                        style={{ color: '#38bdf8', textDecoration: 'underline' }}
+                      >
+                        {s.url}
+                      </a>
+                    </>
+                  ) : null}
                 </div>
               ))}
             </div>
-          )}
-        </div>
-      )}
-
-      {/* 3. NeMo Guardrails Row */}
-      {guardrail && (
-        <div
-          style={{
-            paddingTop: laya || research ? '0.45rem' : 0,
-            borderTop: laya || research ? '1px solid rgba(148,163,184,0.12)' : 'none',
-            display: 'flex',
-            flexDirection: 'column',
-            gap: '0.25rem',
-          }}
-        >
-          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: '0.45rem' }}>
-            <div style={{ display: 'flex', alignItems: 'center', gap: '0.45rem', flexWrap: 'wrap' }}>
-              <ShieldCheck size={13} color={guardColor.color} />
-              <span style={{ fontWeight: 700, color: '#94a3b8', letterSpacing: '0.03em', textTransform: 'uppercase', fontSize: '0.67rem' }}>
-                NeMo Guardrails
-              </span>
-              <span
-                className="pill"
-                style={{
-                  fontSize: '0.67rem',
-                  fontWeight: 700,
-                  color: guardColor.color,
-                  background: guardColor.bg,
-                  border: `1px solid ${guardColor.border}`,
-                }}
-              >
-                {guardrail.status}
-                {guardrail.retried ? ' (Self-Corrected)' : ''}
-              </span>
-            </div>
-            {!guardrail.error && (
-              <div style={{ display: 'flex', gap: '0.55rem', fontFamily: 'ui-monospace, monospace', fontSize: '0.68rem', color: '#94a3b8' }}>
-                <span>tox: {(guardrail.toxicity_score * 100).toFixed(0)}%</span>
-                <span>halluc: {(guardrail.hallucination_score * 100).toFixed(0)}%</span>
-                <span>{guardrail.execution_time_ms.toFixed(1)} ms</span>
-              </div>
-            )}
-          </div>
-          {guardrail.error && <div style={{ color: '#fca5a5', fontSize: '0.71rem' }}>{guardrail.error}</div>}
-          {guardrail.flags.length > 0 && (
-            <div style={{ color: '#fde68a', fontSize: '0.7rem' }}>Flags: {guardrail.flags.join(' · ')}</div>
           )}
         </div>
       )}
@@ -407,17 +366,17 @@ export const ChatPanel: React.FC<Props> = ({
             className={`btn ${settings.web_research_enabled ? 'btn-lime' : ''}`}
             onClick={() => onToggleWebResearch(!settings.web_research_enabled)}
             aria-pressed={settings.web_research_enabled}
-            title="When ON, Tier 2 and Tier 2.5 queries classified by Laya invoke the bundled Research API for live web retrieval. Stays OFF by default for strict offline privacy."
+            title="When ON, research queries invoke the bundled Research API for live web retrieval. Stays OFF by default for strict offline privacy."
           >
             <Globe size={14} />
-            <span>Web Research (T2/T2.5): {settings.web_research_enabled ? 'ON' : 'OFF'}</span>
+            <span>Web Research: {settings.web_research_enabled ? 'ON' : 'OFF'}</span>
           </button>
           <button
             type="button"
             className={`btn ${showDiagnostics ? 'btn-lime' : ''}`}
             onClick={toggleDiagnostics}
             aria-pressed={showDiagnostics}
-            title="Show Laya tier classification, Research API sources, and NeMo Guardrails evaluation for each reply"
+            title="Show Laya classification and Research API sources for each reply"
           >
             <Activity size={14} />
             <span>Advanced Diagnostics: {showDiagnostics ? 'ON' : 'OFF'}</span>
@@ -560,11 +519,10 @@ export const ChatPanel: React.FC<Props> = ({
                       </div>
                     )}
                     {showDiagnostics &&
-                      (m.laya_diagnostic || m.research_diagnostic || m.guardrail_diagnostic) && (
+                      (m.laya_diagnostic || m.research_diagnostic) && (
                         <PipelineDiagnosticsCard
                           laya={m.laya_diagnostic}
                           research={m.research_diagnostic}
-                          guardrail={m.guardrail_diagnostic}
                           route={m.route}
                         />
                       )}

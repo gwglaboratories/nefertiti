@@ -1899,9 +1899,110 @@ pub async fn delegate_remediation_to_hive(
     Ok(result)
 }
 
+pub fn validate_external_url(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("URL cannot be empty.".to_string());
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if !(lower.starts_with("https://") || lower.starts_with("http://")) {
+        return Err("Only http:// and https:// URLs can be opened externally.".to_string());
+    }
+    if trimmed.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err("URL contains invalid whitespace or control characters.".to_string());
+    }
+    Ok(trimmed.to_string())
+}
+
+#[tauri::command]
+pub async fn open_external_url(url: String) -> Result<(), String> {
+    let validated = validate_external_url(&url)?;
+    tokio::task::spawn_blocking(move || launch_system_browser(&validated))
+        .await
+        .map_err(|e| format!("Failed to spawn browser launcher: {}", e))?
+}
+
+fn launch_system_browser(url: &str) -> Result<(), String> {
+    use std::process::{Command, Stdio};
+
+    #[cfg(target_os = "linux")]
+    {
+        let launchers: &[(&str, &[&str])] = &[
+            ("xdg-open", &[]),
+            ("gio", &["open"]),
+            ("sensible-browser", &[]),
+            ("x-www-browser", &[]),
+        ];
+        let mut last_err = String::new();
+        for (bin, prefix_args) in launchers {
+            let mut cmd = Command::new(bin);
+            cmd.args(*prefix_args)
+                .arg(url)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+            match cmd.spawn() {
+                Ok(_) => return Ok(()),
+                Err(e) => {
+                    last_err = format!("{}: {}", bin, e);
+                }
+            }
+        }
+        Err(format!("Could not open browser for {}: {}", url, last_err))
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        Command::new("open")
+            .arg(url)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .map(|_| ())
+            .map_err(|e| format!("Could not open browser for {}: {}", url, e))
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        Command::new("rundll32")
+            .args(["url.dll,FileProtocolHandler", url])
+            .creation_flags(CREATE_NO_WINDOW)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .map(|_| ())
+            .map_err(|e| format!("Could not open browser for {}: {}", url, e))
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+    {
+        Err(format!("Opening external URLs is not supported on this OS: {}", url))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_validate_external_url() {
+        assert_eq!(
+            validate_external_url("https://ollama.com/download").unwrap(),
+            "https://ollama.com/download"
+        );
+        assert_eq!(
+            validate_external_url("  https://www.nefertitiai.com/billing  ").unwrap(),
+            "https://www.nefertitiai.com/billing"
+        );
+        assert!(validate_external_url("javascript:alert(1)").is_err());
+        assert!(validate_external_url("file:///etc/passwd").is_err());
+        assert!(validate_external_url("https://example.com/a b").is_err());
+        assert!(validate_external_url("").is_err());
+    }
 
     #[test]
     fn test_tracked_goal_only_triggers_final_delivery_when_all_cards_complete() {
