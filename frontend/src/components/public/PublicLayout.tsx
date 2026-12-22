@@ -3,6 +3,7 @@ import { Link, NavLink, useLocation } from 'react-router-dom';
 import { Menu, X } from 'lucide-react';
 import '../../styles/public.css';
 import { FEATURES } from '../../config/features';
+import { useSeo } from '../../utils/seo';
 
 export const GITHUB_URL = 'https://github.com/gwglaboratories/nefertiti';
 export const CONTACT_EMAIL = 'support@gwglaboratories.com';
@@ -10,28 +11,21 @@ export const CONTACT_EMAIL = 'support@gwglaboratories.com';
 interface Props {
   title: string;
   description?: string;
+  noIndex?: boolean;
   children: React.ReactNode;
 }
 
 /** Shared header/footer shell for all public (non-authenticated) pages. */
-export const PublicLayout: React.FC<Props> = ({ title, description, children }) => {
+export const PublicLayout: React.FC<Props> = ({ title, description, noIndex = false, children }) => {
   const [open, setOpen] = useState(false);
   const { pathname } = useLocation();
 
+  useSeo({ title, description, pathname, noIndex });
+
   useEffect(() => {
-    document.title = `${title} | Nefertiti`;
-    if (description) {
-      let meta = document.querySelector('meta[name="description"]');
-      if (!meta) {
-        meta = document.createElement('meta');
-        meta.setAttribute('name', 'description');
-        document.head.appendChild(meta);
-      }
-      meta.setAttribute('content', description);
-    }
     window.scrollTo(0, 0);
     setOpen(false);
-  }, [title, description, pathname]);
+  }, [pathname]);
 
   const linkCls = ({ isActive }: { isActive: boolean }) => `pub-link${isActive ? ' active' : ''}`;
 

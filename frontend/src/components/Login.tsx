@@ -4,8 +4,15 @@ import { motion } from 'framer-motion';
 import { User, Lock, LogIn, Cpu, AlertCircle, Loader2, Key, Check } from 'lucide-react';
 import { AuthService } from '../services/auth.service';
 import { FEATURES } from '../config/features';
+import { useSeo } from '../utils/seo';
 
 export const Login: React.FC = () => {
+  useSeo({
+    title: 'Sign In',
+    description: 'Sign in to your Nefertiti AI account.',
+    pathname: '/login',
+    noIndex: true,
+  });
   const [searchParams] = useSearchParams();
   const deleted = searchParams.get('deleted') === 'true';
   const [username, setUsername] = useState('');

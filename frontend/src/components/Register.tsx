@@ -4,8 +4,15 @@ import { motion } from 'framer-motion';
 import { Mail, Lock, User, UserPlus, Cpu, ShieldCheck, AlertCircle, Loader2, Key } from 'lucide-react';
 import { AuthService } from '../services/auth.service';
 import { FEATURES } from '../config/features';
+import { useSeo } from '../utils/seo';
 
 export const Register: React.FC = () => {
+  useSeo({
+    title: 'Create Account',
+    description: 'Create your Nefertiti AI account to manage your Cloud Plan and Product Key.',
+    pathname: '/register',
+    noIndex: true,
+  });
   const [searchParams] = useSearchParams();
   const initialCode = searchParams.get('code') || '';
   const [username, setUsername] = useState('');

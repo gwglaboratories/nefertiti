@@ -67,7 +67,7 @@ export const BetaSignup: React.FC<{ kind: BetaKind }> = ({ kind }) => {
   };
 
   return (
-    <PublicLayout title={c.title} description={c.lead}>
+    <PublicLayout title={c.title} description={c.lead} noIndex>
       <section className="pub-page-hero" style={{ paddingBottom: '2.5rem' }}>
         <div className="pub-narrow">
           <span className="pub-eyebrow">{isClosed ? <Code2 size={14} /> : <BellRing size={14} />} {c.eyebrow}</span>

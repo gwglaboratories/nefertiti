@@ -1,0 +1,14 @@
+# Nefertiti AI (GWG Laboratories LLC)
+
+> Nefertiti AI is an open-source, privacy-first, offline-by-default desktop AI platform and network security monitor built for everyday users.
+
+## Core Pages
+- [Home](https://www.nefertitiai.com/): Overview of Nefertiti AI's local-first AI ownership, non-technical interface, and security monitoring.
+- [Download Nefertiti AI](https://www.nefertitiai.com/download): Free desktop installers for Windows (.msi), macOS (.dmg), and Linux (.deb), plus optional Paid Cloud Plan offloading details.
+- [Our Mission](https://www.nefertitiai.com/our-mission): GWG Laboratories' mission to make open, private AI accessible to regular people.
+- [Contact Us](https://www.nefertitiai.com/contact-us): Support and mailing information for GWG Laboratories LLC.
+- [Privacy Policy](https://www.nefertitiai.com/privacy-policy): Local-first privacy architecture, zero-retention ephemeral cloud processing, and data deletion policy.
+- [Terms of Service](https://www.nefertitiai.com/terms-of-service): Terms governing use of Nefertiti AI software and services.
+
+## Open Source
+- [GitHub Repository](https://github.com/gwglaboratories/nefertiti): AGPLv3 open-source codebase and release binaries.

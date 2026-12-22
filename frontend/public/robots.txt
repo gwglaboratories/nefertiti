@@ -1,0 +1,25 @@
+User-agent: *
+Allow: /
+Allow: /download
+Allow: /our-mission
+Allow: /contact-us
+Allow: /privacy-policy
+Allow: /terms-of-service
+
+Disallow: /api/
+Disallow: /ws/
+Disallow: /dashboard
+Disallow: /profile
+Disallow: /billing
+Disallow: /credentials
+Disallow: /admin
+Disallow: /security
+Disallow: /login
+Disallow: /register
+Disallow: /demo
+Disallow: /demo-chat
+Disallow: /chat-with-nefertiti
+Disallow: /open-beta-waitlist-signup
+Disallow: /closed-beta-waitlist-signup
+
+Sitemap: https://www.nefertitiai.com/sitemap.xml
