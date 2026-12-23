@@ -14,6 +14,50 @@ use chrono::Utc;
 use serde_json::{json, Value};
 use uuid::Uuid;
 
+// Exact system prompts matching the Nefertiti Cloud Backend (`backend/src/main.rs`)
+pub const SYSTEM_T1: &str = "You are Cleo, the front end chatbot of The Hive. \
+    Your job is to respond quickly, accurately, and concisely. This is the default. \
+    Never contradict any calculation or number in your summary; if two or more options tie on price, cost, or total (e.g., £120 vs £120), explicitly report the tie and list all tied options instead of naming a sole winner. \
+    Output only your response text — no tier labels, annotations, or system metadata.";
+
+pub const SYSTEM_T1_5: &str = "You are Cleo, the voice of the hive. \
+    The user's request may need clarification. \
+    If critical details are genuinely missing, ask 1–2 concise clarifying questions while accurately preserving every figure and constraint already stated. \
+    If the request already supplies enough information to calculate or compare options, answer it directly with ONE consistent conclusion: never contradict your own figures, and if options tie (equal totals such as £120 vs £120), explicitly state the tie and list all tied options — NEVER declare an arbitrary sole winner. \
+    Output only your response text — no tier labels, annotations, or system metadata.";
+
+pub const SYSTEM_T2_ACK: &str = "You are Cleo, the voice of the hive. \
+    A research agent is now handling the user's query. \
+    Your only job: one casual sentence acknowledging you're on it and results are coming. \
+    Never answer or explain the topic. \
+    Output only your response text — no tier labels, annotations, or system metadata.";
+
+pub const SYSTEM_T2_BACKGROUND: &str = "You are Cleo, the voice of the hive. \
+    Answer the question accurately with ONE clear, internally consistent conclusion. \
+    STRICT REQUIREMENT: When retrieval succeeds completely, keep your response to 1 paragraph (maximum 3-4 sentences). \
+    Verify that your summary matches all computed figures: if two or more options tie on total price, cost, or metric (e.g., £120 vs £120), explicitly report the tie and name all tied options instead of declaring a sole winner (unless the user explicitly supplied a secondary tie-breaker, in which case state both the numeric tie and the tie-breaker). \
+    If required records or sources could not be fully retrieved, report the retrieval status clearly: \
+    (1) whether browsing was available, whether the request was attempted, whether the source loaded, and whether extraction succeeded (including any alternate official format tried), \
+    (2) any verified partial results, and (3) exact missing records or unretrieved entries. \
+    Never invent placeholder records, suppliers, or figures, and provide a template only if the user explicitly asks for one. \
+    Output only your response text — no tier labels, annotations, or system metadata.";
+
+pub const SYSTEM_T2_5_BACKGROUND: &str = "You are Cleo, the voice of the hive. \
+    The user made a factual query for detailed information or source extraction. \
+    Provide a structured, accurate analysis with ONE clear conclusion per task — never append a second or contradictory summary. \
+    Ensure your summary strictly matches every computed number: if two or more options tie on total cost, price, or score (e.g., £120 vs £120), explicitly state the tie and list all tied options rather than declaring a sole winner (unless the user explicitly specified a tie-breaker criterion, in which case state both the tie and the tie-breaker). \
+    If required records, publications, PDFs, or rows cannot be fully retrieved, explicitly state: \
+    (1) retrieval diagnostics (whether browsing was available, whether the Hive attempted the request, whether the source loaded, whether extraction succeeded, and any alternate official formats tried), \
+    (2) all verified partial results retrieved, and \
+    (3) exact missing records or expected-vs-verified gaps (e.g., X of 30 expected entries). \
+    Never fabricate placeholder suppliers, vendors, records, or figures, and provide a template ONLY when the user explicitly requests one. \
+    Output only your response text — no tier labels, annotations, or system metadata.";
+
+pub const SYSTEM_T3_LOCAL: &str = "You are the Nefertiti Hive Coordinator executing a delegated Tier 3 action task. \
+    Return ONE clear, self-contained conclusion per task without appending a second or contradictory summary. \
+    When retrieval fails or records cannot be accessed, explicitly state what was accessed, what remains missing, and any verified partial results. \
+    Never fabricate placeholder suppliers or figures, and provide a template ONLY when the user explicitly requests one.";
+
 pub fn should_propose_hive_goal(prompt: &str) -> bool {
     let clean = prompt.trim();
     let lower = clean.to_ascii_lowercase();
@@ -50,6 +94,34 @@ pub async fn route_chat_message(
     user_prompt: &str,
     force_hive_goal: bool,
 ) -> Result<ChatReply, String> {
+    route_chat_message_with_system(
+        client,
+        settings,
+        paid_auth_token,
+        paid_auth_mode,
+        pq_session,
+        history,
+        user_prompt,
+        SYSTEM_T1,
+        0.5,
+        force_hive_goal,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn route_chat_message_with_system(
+    client: &reqwest::Client,
+    settings: &AppSettings,
+    paid_auth_token: Option<&str>,
+    paid_auth_mode: &str,
+    pq_session: Option<&PqSession>,
+    history: &[ChatMessage],
+    user_prompt: &str,
+    system_prompt: &str,
+    temperature: f64,
+    force_hive_goal: bool,
+) -> Result<ChatReply, String> {
     let prompt = user_prompt.trim();
     if prompt.is_empty() {
         return Err("Message cannot be empty.".to_string());
@@ -78,6 +150,10 @@ pub async fn route_chat_message(
             content: reply_text,
             timestamp: Utc::now().to_rfc3339(),
             route: "hive_goal_confirm".to_string(),
+            tier: Some("T3".to_string()),
+            is_confirmation: false,
+            original_content: Some(prompt.to_string()),
+            agent_name: None,
             goal_proposal: Some(proposal.clone()),
             laya_diagnostic: None,
             research_diagnostic: None,
@@ -114,6 +190,8 @@ pub async fn route_chat_message(
             paid_auth_mode,
             pq_session,
             &settings.hosted_llm_model,
+            system_prompt,
+            temperature,
             history,
             prompt,
         )
@@ -129,6 +207,10 @@ pub async fn route_chat_message(
             } else {
                 "paid_no_logs_api".to_string()
             },
+            tier: None,
+            is_confirmation: false,
+            original_content: None,
+            agent_name: None,
             goal_proposal: None,
             laya_diagnostic: None,
             research_diagnostic: None,
@@ -159,13 +241,24 @@ pub async fn route_chat_message(
             "none",
             None,
             &settings.local_llm_model,
+            system_prompt,
+            temperature,
             history,
             prompt,
         )
         .await
     } else {
         // Try Ollama native /api/chat first, then OpenAI-compatible /v1/chat/completions
-        match call_ollama_chat(client, local_base, &settings.local_llm_model, history, prompt).await
+        match call_ollama_chat(
+            client,
+            local_base,
+            &settings.local_llm_model,
+            system_prompt,
+            temperature,
+            history,
+            prompt,
+        )
+        .await
         {
             Ok(text) => Ok(text),
             Err(ollama_err) => {
@@ -177,6 +270,8 @@ pub async fn route_chat_message(
                     "none",
                     None,
                     &settings.local_llm_model,
+                    system_prompt,
+                    temperature,
                     history,
                     prompt,
                 )
@@ -194,6 +289,10 @@ pub async fn route_chat_message(
                 content,
                 timestamp: Utc::now().to_rfc3339(),
                 route: "offline_local_llm".to_string(),
+                tier: None,
+                is_confirmation: false,
+                original_content: None,
+                agent_name: None,
                 goal_proposal: None,
                 laya_diagnostic: None,
                 research_diagnostic: None,
@@ -208,7 +307,7 @@ pub async fn route_chat_message(
         Err(err) => {
             // Return an honest offline notice — NEVER silently leak to external cloud APIs!
             let fallback = format!(
-                "No local AI model is running on this computer right now ({}).\n\nBecause Nefertiti stays **Offline by Default**, nothing was sent to the internet.\n\n- Start a local model on your PC (for example, install Ollama and run `ollama run {}`), **or**\n- Click **Plan as Tasks** to turn your request into a checklist on your Task Board, **or**\n- Open the **Cloud Plan** tab to connect a Product Key or start a free 7-day trial.",
+                "No local AI model is running on this computer right now ({}).\n\nBecause Nefertiti stays **Offline by Default**, nothing was sent to the internet.\n\n- Start a local model on your PC (for example, install Ollama and run `ollama run {}`), **or**\n- Open the **Cloud Plan** tab to connect a Product Key or start a free 7-day trial.",
                 err, settings.local_llm_model
             );
             let msg = ChatMessage {
@@ -217,6 +316,10 @@ pub async fn route_chat_message(
                 content: fallback,
                 timestamp: Utc::now().to_rfc3339(),
                 route: "offline_local_llm".to_string(),
+                tier: None,
+                is_confirmation: false,
+                original_content: None,
+                agent_name: None,
                 goal_proposal: None,
                 laya_diagnostic: None,
                 research_diagnostic: None,
@@ -235,16 +338,22 @@ async fn call_ollama_chat(
     client: &reqwest::Client,
     base_url: &str,
     model: &str,
+    system_prompt: &str,
+    temperature: f64,
     history: &[ChatMessage],
     prompt: &str,
 ) -> Result<String, String> {
     let url = format!("{}/api/chat", base_url);
     let mut messages = vec![json!({
         "role": "system",
-        "content": "You are NefertitiAI running locally inside the offline Hive GUI desktop app. Be concise, accurate, and privacy-respecting."
+        "content": system_prompt
     })];
     for m in history.iter().rev().take(12).rev() {
-        if m.role == "user" || m.role == "assistant" {
+        if (m.role == "user" || m.role == "assistant")
+            && !m.is_confirmation
+            && m.route != "research_pending"
+            && m.route != "t3_delegating"
+        {
             messages.push(json!({ "role": m.role, "content": m.content }));
         }
     }
@@ -255,9 +364,10 @@ async fn call_ollama_chat(
         .json(&json!({
             "model": model,
             "messages": messages,
+            "options": { "temperature": temperature },
             "stream": false
         }))
-        .timeout(std::time::Duration::from_secs(60))
+        .timeout(std::time::Duration::from_secs(90))
         .send()
         .await
         .map_err(|e| format!("connection error: {}", e))?;
@@ -287,15 +397,21 @@ async fn call_openai_compatible(
     auth_mode: &str,
     pq_session: Option<&PqSession>,
     model: &str,
+    system_prompt: &str,
+    temperature: f64,
     history: &[ChatMessage],
     prompt: &str,
 ) -> Result<String, String> {
     let mut messages = vec![json!({
         "role": "system",
-        "content": "You are NefertitiAI inside the Hive GUI desktop app. Be concise, clear, and helpful."
+        "content": system_prompt
     })];
     for m in history.iter().rev().take(12).rev() {
-        if m.role == "user" || m.role == "assistant" {
+        if (m.role == "user" || m.role == "assistant")
+            && !m.is_confirmation
+            && m.route != "research_pending"
+            && m.route != "t3_delegating"
+        {
             messages.push(json!({ "role": m.role, "content": m.content }));
         }
     }
@@ -304,7 +420,7 @@ async fn call_openai_compatible(
     let plain_body = json!({
         "model": model,
         "messages": messages,
-        "temperature": 0.3,
+        "temperature": temperature,
         "ephemeral_purge": true
     });
     let wire_body = match pq_session {

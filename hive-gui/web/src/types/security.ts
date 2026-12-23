@@ -298,10 +298,50 @@ export interface ChatMessage {
   content: string;
   timestamp: string;
   route: string;
+  tier?: string | null;
+  is_confirmation?: boolean;
+  original_content?: string | null;
+  agent_name?: string | null;
   goal_proposal?: GoalConfirmationRequest | null;
   laya_diagnostic?: LayaDiagnostic | null;
   research_diagnostic?: ResearchDiagnostic | null;
   guardrail_diagnostic?: GuardrailDiagnostic | null;
+}
+
+export interface LayaFeedbackInput {
+  query: string;
+  predicted_tier: string;
+  confidence: number;
+  rating: number;
+  corrected_tier?: string | null;
+  feedback_notes?: string | null;
+}
+
+export interface LayaFeedbackResult {
+  status: string;
+  predicted_tier: string;
+  corrected_tier?: string | null;
+  message?: string | null;
+}
+
+export interface VoicePipelineStatus {
+  tts_ready: boolean;
+  tts_url: string;
+  tts_model?: string | null;
+  stt_ready: boolean;
+  stt_url: string;
+  stt_model?: string | null;
+}
+
+export interface TtsAudioResult {
+  audio_base64: string;
+  mime_type: string;
+  provider: string;
+}
+
+export interface SttTranscriptResult {
+  text: string;
+  provider: string;
 }
 
 export interface ChatReply {
@@ -323,6 +363,9 @@ export interface AppSettings {
   local_guardrails_url: string;
   local_laya_url: string;
   local_research_url: string;
+  local_tts_url: string;
+  local_stt_url: string;
+  tts_voice: string;
   web_research_enabled: boolean;
   laya_model_release_url: string;
   laya_model_sha256: string;

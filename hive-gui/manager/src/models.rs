@@ -390,7 +390,15 @@ pub struct ChatMessage {
     pub role: String, // "user" | "assistant" | "system"
     pub content: String,
     pub timestamp: String,
-    pub route: String, // "offline_local_llm" | "paid_no_logs_api" | "hive_goal_confirm"
+    pub route: String, // "offline_local_llm" | "paid_no_logs_api" | "confirmation_required" | "research_pending" | "research_complete" | "t3_delegating" | "cloud_final_result" | "t3_local_result"
+    #[serde(default)]
+    pub tier: Option<String>,
+    #[serde(default)]
+    pub is_confirmation: bool,
+    #[serde(default)]
+    pub original_content: Option<String>,
+    #[serde(default)]
+    pub agent_name: Option<String>,
     #[serde(default)]
     pub goal_proposal: Option<GoalConfirmationRequest>,
     #[serde(default)]
@@ -399,6 +407,53 @@ pub struct ChatMessage {
     pub research_diagnostic: Option<ResearchDiagnostic>,
     #[serde(default)]
     pub guardrail_diagnostic: Option<GuardrailDiagnostic>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LayaFeedbackInput {
+    pub query: String,
+    pub predicted_tier: String,
+    pub confidence: f64,
+    pub rating: i32,
+    #[serde(default)]
+    pub corrected_tier: Option<String>,
+    #[serde(default)]
+    pub feedback_notes: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LayaFeedbackResult {
+    pub status: String,
+    pub predicted_tier: String,
+    #[serde(default)]
+    pub corrected_tier: Option<String>,
+    #[serde(default)]
+    pub message: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VoicePipelineStatus {
+    pub tts_ready: bool,
+    pub tts_url: String,
+    #[serde(default)]
+    pub tts_model: Option<String>,
+    pub stt_ready: bool,
+    pub stt_url: String,
+    #[serde(default)]
+    pub stt_model: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TtsAudioResult {
+    pub audio_base64: String,
+    pub mime_type: String,
+    pub provider: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SttTranscriptResult {
+    pub text: String,
+    pub provider: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -431,6 +486,12 @@ pub struct AppSettings {
     pub local_laya_url: String,
     #[serde(default = "default_local_research_url")]
     pub local_research_url: String,
+    #[serde(default = "default_local_tts_url")]
+    pub local_tts_url: String,
+    #[serde(default = "default_local_stt_url")]
+    pub local_stt_url: String,
+    #[serde(default = "default_tts_voice")]
+    pub tts_voice: String,
     #[serde(default)]
     pub web_research_enabled: bool,
     #[serde(default = "default_laya_model_release_url")]
@@ -463,6 +524,18 @@ fn default_local_research_url() -> String {
     "http://127.0.0.1:8180".to_string()
 }
 
+fn default_local_tts_url() -> String {
+    "http://127.0.0.1:3002".to_string()
+}
+
+fn default_local_stt_url() -> String {
+    "http://127.0.0.1:8006".to_string()
+}
+
+fn default_tts_voice() -> String {
+    "expr-voice-2-f".to_string()
+}
+
 pub fn default_laya_model_release_url() -> String {
     "https://huggingface.co/convaiinnovations/laya".to_string()
 }
@@ -481,6 +554,9 @@ impl Default for AppSettings {
             local_guardrails_url: default_local_guardrails_url(),
             local_laya_url: default_local_laya_url(),
             local_research_url: default_local_research_url(),
+            local_tts_url: default_local_tts_url(),
+            local_stt_url: default_local_stt_url(),
+            tts_voice: default_tts_voice(),
             web_research_enabled: false,
             laya_model_release_url: default_laya_model_release_url(),
             laya_model_sha256: String::new(),

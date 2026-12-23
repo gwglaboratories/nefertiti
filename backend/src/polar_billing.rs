@@ -1,9 +1,9 @@
 //! Polar.sh Payment Integration, Webhook Verification & 3-Stage Entitlement Engine.
 //!
 //! Stages:
-//! 1. `trial_nocard` — 1-click 14-day free trial (no card, no Polar call, non-commercial).
+//! 1. `trial_nocard` — Legacy no-card trial state (disabled; 7-day card-on-file trials via Polar).
 //!    Mints one personal Product Key (`NFRT-KEY-...`) saved in the user's Vault.
-//! 2. `trial_card`   — 14-day free trial with card on file via Polar `"beta"` product
+//! 2. `trial_card`   — 7-day free trial with card on file via Polar `"beta"` product
 //!    (`allow_trial: true`, Polar status `trialing`, non-commercial).
 //! 3. `active_paid`  — Auto-billed monthly MRR (or Early Upgrade via `allow_trial: false`
 //!    from Stage 1 or `PATCH /v1/subscriptions/{id}` `{ "trial_end": "now" }` from Stage 2).
@@ -1365,7 +1365,7 @@ pub async fn apply_polar_webhook_event(
                     newly_minted_product_key = Some(key);
                 }
             } else {
-                // $0 invoice generated at start of 14-day card trial: NEVER unlocks commercial use!
+                // $0 invoice generated at start of 7-day card trial: NEVER unlocks commercial use!
                 if ent.entitlement_state != "active_paid" {
                     ent.entitlement_state = "trial_card".to_string();
                     ent.commercial_use_allowed = false;
@@ -1471,7 +1471,7 @@ pub async fn sync_entitlement_from_polar_subscription(
     Ok((ent, newly_minted_key))
 }
 
-/// Helper to build the initial Stage 1 14-day no-card trial entitlement.
+/// Helper to build the initial Stage 1 7-day trial entitlement.
 pub fn build_stage1_entitlement(
     existing: Option<UserEntitlement>,
     user_id: &str,

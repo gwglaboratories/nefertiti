@@ -378,7 +378,7 @@ mod tests {
         assert!(status.active);
         let sess = bridge.active_session().expect("active PQ session");
 
-        // 2. Live anonymous 14-day trial Product Key issuance over PQ tunnel
+        // 2. Live 7-day trial Product Key check over PQ tunnel
         let trial_key = crate::hive_bridge::request_anonymous_trial_key(&client, &base, &sess)
             .await
             .expect("live /api/pq/trial/issue should succeed");

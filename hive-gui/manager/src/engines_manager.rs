@@ -9,9 +9,10 @@
 //!   GitHub Release asset with resumable HTTP Range streaming and SHA-256 verification.
 
 use crate::models::{
-    default_laya_model_release_url, EngineSidecarStatus, GuardrailDiagnostic,
-    GuardrailsIntegrityStatus, LayaDiagnostic, LayaModelStatus, LocalEnginesSnapshot,
-    ResearchDiagnostic, ResearchSource,
+    default_laya_model_release_url, ChatMessage, EngineSidecarStatus, GuardrailDiagnostic,
+    GuardrailsIntegrityStatus, LayaDiagnostic, LayaFeedbackInput, LayaFeedbackResult,
+    LayaModelStatus, LocalEnginesSnapshot, ResearchDiagnostic, ResearchSource, SttTranscriptResult,
+    TtsAudioResult, VoicePipelineStatus,
 };
 use crate::routa_manager::LocalRoutaManager;
 use flate2::read::GzDecoder;
@@ -160,11 +161,7 @@ impl LocalEnginesManager {
     ) -> Self {
         let model_dir = data_dir.join("models").join("laya");
         let downloader = Arc::new(LayaModelDownloader::new(model_dir, release_url));
-        let research_token = std::env::var("INTERNAL_SERVICE_TOKEN")
-            .ok()
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| "local-dev-token".to_string());
+        let research_token = discover_internal_service_token();
         Self {
             guardrails_url: guardrails_url.trim_end_matches('/').to_string(),
             laya_url: laya_url.trim_end_matches('/').to_string(),
@@ -507,7 +504,17 @@ impl LocalEnginesManager {
         }
 
         if let (Some(bin), _) = discover_sidecar_binary("research-api") {
-            let port = parse_url_port(&self.research_url, 8180);
+            let mut port = parse_url_port(&self.research_url, 8180);
+            // If configured port is already bound by an unrelated service (e.g., returning 401
+            // with an unknown token), pick a free loopback port so our bundled sidecar boots cleanly.
+            if std::net::TcpListener::bind(("127.0.0.1", port)).is_err() {
+                if let Ok(listener) = std::net::TcpListener::bind(("127.0.0.1", 0)) {
+                    if let Ok(addr) = listener.local_addr() {
+                        port = addr.port();
+                        self.research_url = format!("http://127.0.0.1:{}", port);
+                    }
+                }
+            }
             let mut cmd = Command::new(&bin);
             apply_no_window(&mut cmd);
             cmd.env("RESEARCH_API_HOST", "127.0.0.1")
@@ -1252,30 +1259,747 @@ pub fn parse_laya_classify_response(body: &Value, engine_url: &str) -> LayaDiagn
     }
 }
 
-/// Applies the same Tier 2 / Tier 2.5 acceptance rules used by the Nefertiti backend:
-/// - Explicit `http(s)://` URL in prompt -> `T2.5` (URL scraping + official format recovery).
-/// - Laya `T2.5` with confidence >= 0.90 -> `T2.5`; otherwise downgrades `T2.5` -> `T2`.
-/// - Otherwise preserves Laya's tier (`T0`, `T1`, `T1.5`, `T2`, `T3`).
-pub fn resolve_effective_tier(prompt: &str, laya_diag: Option<&LayaDiagnostic>) -> String {
-    let has_url = !extract_urls_from_prompt(prompt).is_empty();
-    if has_url {
-        return "T2.5".to_string();
+/// Discovers `INTERNAL_SERVICE_TOKEN` from environment or nearby `.env` files
+/// (matching `routa-engine/t3_gateway.py`), falling back to `"local-dev-token"`.
+pub fn discover_internal_service_token() -> String {
+    if let Ok(tok) = std::env::var("INTERNAL_SERVICE_TOKEN") {
+        let trimmed = tok.trim();
+        if !trimmed.is_empty() {
+            return trimmed.to_string();
+        }
     }
-    let Some(diag) = laya_diag else {
-        return "T1".to_string();
-    };
-    if diag.error.is_some() || diag.tier.eq_ignore_ascii_case("UNAVAILABLE") {
-        return "T1".to_string();
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if let Ok(cwd) = std::env::current_dir() {
+        candidates.push(cwd.join(".env"));
+        if let Some(p1) = cwd.parent() {
+            candidates.push(p1.join(".env"));
+            if let Some(p2) = p1.parent() {
+                candidates.push(p2.join(".env"));
+            }
+        }
     }
-    if diag.tier.eq_ignore_ascii_case("T2.5") {
-        if diag.confidence >= 0.90 {
-            "T2.5".to_string()
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            candidates.push(dir.join(".env"));
+            if let Some(p1) = dir.parent() {
+                candidates.push(p1.join(".env"));
+            }
+        }
+    }
+    candidates.push(PathBuf::from("/opt/nefertiti/.env"));
+
+    for path in candidates {
+        if let Ok(contents) = fs::read_to_string(&path) {
+            for line in contents.lines() {
+                let l = line.trim();
+                if let Some(val) = l.strip_prefix("INTERNAL_SERVICE_TOKEN=") {
+                    let clean = val.trim().trim_matches('"').trim_matches('\'').trim();
+                    if !clean.is_empty() {
+                        return clean.to_string();
+                    }
+                }
+            }
+        }
+    }
+    "local-dev-token".to_string()
+}
+
+/// Multi-turn clarification session state matching `backend/src/main.rs` (`classification_sessions`).
+#[derive(Debug, Clone, Default)]
+pub struct ClassificationSessionState {
+    pub loop_counter: u32,
+    pub original_prompt: Option<String>,
+    pub accumulated_prompt: Option<String>,
+    pub highest_confidence: f64,
+    pub highest_tier: Option<String>,
+}
+
+impl ClassificationSessionState {
+    pub fn clear(&mut self) {
+        self.loop_counter = 0;
+        self.original_prompt = None;
+        self.accumulated_prompt = None;
+        self.highest_confidence = 0.0;
+        self.highest_tier = None;
+    }
+
+    pub fn prepare_query_prompt(&mut self, content: &str) -> String {
+        if self.loop_counter == 0 {
+            self.original_prompt = Some(content.to_string());
+            self.accumulated_prompt = Some(content.to_string());
+            content.to_string()
         } else {
-            "T2".to_string()
+            let orig = self
+                .original_prompt
+                .clone()
+                .unwrap_or_else(|| content.to_string());
+            let prev_accum = self.accumulated_prompt.clone().unwrap_or(orig);
+            let new_accum = format!("{} Answer: {}", prev_accum, content);
+            self.accumulated_prompt = Some(new_accum.clone());
+            new_accum
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedClassification {
+    pub tier: String,
+    pub effective_prompt: String,
+    pub is_t3_continuation: bool,
+    pub is_confusion_reset: bool,
+}
+
+/// Exact parity with `backend/src/main.rs::is_t3_continuation`.
+pub fn is_t3_continuation(content: &str, last_assistant_msg: Option<&str>) -> bool {
+    let trimmed = content.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let lower = trimmed.to_lowercase();
+
+    if lower == "reset"
+        || lower == "clear"
+        || lower.starts_with("search ")
+        || lower.starts_with("who is ")
+        || lower.starts_with("what is ")
+    {
+        return false;
+    }
+
+    let selection_keywords = [
+        "second",
+        "first",
+        "both",
+        "neither",
+        "option",
+        "the second",
+        "the first",
+        "yes",
+        "yeah",
+        "yep",
+        "sure",
+        "ok",
+        "okay",
+        "proceed",
+        "continue",
+        "go ahead",
+        "just do it",
+        "do it",
+        "do that",
+        "please do",
+        "approved",
+        "confirm",
+        "fuller record",
+        "self-description",
+        "full record",
+    ];
+    if selection_keywords.iter().any(|kw| lower.contains(kw)) {
+        return true;
+    }
+
+    let context_keywords = [
+        "vault",
+        "project",
+        "linked",
+        "repo",
+        "file",
+        "code",
+        "script",
+        "pdf",
+        "email",
+        "document",
+        "credentials",
+        "smtp",
+        "token",
+        "github",
+        "download",
+        "generate",
+        "build",
+        "run",
+        "deploy",
+        "fix",
+        "update",
+        "modify",
+    ];
+    if context_keywords.iter().any(|kw| lower.contains(kw)) {
+        return true;
+    }
+
+    let word_count = trimmed.split_whitespace().count();
+    if word_count <= 15 {
+        if let Some(last_ast) = last_assistant_msg {
+            let last_ast_trimmed = last_ast.trim();
+            if last_ast_trimmed.ends_with('?')
+                || last_ast_trimmed.contains("Tell me which")
+                || last_ast_trimmed.contains("or ")
+            {
+                return true;
+            }
+        }
+    }
+
+    false
+}
+
+/// Checks whether the recent conversation was an active T3 workflow and this prompt continues it.
+pub fn check_t3_session_continuation(history: &[ChatMessage], content: &str) -> bool {
+    let recent: Vec<&ChatMessage> = history
+        .iter()
+        .rev()
+        .filter(|m| !m.is_confirmation && m.route != "research_pending" && m.route != "t3_delegating")
+        .take(3)
+        .collect();
+
+    let was_previous_t3 = recent.iter().any(|t| {
+        t.tier.as_deref() == Some("T3")
+            || t.content.contains("Routa")
+            || t.content.contains("Hive Coordinator")
+            || t.content.contains("I can write the PDF")
+            || t.content.contains("vault context")
+            || (t.role == "user" && {
+                let lc = t.content.to_lowercase();
+                lc.contains("get me a pdf")
+                    || lc.contains("delegate")
+                    || lc.contains("create project")
+                    || lc.contains("build app")
+            })
+    });
+
+    if !was_previous_t3 {
+        return false;
+    }
+
+    let last_assistant_content = recent
+        .iter()
+        .find(|t| t.role == "assistant")
+        .map(|t| t.content.as_str());
+
+    is_t3_continuation(content, last_assistant_content)
+}
+
+/// Exact parity with `backend/src/main.rs::is_numeric_pricing_comparison_query`.
+pub fn is_numeric_pricing_comparison_query(prompt: &str) -> bool {
+    let lower = prompt.to_lowercase();
+    let has_pricing_or_compare_term = lower.contains("compare")
+        || lower.contains("cheapest")
+        || lower.contains("lowest cost")
+        || lower.contains("least expensive")
+        || lower.contains("pricing")
+        || lower.contains("price")
+        || lower.contains("quote")
+        || lower.contains("total cost")
+        || lower.contains("winner")
+        || lower.contains("better deal")
+        || lower.contains("which option")
+        || lower.contains("which plan")
+        || lower.contains("which vendor")
+        || lower.contains("which supplier");
+    if !has_pricing_or_compare_term {
+        return false;
+    }
+    let has_currency = prompt.contains('£')
+        || prompt.contains('$')
+        || prompt.contains('€')
+        || lower.contains("gbp")
+        || lower.contains("usd")
+        || lower.contains("eur");
+    let num_count = prompt
+        .split(|c: char| !c.is_ascii_digit() && c != '.' && c != ',')
+        .filter(|tok| {
+            let trimmed = tok.trim_matches(|c| c == '.' || c == ',');
+            !trimmed.is_empty() && trimmed.chars().any(|c| c.is_ascii_digit())
+        })
+        .count();
+    (has_currency && num_count >= 2) || num_count >= 3
+}
+
+/// Applies the exact classification state machine from the Nefertiti Cloud Backend
+/// (`backend/src/main.rs::classify_query_with_state`):
+/// - T0 greetings stay T0; T1/T2/T2.5/T3 keyword/URL/pricing overrides apply identically.
+/// - Confidence < 0.70 (without override) enters the Tier 1.5 clarification loop (up to 3 turns).
+/// - After 3 loops, uses `highest_tier` if `highest_confidence >= 0.50`, else triggers T0 reset.
+/// - `T2.5` requires `confidence >= 0.90` (or explicit URL / structured retrieval), else downgrades to `T2`.
+pub fn resolve_tier_with_session(
+    query_prompt: &str,
+    raw_user_content: &str,
+    session: &mut ClassificationSessionState,
+    laya_diag: Option<&LayaDiagnostic>,
+) -> ResolvedClassification {
+    let (tier_str, confidence) = match laya_diag {
+        Some(diag) if diag.error.is_none() && !diag.tier.eq_ignore_ascii_case("UNAVAILABLE") => {
+            (diag.tier.as_str(), diag.confidence)
+        }
+        _ => ("T1", 1.0),
+    };
+
+    let lower_prompt = query_prompt.to_lowercase();
+    let is_t3_keyword = lower_prompt.contains("delegate")
+        || lower_prompt.contains("jacque")
+        || lower_prompt.contains("andor")
+        || lower_prompt.contains("mustafa")
+        || lower_prompt.contains("coder crew")
+        || lower_prompt.contains("create project")
+        || lower_prompt.contains("build app")
+        || lower_prompt.contains("security audit")
+        || lower_prompt.contains("task delegation")
+        || lower_prompt.contains("action required")
+        || lower_prompt.contains("generate pdf")
+        || lower_prompt.contains("get me a pdf")
+        || lower_prompt.contains("create pdf")
+        || lower_prompt.contains("send email")
+        || lower_prompt.contains("send an email");
+
+    let is_deep_research_keyword = lower_prompt.contains("arxiv")
+        || lower_prompt.contains("literature")
+        || lower_prompt.contains("synthesis")
+        || lower_prompt.contains("breakthrough")
+        || lower_prompt.contains("comprehensive")
+        || lower_prompt.contains("exhaustive")
+        || lower_prompt.contains("deep dive")
+        || lower_prompt.contains("deep-dive")
+        || lower_prompt.contains("scientific")
+        || lower_prompt.contains("research paper");
+
+    let has_explicit_url = !extract_urls_from_prompt(query_prompt).is_empty();
+    let is_structured_retrieval_query = (lower_prompt.contains("supplier")
+        || lower_prompt.contains("vendor")
+        || lower_prompt.contains("procurement")
+        || lower_prompt.contains("publication")
+        || lower_prompt.contains(".pdf"))
+        && (lower_prompt.contains("list")
+            || lower_prompt.contains("extract")
+            || lower_prompt.contains("read")
+            || lower_prompt.contains("summarize")
+            || lower_prompt.contains("entries")
+            || lower_prompt.contains("rows")
+            || lower_prompt.contains("records")
+            || lower_prompt.contains("report")
+            || lower_prompt.contains("table"));
+
+    let is_temporal_search = (lower_prompt.contains("current") || lower_prompt.contains("latest"))
+        && !is_t3_keyword
+        && !is_deep_research_keyword
+        && !has_explicit_url;
+
+    let is_pricing_comparison = is_numeric_pricing_comparison_query(query_prompt)
+        && !is_t3_keyword
+        && !has_explicit_url;
+
+    let raw_tier = if is_t3_keyword {
+        "T3"
+    } else if has_explicit_url {
+        "T2.5"
+    } else if is_structured_retrieval_query && matches!(tier_str, "T0" | "T1") {
+        "T2.5"
+    } else if is_pricing_comparison && matches!(tier_str, "T0" | "T1" | "T2") {
+        "T2"
+    } else if is_temporal_search {
+        "T2"
+    } else {
+        match tier_str {
+            "T0" => "T0",
+            "T1" => "T1",
+            "T1.5" => "T1.5",
+            "T2" => "T2",
+            "T2.5" => "T2.5",
+            "T3" => "T3",
+            _ => "T1",
+        }
+    };
+
+    if confidence > session.highest_confidence {
+        session.highest_confidence = confidence;
+        session.highest_tier = Some(raw_tier.to_string());
+    }
+
+    // Decision Point 1: Confidence >= 0.70 or deterministic keyword/URL/pricing override
+    if confidence >= 0.70
+        || is_t3_keyword
+        || is_temporal_search
+        || has_explicit_url
+        || is_structured_retrieval_query
+        || is_pricing_comparison
+    {
+        if raw_tier == "T2.5" {
+            // Decision Point 3: T2.5 requires confidence >= 0.90 (or explicit URL / structured retrieval)
+            session.clear();
+            if confidence >= 0.90 || has_explicit_url || is_structured_retrieval_query {
+                ResolvedClassification {
+                    tier: "T2.5".to_string(),
+                    effective_prompt: query_prompt.to_string(),
+                    is_t3_continuation: false,
+                    is_confusion_reset: false,
+                }
+            } else {
+                ResolvedClassification {
+                    tier: "T2".to_string(),
+                    effective_prompt: query_prompt.to_string(),
+                    is_t3_continuation: false,
+                    is_confusion_reset: false,
+                }
+            }
+        } else {
+            session.clear();
+            ResolvedClassification {
+                tier: raw_tier.to_string(),
+                effective_prompt: query_prompt.to_string(),
+                is_t3_continuation: false,
+                is_confusion_reset: false,
+            }
         }
     } else {
-        diag.tier.clone()
+        // Low confidence (< 0.70) -> Tier 1.5 clarification loop (max 3 turns)
+        session.loop_counter += 1;
+        if session.loop_counter <= 3 {
+            ResolvedClassification {
+                tier: "T1.5".to_string(),
+                effective_prompt: query_prompt.to_string(),
+                is_t3_continuation: false,
+                is_confusion_reset: false,
+            }
+        } else if session.highest_confidence >= 0.50 {
+            let best = session
+                .highest_tier
+                .clone()
+                .unwrap_or_else(|| "T1".to_string());
+            session.clear();
+            ResolvedClassification {
+                tier: best,
+                effective_prompt: query_prompt.to_string(),
+                is_t3_continuation: false,
+                is_confusion_reset: false,
+            }
+        } else {
+            session.clear();
+            ResolvedClassification {
+                tier: "T0".to_string(),
+                effective_prompt: raw_user_content.to_string(),
+                is_t3_continuation: false,
+                is_confusion_reset: true,
+            }
+        }
     }
+}
+
+/// Applies the same Tier 2 / Tier 2.5 acceptance rules used by the Nefertiti backend (stateless helper).
+pub fn resolve_effective_tier(prompt: &str, laya_diag: Option<&LayaDiagnostic>) -> String {
+    let mut dummy_session = ClassificationSessionState::default();
+    resolve_tier_with_session(prompt, prompt, &mut dummy_session, laya_diag).tier
+}
+
+/// Sends user tier confirmation/correction feedback directly to local `laya-engine` (`POST /feedback`)
+/// so Laya continuously learns and immediately updates its feedback cache.
+pub async fn submit_laya_feedback(
+    client: &reqwest::Client,
+    laya_api_url: &str,
+    input: &LayaFeedbackInput,
+) -> Result<LayaFeedbackResult, String> {
+    let clean_base = laya_api_url.trim().trim_end_matches('/');
+    let url = format!("{}/feedback", clean_base);
+    let payload = json!({
+        "query": input.query,
+        "predicted_tier": input.predicted_tier,
+        "confidence": input.confidence,
+        "rating": input.rating,
+        "corrected_tier": input.corrected_tier,
+        "feedback_notes": input.feedback_notes,
+    });
+    let resp = client
+        .post(&url)
+        .json(&payload)
+        .timeout(Duration::from_secs(6))
+        .send()
+        .await
+        .map_err(|e| format!("Local Laya engine unreachable for feedback: {}", e))?;
+
+    if !resp.status().is_success() {
+        let code = resp.status().as_u16();
+        let body = resp.text().await.unwrap_or_default();
+        return Err(format!("Laya feedback returned HTTP {}: {}", code, body));
+    }
+
+    let body = resp
+        .json::<Value>()
+        .await
+        .unwrap_or_else(|_| json!({ "status": "success" }));
+    Ok(LayaFeedbackResult {
+        status: body
+            .get("status")
+            .and_then(|v| v.as_str())
+            .unwrap_or("success")
+            .to_string(),
+        predicted_tier: input.predicted_tier.clone(),
+        corrected_tier: input.corrected_tier.clone(),
+        message: body
+            .get("message")
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string()),
+    })
+}
+
+/// Probes local KittenTTS (`:3002/healthz`) and Parakeet STT (`:8006/healthz`) voice pipeline services.
+pub async fn probe_voice_pipeline(
+    client: &reqwest::Client,
+    tts_url: &str,
+    stt_url: &str,
+) -> VoicePipelineStatus {
+    let clean_tts = tts_url.trim().trim_end_matches('/').to_string();
+    let clean_stt = stt_url.trim().trim_end_matches('/').to_string();
+
+    let (tts_res, stt_res) = tokio::join!(
+        async {
+            if clean_tts.is_empty() {
+                return (false, None);
+            }
+            let url = format!("{}/healthz", clean_tts);
+            match client.get(&url).timeout(Duration::from_millis(1500)).send().await {
+                Ok(r) if r.status().is_success() => {
+                    let body = r.json::<Value>().await.ok();
+                    let ready = body
+                        .as_ref()
+                        .and_then(|v| v.get("ready").and_then(|b| b.as_bool()))
+                        .unwrap_or(true);
+                    let model = body
+                        .as_ref()
+                        .and_then(|v| v.get("model").and_then(|s| s.as_str()))
+                        .map(|s| s.to_string());
+                    (ready, model)
+                }
+                _ => (false, None),
+            }
+        },
+        async {
+            if clean_stt.is_empty() {
+                return (false, None);
+            }
+            let url = format!("{}/healthz", clean_stt);
+            match client.get(&url).timeout(Duration::from_millis(1500)).send().await {
+                Ok(r) if r.status().is_success() => {
+                    let body = r.json::<Value>().await.ok();
+                    let ready = body
+                        .as_ref()
+                        .and_then(|v| v.get("ready").and_then(|b| b.as_bool()))
+                        .unwrap_or(true);
+                    let model = body
+                        .as_ref()
+                        .and_then(|v| v.get("model").and_then(|s| s.as_str()))
+                        .map(|s| s.to_string());
+                    (ready, model)
+                }
+                _ => (false, None),
+            }
+        }
+    );
+
+    VoicePipelineStatus {
+        tts_ready: tts_res.0,
+        tts_url: clean_tts,
+        tts_model: tts_res.1,
+        stt_ready: stt_res.0,
+        stt_url: clean_stt,
+        stt_model: stt_res.1,
+    }
+}
+
+/// Calls local KittenTTS (`POST /tts`) and returns base64-encoded WAV audio.
+pub async fn synthesize_tts_wav(
+    client: &reqwest::Client,
+    tts_url: &str,
+    text: &str,
+    voice: &str,
+    speed: f32,
+) -> Result<TtsAudioResult, String> {
+    let clean_text = text.trim();
+    if clean_text.is_empty() {
+        return Err("Empty text for TTS synthesis.".to_string());
+    }
+    let clean_base = tts_url.trim().trim_end_matches('/');
+    if clean_base.is_empty() {
+        return Err("Local TTS URL is not configured.".to_string());
+    }
+    let url = format!("{}/tts", clean_base);
+    let chosen_voice = if voice.trim().is_empty() {
+        "expr-voice-2-f"
+    } else {
+        voice.trim()
+    };
+    let resp = client
+        .post(&url)
+        .json(&json!({
+            "text": clean_text,
+            "voice": chosen_voice,
+            "speed": speed.clamp(0.5, 2.0)
+        }))
+        .timeout(Duration::from_secs(25))
+        .send()
+        .await
+        .map_err(|e| format!("Local TTS service unreachable: {}", e))?;
+
+    if !resp.status().is_success() {
+        let code = resp.status().as_u16();
+        let body = resp.text().await.unwrap_or_default();
+        return Err(format!("Local TTS returned HTTP {}: {}", code, body));
+    }
+
+    let bytes = resp
+        .bytes()
+        .await
+        .map_err(|e| format!("Failed reading TTS audio bytes: {}", e))?;
+    if bytes.is_empty() {
+        return Err("Local TTS returned empty audio payload.".to_string());
+    }
+
+    Ok(TtsAudioResult {
+        audio_base64: encode_base64(&bytes),
+        mime_type: "audio/wav".to_string(),
+        provider: "kittentts-local".to_string(),
+    })
+}
+
+/// Calls local Parakeet STT (`POST /transcribe`) with multipart audio upload and returns transcript.
+pub async fn transcribe_stt_audio(
+    client: &reqwest::Client,
+    stt_url: &str,
+    audio_base64: &str,
+    filename: &str,
+    mime_type: &str,
+) -> Result<SttTranscriptResult, String> {
+    let clean_base = stt_url.trim().trim_end_matches('/');
+    if clean_base.is_empty() {
+        return Err("Local STT URL is not configured.".to_string());
+    }
+    let audio_bytes = decode_base64(audio_base64)?;
+    if audio_bytes.is_empty() {
+        return Err("Audio recording was empty.".to_string());
+    }
+
+    let safe_filename: String = filename
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+        .collect();
+    let effective_filename = if safe_filename.is_empty() {
+        "recording.webm".to_string()
+    } else {
+        safe_filename
+    };
+    let effective_mime = if mime_type.trim().is_empty() {
+        "audio/webm"
+    } else {
+        mime_type.trim()
+    };
+
+    let boundary = format!("----NefertitiSttBoundary{}", uuid::Uuid::new_v4().simple());
+    let mut body = Vec::with_capacity(audio_bytes.len() + 256);
+    body.extend_from_slice(
+        format!(
+            "--{}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"{}\"\r\nContent-Type: {}\r\n\r\n",
+            boundary, effective_filename, effective_mime
+        )
+        .as_bytes(),
+    );
+    body.extend_from_slice(&audio_bytes);
+    body.extend_from_slice(format!("\r\n--{}--\r\n", boundary).as_bytes());
+
+    let url = format!("{}/transcribe", clean_base);
+    let resp = client
+        .post(&url)
+        .header(
+            reqwest::header::CONTENT_TYPE,
+            format!("multipart/form-data; boundary={}", boundary),
+        )
+        .body(body)
+        .timeout(Duration::from_secs(30))
+        .send()
+        .await
+        .map_err(|e| format!("Local STT service unreachable: {}", e))?;
+
+    if !resp.status().is_success() {
+        let code = resp.status().as_u16();
+        let err_body = resp.text().await.unwrap_or_default();
+        return Err(format!("Local STT returned HTTP {}: {}", code, err_body));
+    }
+
+    let val: Value = resp
+        .json()
+        .await
+        .map_err(|e| format!("Invalid STT JSON response: {}", e))?;
+    let text = val
+        .get("text")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+
+    Ok(SttTranscriptResult {
+        text,
+        provider: val
+            .get("model")
+            .and_then(|v| v.as_str())
+            .unwrap_or("parakeet-local")
+            .to_string(),
+    })
+}
+
+pub fn encode_base64(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
+        let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((n >> 18) & 0x3f) as usize] as char);
+        out.push(TABLE[((n >> 12) & 0x3f) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[((n >> 6) & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[(n & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
+}
+
+pub fn decode_base64(input: &str) -> Result<Vec<u8>, String> {
+    let clean: Vec<u8> = input
+        .bytes()
+        .filter(|b| !b.is_ascii_whitespace())
+        .collect();
+    if clean.len() % 4 != 0 {
+        return Err("Invalid base64 length".to_string());
+    }
+    let val = |b: u8| -> Result<u32, String> {
+        match b {
+            b'A'..=b'Z' => Ok((b - b'A') as u32),
+            b'a'..=b'z' => Ok((b - b'a' + 26) as u32),
+            b'0'..=b'9' => Ok((b - b'0' + 52) as u32),
+            b'+' => Ok(62),
+            b'/' => Ok(63),
+            _ => Err(format!("Invalid base64 character: {}", b as char)),
+        }
+    };
+    let mut out = Vec::with_capacity((clean.len() / 4) * 3);
+    for chunk in clean.chunks(4) {
+        let a = val(chunk[0])?;
+        let b = val(chunk[1])?;
+        let pad1 = chunk[2] == b'=';
+        let pad2 = chunk[3] == b'=';
+        let c = if pad1 { 0 } else { val(chunk[2])? };
+        let d = if pad2 { 0 } else { val(chunk[3])? };
+        let n = (a << 18) | (b << 12) | (c << 6) | d;
+        out.push(((n >> 16) & 0xff) as u8);
+        if !pad1 {
+            out.push(((n >> 8) & 0xff) as u8);
+        }
+        if !pad2 {
+            out.push((n & 0xff) as u8);
+        }
+    }
+    Ok(out)
 }
 
 /// Extracts up to 3 explicit `http://` or `https://` URLs from a user prompt.
@@ -2018,7 +2742,7 @@ mod tests {
         let high_t25 = LayaDiagnostic { confidence: 0.95, ..low_t25.clone() };
         assert_eq!(resolve_effective_tier("Compare inflation rates", Some(&high_t25)), "T2.5");
 
-        let t1 = LayaDiagnostic { tier: "T1".to_string(), confidence: 0.99, ..low_t25 };
+        let t1 = LayaDiagnostic { tier: "T1".to_string(), confidence: 0.99, ..low_t25.clone() };
         assert_eq!(
             resolve_effective_tier("Summarize https://example.org/report.html please", Some(&t1)),
             "T2.5"
@@ -2027,6 +2751,30 @@ mod tests {
             extract_urls_from_prompt("Check (https://example.org/a.pdf) and https://foo.bar/b."),
             vec!["https://example.org/a.pdf", "https://foo.bar/b"]
         );
+
+        // Low confidence (< 0.70) must route to T1.5 Clarification (matching old cloud GUI)
+        let uncertain = LayaDiagnostic { tier: "T2".to_string(), confidence: 0.58, ..low_t25.clone() };
+        let mut sess = ClassificationSessionState::default();
+        let r1 = resolve_tier_with_session("how does photosynthesis work?", "how does photosynthesis work?", &mut sess, Some(&uncertain));
+        assert_eq!(r1.tier, "T1.5");
+        assert_eq!(sess.loop_counter, 1);
+
+        // After 3 failed loops with highest_confidence < 0.50 -> T0 confusion reset
+        let very_low = LayaDiagnostic { tier: "T1".to_string(), confidence: 0.35, ..low_t25 };
+        let mut sess2 = ClassificationSessionState::default();
+        for _ in 0..3 {
+            let r = resolve_tier_with_session("huh", "huh", &mut sess2, Some(&very_low));
+            assert_eq!(r.tier, "T1.5");
+            assert!(!r.is_confusion_reset);
+        }
+        let reset = resolve_tier_with_session("huh", "huh", &mut sess2, Some(&very_low));
+        assert_eq!(reset.tier, "T0");
+        assert!(reset.is_confusion_reset);
+
+        // Base64 round-trip check for TTS/STT audio payloads
+        let sample = b"RIFF\x24\x00\x00\x00WAVEfmt \x10\x00\x00\x00";
+        let encoded = encode_base64(sample);
+        assert_eq!(decode_base64(&encoded).unwrap(), sample);
     }
 
     #[test]

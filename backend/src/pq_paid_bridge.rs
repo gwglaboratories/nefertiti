@@ -2,7 +2,7 @@
 //!
 //! Provides the four endpoints that connect the downloadable `hive-gui` desktop app
 //! to the hosted Nefertiti backend through `https://www.nefertitiai.com/api/pq/*`:
-//! - `POST /api/pq/trial/issue`  — Anonymous 14-day trial Product Key issuance (no card, no PII)
+//! - `POST /api/pq/trial/issue`  — Legacy anonymous trial endpoint (disabled; 7-day Polar trials use website billing)
 //! - `POST /api/pq/chat`         — Ephemeral No-Logs LLM API pass-through (zero DB/log writes)
 //! - `POST /api/pq/mcp`          — Hosted Hive Mind MCP server (`initialize`, `tools/list`, `tools/call`)
 //! - `POST /api/pq/fifo/enqueue` — Ephemeral Hosted Hive Mind FIFO Backlog Queue submission

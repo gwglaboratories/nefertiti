@@ -13,6 +13,8 @@ import type {
   HostedMcpCapabilities,
   KanbanBoardSnapshot,
   KanbanCard,
+  LayaFeedbackInput,
+  LayaFeedbackResult,
   LayaModelStatus,
   LocalEnginesSnapshot,
   LocalFinding,
@@ -22,11 +24,14 @@ import type {
   PostureReport,
   PqTunnelStatus,
   RoutaStatus,
+  SttTranscriptResult,
   SubscriptionKeyStatus,
   SystemResourceMetrics,
+  TtsAudioResult,
   VaultEntryInput,
   VaultEntrySummary,
   VaultStatus,
+  VoicePipelineStatus,
 } from '../types/security';
 
 export const isTauriRuntime = (): boolean =>
@@ -192,22 +197,57 @@ export const SecurityBridge = {
     return invoke<CloudJobUpdate[]>('kanban_poll_cloud_jobs');
   },
 
-  // Chat & Queen Goal Confirmation
+  // Chat, Laya Feedback & Voice (TTS/STT) Pipeline
   async chatGetHistory(): Promise<ChatMessage[]> {
     return invoke<ChatMessage[]>('chat_get_history');
   },
   async chatClearHistory(): Promise<void> {
     return invoke<void>('chat_clear_history');
   },
+  async chatDismissConfirmation(messageId: string): Promise<void> {
+    return invoke<void>('chat_dismiss_confirmation', { messageId });
+  },
   async chatSendMessage(
     prompt: string,
-    forceHiveGoal = false,
-    includeDiagnostics = false
+    options?: {
+      confirmed?: boolean;
+      forceHiveGoal?: boolean;
+      includeDiagnostics?: boolean;
+    }
   ): Promise<ChatReply> {
     return invoke<ChatReply>('chat_send_message', {
       prompt,
-      forceHiveGoal,
-      includeDiagnostics,
+      confirmed: options?.confirmed ?? false,
+      forceHiveGoal: options?.forceHiveGoal ?? false,
+      includeDiagnostics: options?.includeDiagnostics ?? false,
+    });
+  },
+  async layaSubmitFeedback(feedback: LayaFeedbackInput): Promise<LayaFeedbackResult> {
+    return invoke<LayaFeedbackResult>('laya_submit_feedback', { feedback });
+  },
+  async audioVoiceStatus(): Promise<VoicePipelineStatus> {
+    return invoke<VoicePipelineStatus>('audio_voice_status');
+  },
+  async audioTtsSynthesize(
+    text: string,
+    voice?: string | null,
+    speed = 1.0
+  ): Promise<TtsAudioResult> {
+    return invoke<TtsAudioResult>('audio_tts_synthesize', {
+      text,
+      voice: voice ?? null,
+      speed,
+    });
+  },
+  async audioSttTranscribe(
+    audioBase64: string,
+    filename = 'recording.webm',
+    mimeType = 'audio/webm'
+  ): Promise<SttTranscriptResult> {
+    return invoke<SttTranscriptResult>('audio_stt_transcribe', {
+      audioBase64,
+      filename,
+      mimeType,
     });
   },
 
@@ -224,8 +264,8 @@ export const SecurityBridge = {
   async establishPqTunnel(backendUrl?: string): Promise<PqTunnelStatus> {
     return invoke<PqTunnelStatus>('establish_pq_tunnel', { backendUrl: backendUrl ?? null });
   },
-  async activateFree14DayTrial(backendUrl?: string): Promise<HiveConnectionStatus> {
-    return invoke<HiveConnectionStatus>('activate_free_14_day_trial', {
+  async activateFree7DayTrial(backendUrl?: string): Promise<HiveConnectionStatus> {
+    return invoke<HiveConnectionStatus>('activate_free_7_day_trial', {
       backendUrl: backendUrl ?? null,
     });
   },
@@ -297,5 +337,22 @@ export const SecurityBridge = {
       return () => {};
     }
     return listen<LayaModelStatus>('engines:laya_model_progress', (event) => cb(event.payload));
+  },
+  async onChatMessageUpdated(cb: (msg: ChatMessage) => void): Promise<UnlistenFn> {
+    if (!isTauriRuntime()) {
+      return () => {};
+    }
+    return listen<ChatMessage>('chat:message_updated', (event) => cb(event.payload));
+  },
+  async onChatResearchStarted(
+    cb: (ev: { message_id: string; tier: string; agent_name: string }) => void
+  ): Promise<UnlistenFn> {
+    if (!isTauriRuntime()) {
+      return () => {};
+    }
+    return listen<{ message_id: string; tier: string; agent_name: string }>(
+      'chat:research_started',
+      (event) => cb(event.payload)
+    );
   },
 };

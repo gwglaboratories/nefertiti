@@ -28,6 +28,9 @@ export const SettingsPanel: React.FC<Props> = ({
   const [localRoutaBinary, setLocalRoutaBinary] = useState(settings.local_routa_binary);
   const [localLayaUrl, setLocalLayaUrl] = useState(settings.local_laya_url);
   const [localResearchUrl, setLocalResearchUrl] = useState(settings.local_research_url);
+  const [localTtsUrl, setLocalTtsUrl] = useState(settings.local_tts_url || 'http://127.0.0.1:3002');
+  const [localSttUrl, setLocalSttUrl] = useState(settings.local_stt_url || 'http://127.0.0.1:8006');
+  const [ttsVoice, setTtsVoice] = useState(settings.tts_voice || 'expr-voice-2-f');
   const [webResearchEnabled, setWebResearchEnabled] = useState(settings.web_research_enabled);
   const [layaModelReleaseUrl, setLayaModelReleaseUrl] = useState(settings.laya_model_release_url);
   const [layaModelSha256, setLayaModelSha256] = useState(settings.laya_model_sha256);
@@ -48,6 +51,9 @@ export const SettingsPanel: React.FC<Props> = ({
     setLocalRoutaBinary(settings.local_routa_binary);
     setLocalLayaUrl(settings.local_laya_url);
     setLocalResearchUrl(settings.local_research_url);
+    setLocalTtsUrl(settings.local_tts_url || 'http://127.0.0.1:3002');
+    setLocalSttUrl(settings.local_stt_url || 'http://127.0.0.1:8006');
+    setTtsVoice(settings.tts_voice || 'expr-voice-2-f');
     setWebResearchEnabled(settings.web_research_enabled);
     setLayaModelReleaseUrl(settings.laya_model_release_url);
     setLayaModelSha256(settings.laya_model_sha256);
@@ -78,6 +84,9 @@ export const SettingsPanel: React.FC<Props> = ({
         local_guardrails_url: settings.local_guardrails_url || 'http://127.0.0.1:8000',
         local_laya_url: localLayaUrl.trim() || 'http://127.0.0.1:8088',
         local_research_url: localResearchUrl.trim() || 'http://127.0.0.1:8180',
+        local_tts_url: localTtsUrl.trim() || 'http://127.0.0.1:3002',
+        local_stt_url: localSttUrl.trim() || 'http://127.0.0.1:8006',
+        tts_voice: ttsVoice.trim() || 'expr-voice-2-f',
         web_research_enabled: webResearchEnabled,
         laya_model_release_url: layaModelReleaseUrl.trim(),
         laya_model_sha256: layaModelSha256.trim(),
@@ -157,6 +166,18 @@ export const SettingsPanel: React.FC<Props> = ({
           <label style={{ display: 'flex', flexDirection: 'column', gap: '0.3rem', fontSize: '0.8rem', color: '#cbd5e1' }}>
             <span>Local Research API Address</span>
             <input type="text" value={localResearchUrl} onChange={(e) => setLocalResearchUrl(e.target.value)} />
+          </label>
+          <label style={{ display: 'flex', flexDirection: 'column', gap: '0.3rem', fontSize: '0.8rem', color: '#cbd5e1' }}>
+            <span>Local TTS Service Address (KittenTTS)</span>
+            <input type="text" value={localTtsUrl} onChange={(e) => setLocalTtsUrl(e.target.value)} />
+          </label>
+          <label style={{ display: 'flex', flexDirection: 'column', gap: '0.3rem', fontSize: '0.8rem', color: '#cbd5e1' }}>
+            <span>Local STT Service Address (Parakeet)</span>
+            <input type="text" value={localSttUrl} onChange={(e) => setLocalSttUrl(e.target.value)} />
+          </label>
+          <label style={{ display: 'flex', flexDirection: 'column', gap: '0.3rem', fontSize: '0.8rem', color: '#cbd5e1' }}>
+            <span>Voice (TTS)</span>
+            <input type="text" value={ttsVoice} onChange={(e) => setTtsVoice(e.target.value)} placeholder="expr-voice-2-f" />
           </label>
           <label style={{ display: 'flex', flexDirection: 'column', gap: '0.3rem', fontSize: '0.8rem', color: '#cbd5e1' }}>
             <span>Cloud Plan AI Model</span>

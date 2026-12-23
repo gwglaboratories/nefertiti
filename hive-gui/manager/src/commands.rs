@@ -1,7 +1,12 @@
-use crate::chat_router::route_chat_message;
+use crate::chat_router::{
+    route_chat_message_with_system, SYSTEM_T1, SYSTEM_T1_5, SYSTEM_T2_5_BACKGROUND,
+    SYSTEM_T2_BACKGROUND, SYSTEM_T3_LOCAL,
+};
 use crate::engines_manager::{
-    classify_with_laya, default_engines_data_dir, evaluate_with_guardrails, query_research_api,
-    resolve_effective_tier, LocalEnginesManager,
+    check_t3_session_continuation, classify_with_laya, default_engines_data_dir,
+    evaluate_with_guardrails, extract_urls_from_prompt, probe_voice_pipeline, query_research_api,
+    resolve_tier_with_session, submit_laya_feedback, synthesize_tts_wav, transcribe_stt_audio,
+    ClassificationSessionState, LocalEnginesManager,
 };
 use crate::hive_bridge::{
     delegate_finding_to_hive, dispatch_card_to_fifo_queue, fetch_overview_from_hive, mark_synced,
@@ -12,10 +17,11 @@ use crate::local_vault::LocalVault;
 use crate::models::{
     AppSettings, ChatMessage, ChatReply, CloudJobUpdate, DelegateResult, FifoDispatchResult,
     GoalConfirmationRequest, HiveConnectionStatus, HostedMcpCapabilities, KanbanBoardSnapshot,
-    KanbanCard, LayaModelStatus, LocalEnginesSnapshot, LocalFinding, NetworkSnapshot,
-    PacketBatchResponse, PacketCaptureStatus, PostureReport, PqTunnelStatus, ResearchDiagnostic,
-    RoutaStatus, SubscriptionKeyStatus, SystemResourceMetrics, VaultEntryInput, VaultEntrySummary,
-    VaultStatus,
+    KanbanCard, LayaFeedbackInput, LayaFeedbackResult, LayaModelStatus, LocalEnginesSnapshot,
+    LocalFinding, NetworkSnapshot, PacketBatchResponse, PacketCaptureStatus, PostureReport,
+    PqTunnelStatus, ResearchDiagnostic, RoutaStatus, SttTranscriptResult, SubscriptionKeyStatus,
+    SystemResourceMetrics, TtsAudioResult, VaultEntryInput, VaultEntrySummary, VaultStatus,
+    VoicePipelineStatus,
 };
 use crate::net_monitor::capture_network_snapshot;
 use crate::packet_monitor::{PacketCaptureEngine, DEFAULT_PACKET_BUFFER_CAPACITY};
@@ -52,6 +58,7 @@ pub struct TrackedGoal {
     pub completed_results: HashMap<String, String>,
     pub auto_dispatch_cloud: bool,
     pub final_delivered: bool,
+    pub pending_chat_msg_id: Option<String>,
 }
 
 impl TrackedGoal {
@@ -109,6 +116,7 @@ pub struct ManagerState {
     pub engines: RwLock<LocalEnginesManager>,
     pub resource_monitor: RwLock<ResourceMonitor>,
     pub chat_history: RwLock<Vec<ChatMessage>>,
+    pub classification_session: RwLock<ClassificationSessionState>,
     pub committed_goal_ids: RwLock<HashSet<String>>,
     pub tracked_goals: RwLock<HashMap<String, TrackedGoal>>,
     pub active_cloud_jobs: RwLock<HashMap<String, ActiveCloudJob>>,
@@ -147,6 +155,7 @@ impl ManagerState {
             engines: RwLock::new(engines),
             resource_monitor: RwLock::new(ResourceMonitor::new()),
             chat_history: RwLock::new(Vec::new()),
+            classification_session: RwLock::new(ClassificationSessionState::default()),
             committed_goal_ids: RwLock::new(HashSet::new()),
             tracked_goals: RwLock::new(HashMap::new()),
             active_cloud_jobs: RwLock::new(HashMap::new()),
@@ -309,7 +318,7 @@ pub async fn export_audit_json(state: State<'_, SharedManagerState>) -> Result<S
 }
 
 // ============================================================
-// System CPU/RAM Load Monitor & 95% Free 14-Day Trial Commands
+// System CPU/RAM Load Monitor & 95% Free 7-Day Trial Commands
 // ============================================================
 
 #[tauri::command]
@@ -740,6 +749,7 @@ async fn dispatch_card_to_cloud_inner(
 async fn commit_goal_and_maybe_autostart(
     state: &SharedManagerState,
     goal: &GoalConfirmationRequest,
+    pending_chat_msg_id: Option<String>,
 ) -> Result<(Vec<KanbanCard>, Option<FifoDispatchResult>, Option<String>), String> {
     // Prevent duplicate task creation if clicked twice or after switching tabs
     {
@@ -783,6 +793,7 @@ async fn commit_goal_and_maybe_autostart(
             completed_results: HashMap::new(),
             auto_dispatch_cloud: cloud_active,
             final_delivered: false,
+            pending_chat_msg_id,
         },
     );
 
@@ -806,7 +817,7 @@ pub async fn kanban_commit_goal(
     goal: GoalConfirmationRequest,
 ) -> Result<Vec<KanbanCard>, String> {
     let (cards, first_dispatch, dispatch_err) =
-        commit_goal_and_maybe_autostart(state.inner(), &goal).await?;
+        commit_goal_and_maybe_autostart(state.inner(), &goal, None).await?;
 
     // Clear the pending proposal on the stored chat message so switching tabs never re-shows it
     let status_note = if let Some(ref disp) = first_dispatch {
@@ -954,7 +965,7 @@ pub async fn poll_active_cloud_jobs_inner(state: &SharedManagerState) -> Vec<Clo
                     // next FIFO card in the goal; Chat & Email receive ONLY the single final result
                     // once the ENTIRE job is completed.
                     let (final_delivery, next_auto_card_id): (
-                        Option<(String, String, Vec<(String, String)>)>,
+                        Option<(String, String, Vec<(String, String)>, Option<String>)>,
                         Option<String>,
                     ) = {
                         let mut goals = state.tracked_goals.write().await;
@@ -972,6 +983,7 @@ pub async fn poll_active_cloud_jobs_inner(state: &SharedManagerState) -> Vec<Clo
                                             g.goal_summary.clone(),
                                             g.original_prompt.clone(),
                                             g.ordered_step_outputs(),
+                                            g.pending_chat_msg_id.clone(),
                                         )),
                                         None,
                                     )
@@ -989,6 +1001,7 @@ pub async fn poll_active_cloud_jobs_inner(state: &SharedManagerState) -> Vec<Clo
                                     job.card_title.clone(),
                                     job.card_title.clone(),
                                     vec![(job.card_title.clone(), result_text.clone())],
+                                    None,
                                 )),
                                 None,
                             )
@@ -1012,7 +1025,9 @@ pub async fn poll_active_cloud_jobs_inner(state: &SharedManagerState) -> Vec<Clo
                         }
                     }
 
-                    if let Some((goal_title, original_prompt, step_outputs)) = final_delivery {
+                    if let Some((goal_title, original_prompt, step_outputs, pending_msg_id)) =
+                        final_delivery
+                    {
                         let final_body = if step_outputs.len() > 1 {
                             synthesize_final_job_result(
                                 &state.http_client,
@@ -1088,20 +1103,39 @@ pub async fn poll_active_cloud_jobs_inner(state: &SharedManagerState) -> Vec<Clo
                             ""
                         };
 
-                        state.chat_history.write().await.push(ChatMessage {
-                            id: Uuid::new_v4().to_string(),
-                            role: "assistant".to_string(),
-                            content: format!(
-                                "### Final Results: {}\n\n{}{}",
-                                goal_title, final_body_checked, email_footer
-                            ),
-                            timestamp: Utc::now().to_rfc3339(),
-                            route: "cloud_final_result".to_string(),
-                            goal_proposal: None,
-                            laya_diagnostic: None,
-                            research_diagnostic: None,
-                            guardrail_diagnostic: final_guardrail_diag,
-                        });
+                        let final_content = format!("{}{}", final_body_checked, email_footer);
+                        {
+                            let mut hist = state.chat_history.write().await;
+                            let mut replaced = false;
+                            if let Some(ref pid) = pending_msg_id {
+                                if let Some(existing) = hist.iter_mut().find(|m| &m.id == pid) {
+                                    existing.content = final_content.clone();
+                                    existing.timestamp = Utc::now().to_rfc3339();
+                                    existing.route = "cloud_final_result".to_string();
+                                    existing.tier = Some("T3".to_string());
+                                    existing.agent_name = Some("Nefertiti Coordinator".to_string());
+                                    existing.guardrail_diagnostic = final_guardrail_diag.clone();
+                                    replaced = true;
+                                }
+                            }
+                            if !replaced {
+                                hist.push(ChatMessage {
+                                    id: Uuid::new_v4().to_string(),
+                                    role: "assistant".to_string(),
+                                    content: final_content,
+                                    timestamp: Utc::now().to_rfc3339(),
+                                    route: "cloud_final_result".to_string(),
+                                    tier: Some("T3".to_string()),
+                                    is_confirmation: false,
+                                    original_content: Some(original_prompt.clone()),
+                                    agent_name: Some("Nefertiti Coordinator".to_string()),
+                                    goal_proposal: None,
+                                    laya_diagnostic: None,
+                                    research_diagnostic: None,
+                                    guardrail_diagnostic: final_guardrail_diag,
+                                });
+                            }
+                        }
                         upd.is_final_job_result = true;
                         upd.email_sent = email_sent;
                         upd.card_title = goal_title;
@@ -1136,34 +1170,54 @@ pub async fn poll_active_cloud_jobs_inner(state: &SharedManagerState) -> Vec<Clo
                     }
                     // Pause automatic FIFO dispatch on the owning goal if a step fails so
                     // downstream steps do not run blindly on top of a failed prerequisite.
-                    let is_part_of_multi_goal = {
+                    let (is_part_of_multi_goal, pending_msg_id) = {
                         let mut goals = state.tracked_goals.write().await;
                         let mut multi = false;
+                        let mut pid = None;
                         for g in goals.values_mut() {
                             if g.card_ids.iter().any(|id| id == &job.card_id) {
                                 g.auto_dispatch_cloud = false;
+                                pid = g.pending_chat_msg_id.clone();
                                 if g.card_ids.len() > 1 {
                                     multi = true;
                                 }
                             }
                         }
-                        multi
+                        (multi, pid)
                     };
                     if !is_part_of_multi_goal {
-                        state.chat_history.write().await.push(ChatMessage {
-                            id: Uuid::new_v4().to_string(),
-                            role: "assistant".to_string(),
-                            content: format!(
-                                "### Cloud Job Needs Attention: {}\n\n{}",
-                                job.card_title, err_msg
-                            ),
-                            timestamp: Utc::now().to_rfc3339(),
-                            route: "cloud_task_error".to_string(),
-                            goal_proposal: None,
-                            laya_diagnostic: None,
-                            research_diagnostic: None,
-                            guardrail_diagnostic: None,
-                        });
+                        let err_body = format!(
+                            "### Cloud Job Needs Attention: {}\n\n{}",
+                            job.card_title, err_msg
+                        );
+                        let mut hist = state.chat_history.write().await;
+                        let mut replaced = false;
+                        if let Some(ref pid) = pending_msg_id {
+                            if let Some(existing) = hist.iter_mut().find(|m| &m.id == pid) {
+                                existing.content = err_body.clone();
+                                existing.timestamp = Utc::now().to_rfc3339();
+                                existing.route = "cloud_task_error".to_string();
+                                existing.tier = Some("T3".to_string());
+                                replaced = true;
+                            }
+                        }
+                        if !replaced {
+                            hist.push(ChatMessage {
+                                id: Uuid::new_v4().to_string(),
+                                role: "assistant".to_string(),
+                                content: err_body,
+                                timestamp: Utc::now().to_rfc3339(),
+                                route: "cloud_task_error".to_string(),
+                                tier: Some("T3".to_string()),
+                                is_confirmation: false,
+                                original_content: None,
+                                agent_name: Some("Nefertiti Coordinator".to_string()),
+                                goal_proposal: None,
+                                laya_diagnostic: None,
+                                research_diagnostic: None,
+                                guardrail_diagnostic: None,
+                            });
+                        }
                         upd.is_final_job_result = true;
                     }
                     state.active_cloud_jobs.write().await.remove(&job.job_id);
@@ -1206,13 +1260,90 @@ pub async fn chat_get_history(
 #[tauri::command]
 pub async fn chat_clear_history(state: State<'_, SharedManagerState>) -> Result<(), String> {
     state.chat_history.write().await.clear();
+    state.classification_session.write().await.clear();
     Ok(())
 }
 
 #[tauri::command]
+pub async fn chat_dismiss_confirmation(
+    state: State<'_, SharedManagerState>,
+    message_id: String,
+) -> Result<(), String> {
+    state
+        .chat_history
+        .write()
+        .await
+        .retain(|m| m.id != message_id);
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn laya_submit_feedback(
+    state: State<'_, SharedManagerState>,
+    feedback: LayaFeedbackInput,
+) -> Result<LayaFeedbackResult, String> {
+    let laya_url = state.engines.read().await.laya_api_url();
+    submit_laya_feedback(&state.http_client, &laya_url, &feedback).await
+}
+
+#[tauri::command]
+pub async fn audio_voice_status(
+    state: State<'_, SharedManagerState>,
+) -> Result<VoicePipelineStatus, String> {
+    let settings = state.settings.read().await.clone();
+    Ok(probe_voice_pipeline(
+        &state.http_client,
+        &settings.local_tts_url,
+        &settings.local_stt_url,
+    )
+    .await)
+}
+
+#[tauri::command]
+pub async fn audio_tts_synthesize(
+    state: State<'_, SharedManagerState>,
+    text: String,
+    voice: Option<String>,
+    speed: Option<f32>,
+) -> Result<TtsAudioResult, String> {
+    let settings = state.settings.read().await.clone();
+    let chosen_voice = voice
+        .filter(|v| !v.trim().is_empty())
+        .unwrap_or_else(|| settings.tts_voice.clone());
+    synthesize_tts_wav(
+        &state.http_client,
+        &settings.local_tts_url,
+        &text,
+        &chosen_voice,
+        speed.unwrap_or(1.0),
+    )
+    .await
+}
+
+#[tauri::command]
+pub async fn audio_stt_transcribe(
+    state: State<'_, SharedManagerState>,
+    audio_base64: String,
+    filename: Option<String>,
+    mime_type: Option<String>,
+) -> Result<SttTranscriptResult, String> {
+    let settings = state.settings.read().await.clone();
+    transcribe_stt_audio(
+        &state.http_client,
+        &settings.local_stt_url,
+        &audio_base64,
+        filename.as_deref().unwrap_or("recording.webm"),
+        mime_type.as_deref().unwrap_or("audio/webm"),
+    )
+    .await
+}
+
+#[tauri::command]
 pub async fn chat_send_message(
+    app: AppHandle,
     state: State<'_, SharedManagerState>,
     prompt: String,
+    confirmed: Option<bool>,
     force_hive_goal: Option<bool>,
     include_diagnostics: Option<bool>,
 ) -> Result<ChatReply, String> {
@@ -1231,45 +1362,78 @@ pub async fn chat_send_message(
         )
     };
     let history_snapshot = state.chat_history.read().await.clone();
+    let is_confirmed = confirmed.unwrap_or(false);
     let want_goal = force_hive_goal.unwrap_or(false);
     let want_diag = include_diagnostics.unwrap_or(false);
     let cloud_active = is_cloud_plan_active(state.inner()).await;
 
-    // 1. LAYA: Query local loopback Laya engine for tier classification (T0-T3)
     let (
-        laya_running,
         laya_url,
         guardrails_running,
         guardrails_url,
-        research_running,
         research_url,
         research_token,
     ) = {
         let eng = state.engines.read().await;
         let snap = eng.snapshot();
         (
-            snap.laya.running,
             eng.laya_api_url(),
             snap.guardrails.running,
             eng.guardrails_api_url(),
-            snap.research.running,
             eng.research_api_url(),
             eng.research_auth_token(),
         )
     };
-    let laya_diagnostic = if want_diag || laya_running {
-        let timeout_secs = if want_diag { 5 } else { 2 };
-        let diag =
-            classify_with_laya(&state.http_client, &laya_url, clean_prompt, timeout_secs).await;
-        if diag.error.is_none() || want_diag {
+
+    // 1. LAYA CLASSIFICATION (Exact old cloud GUI state machine: T3 continuation,
+    //    T1.5 low-confidence clarification loops, T2.5 confidence >= 0.90 gate, keyword/URL rules)
+    let (resolved, laya_diagnostic) = if is_confirmed {
+        state.classification_session.write().await.clear();
+        (
+            crate::engines_manager::ResolvedClassification {
+                tier: "T3".to_string(),
+                effective_prompt: clean_prompt.to_string(),
+                is_t3_continuation: false,
+                is_confusion_reset: false,
+            },
+            None,
+        )
+    } else if !want_goal && check_t3_session_continuation(&history_snapshot, clean_prompt) {
+        state.classification_session.write().await.clear();
+        (
+            crate::engines_manager::ResolvedClassification {
+                tier: "T3".to_string(),
+                effective_prompt: clean_prompt.to_string(),
+                is_t3_continuation: true,
+                is_confusion_reset: false,
+            },
+            None,
+        )
+    } else {
+        let query_prompt = {
+            let mut sess = state.classification_session.write().await;
+            sess.prepare_query_prompt(clean_prompt)
+        };
+        let diag = classify_with_laya(&state.http_client, &laya_url, &query_prompt, 8).await;
+        let diag_opt = if diag.error.is_none() || want_diag {
             Some(diag)
         } else {
             None
+        };
+        let mut res = {
+            let mut sess = state.classification_session.write().await;
+            resolve_tier_with_session(&query_prompt, clean_prompt, &mut sess, diag_opt.as_ref())
+        };
+        if want_goal {
+            res.tier = "T3".to_string();
+            res.is_confusion_reset = false;
         }
-    } else {
-        None
+        (res, diag_opt)
     };
-    let effective_tier = resolve_effective_tier(clean_prompt, laya_diagnostic.as_ref());
+
+    let effective_tier = resolved.tier.clone();
+    let effective_query = resolved.effective_prompt.clone();
+    let is_t3_cont = resolved.is_t3_continuation;
 
     let user_msg = ChatMessage {
         id: Uuid::new_v4().to_string(),
@@ -1285,175 +1449,547 @@ pub async fn chat_send_message(
         } else {
             "offline_local_llm".to_string()
         },
+        tier: Some(effective_tier.clone()),
+        is_confirmation: false,
+        original_content: None,
+        agent_name: None,
         goal_proposal: None,
         laya_diagnostic: None,
         research_diagnostic: None,
         guardrail_diagnostic: None,
     };
 
-    // 2. ROUTA: When Cloud AI Plan is active and the user clicks "Plan & Run in Cloud",
-    // automatically add all planned steps to the Routa Task Board and immediately start
-    // executing Step 1 in Nefertiti Cloud (with automatic FIFO progression).
-    if want_goal && cloud_active {
-        let proposal = build_goal_confirmation(clean_prompt);
-        let (cards, first_dispatch, dispatch_err) =
-            commit_goal_and_maybe_autostart(state.inner(), &proposal).await?;
-
-        let steps_md = cards
-            .iter()
-            .enumerate()
-            .map(|(i, c)| {
-                let status = if i == 0 && first_dispatch.is_some() {
-                    " *(Running in Cloud)*"
-                } else {
-                    " *(Queued)*"
-                };
-                format!("{}. **{}**{}", i + 1, c.title, status)
-            })
-            .collect::<Vec<_>>()
-            .join("\n");
-
-        let cred_note = if proposal.required_credentials.is_empty() {
-            String::new()
-        } else {
-            format!(
-                "\n\n> **Note:** Detected credentials that may be needed: **{}** (make sure they are saved in your Password Vault).",
-                proposal.required_credentials.join(", ")
-            )
-        };
-
-        let status_summary = if let Some(ref disp) = first_dispatch {
-            format!(
-                "Created **{} tasks** on your Task Board and automatically started **Step 1** in Nefertiti Cloud{}.\n\n{}{}\n\nRemaining steps will run automatically in order — once everything finishes, I will post the single synthesized **Final Results** right here.",
-                cards.len(),
-                disp.fifo_job_id
-                    .as_ref()
-                    .map(|j| format!(" (`{}`)", j))
-                    .unwrap_or_default(),
-                steps_md,
-                cred_note
-            )
-        } else {
-            format!(
-                "Created **{} tasks** on your Task Board, but could not auto-start Step 1 in Nefertiti Cloud ({}).\n\n{}{}\n\nYou can retry starting them from the **Task Board** tab.",
-                cards.len(),
-                dispatch_err.unwrap_or_else(|| "cloud runner unavailable".to_string()),
-                steps_md,
-                cred_note
-            )
-        };
-
-        let assistant_msg = ChatMessage {
+    // 2. TIER 0 CONFUSION RESET (after 3 low-confidence clarification loops < 0.50)
+    if resolved.is_confusion_reset {
+        let reset_msg = ChatMessage {
             id: Uuid::new_v4().to_string(),
             role: "assistant".to_string(),
-            content: status_summary,
+            content: "System is really confused. Please rephrase.".to_string(),
             timestamp: Utc::now().to_rfc3339(),
-            route: "cloud_goal_auto_started".to_string(),
+            route: "t0_reset".to_string(),
+            tier: Some("T0".to_string()),
+            is_confirmation: false,
+            original_content: Some(clean_prompt.to_string()),
+            agent_name: None,
             goal_proposal: None,
             laya_diagnostic,
             research_diagnostic: None,
             guardrail_diagnostic: None,
         };
-        let reply = ChatReply {
-            message: assistant_msg.clone(),
+        {
+            let mut hist = state.chat_history.write().await;
+            hist.clear();
+            hist.push(reset_msg.clone());
+        }
+        return Ok(ChatReply {
+            message: reset_msg,
             goal_proposal: None,
-            provider_used: "Nefertiti Cloud Auto-Task Runner".to_string(),
+            provider_used: "Nefertiti T0 Reset".to_string(),
+        });
+    }
+
+    // 3. TIER 3 — Ask for confirmation first (exact match to old cloud GUI),
+    //    then delegate dynamically on Proceed (or active T3 continuation)!
+    if effective_tier == "T3" {
+        if !is_confirmed && !is_t3_cont {
+            let confirm_msg = ChatMessage {
+                id: Uuid::new_v4().to_string(),
+                role: "assistant".to_string(),
+                content: "This task requires complex hive orchestration. Would you like me to proceed?"
+                    .to_string(),
+                timestamp: Utc::now().to_rfc3339(),
+                route: "confirmation_required".to_string(),
+                tier: Some("T3".to_string()),
+                is_confirmation: true,
+                original_content: Some(clean_prompt.to_string()),
+                agent_name: Some("Nefertiti Coordinator".to_string()),
+                goal_proposal: None,
+                laya_diagnostic,
+                research_diagnostic: None,
+                guardrail_diagnostic: None,
+            };
+            {
+                let mut hist = state.chat_history.write().await;
+                hist.push(user_msg);
+                hist.push(confirm_msg.clone());
+            }
+            return Ok(ChatReply {
+                message: confirm_msg,
+                goal_proposal: None,
+                provider_used: "Tier 3 Confirmation Gate".to_string(),
+            });
+        }
+
+        // Confirmed T3 or T3 continuation -> dismiss confirmation bubble, show transient ack,
+        // create focused card(s) (1 card for single goal, N only if explicit multi-clause),
+        // and execute via Hosted Cloud FIFO or Local T3 Coordinator!
+        let ack_id = Uuid::new_v4().to_string();
+        let ack_msg = ChatMessage {
+            id: ack_id.clone(),
+            role: "assistant".to_string(),
+            content: "Initiating multi-agent task delegation...".to_string(),
+            timestamp: Utc::now().to_rfc3339(),
+            route: "t3_delegating".to_string(),
+            tier: Some("T3".to_string()),
+            is_confirmation: false,
+            original_content: Some(effective_query.clone()),
+            agent_name: Some("Nefertiti Coordinator".to_string()),
+            goal_proposal: None,
+            laya_diagnostic: laya_diagnostic.clone(),
+            research_diagnostic: None,
+            guardrail_diagnostic: None,
         };
 
         {
             let mut hist = state.chat_history.write().await;
-            hist.push(user_msg);
-            hist.push(assistant_msg);
+            hist.retain(|m| !m.is_confirmation);
+            if !is_confirmed {
+                hist.push(user_msg);
+            }
+            hist.push(ack_msg.clone());
         }
 
-        return Ok(reply);
-    }
+        let proposal = build_goal_confirmation(&effective_query);
+        let _ = app.emit(
+            "chat:research_started",
+            json!({
+                "message_id": ack_id,
+                "tier": "T3",
+                "agent_name": "Nefertiti Coordinator"
+            }),
+        );
 
-    // 3. RESEARCH-API: On Tier 2 / Tier 2.5 classification, invoke bundled local research-api
-    // STRICTLY ONLY when the user has enabled Web Research (`settings.web_research_enabled`).
-    let is_research_tier =
-        !want_goal && (effective_tier == "T2" || effective_tier == "T2.5");
-    let (research_diagnostic, research_context) = if is_research_tier {
-        if settings.web_research_enabled {
-            if research_running || want_diag {
-                let (r_diag, ctx) = query_research_api(
-                    &state.http_client,
-                    &research_url,
-                    &research_token,
-                    clean_prompt,
-                    &effective_tier,
-                )
-                .await;
-                (Some(r_diag), ctx)
-            } else {
-                (
-                    Some(ResearchDiagnostic {
-                        invoked: false,
-                        mode: "error".to_string(),
-                        tier: effective_tier.clone(),
-                        sources_count: 0,
-                        sources: Vec::new(),
-                        search_time_ms: 0.0,
-                        error: Some("Local Research API sidecar is not running yet.".to_string()),
-                    }),
-                    String::new(),
-                )
+        if cloud_active {
+            match commit_goal_and_maybe_autostart(state.inner(), &proposal, Some(ack_id.clone()))
+                .await
+            {
+                Ok((_cards, Some(_disp), _)) => {
+                    return Ok(ChatReply {
+                        message: ack_msg,
+                        goal_proposal: None,
+                        provider_used: "Nefertiti Cloud Multi-Agent Orchestrator".to_string(),
+                    });
+                }
+                Ok((_cards, None, err_opt)) => {
+                    let err_note = format!(
+                        "Added task to your Task Board, but could not start it in Nefertiti Cloud ({}). You can retry from the Task Board tab.",
+                        err_opt.unwrap_or_else(|| "cloud runner unavailable".to_string())
+                    );
+                    let mut final_msg = ack_msg.clone();
+                    final_msg.content = err_note;
+                    final_msg.route = "cloud_task_error".to_string();
+                    let mut hist = state.chat_history.write().await;
+                    if let Some(existing) = hist.iter_mut().find(|m| m.id == ack_id) {
+                        *existing = final_msg.clone();
+                    }
+                    let _ = app.emit("chat:message_updated", &final_msg);
+                    return Ok(ChatReply {
+                        message: final_msg,
+                        goal_proposal: None,
+                        provider_used: "Nefertiti Cloud Multi-Agent Orchestrator".to_string(),
+                    });
+                }
+                Err(e) => return Err(e),
             }
         } else {
-            (
-                Some(ResearchDiagnostic {
-                    invoked: false,
-                    mode: "skipped_offline".to_string(),
-                    tier: effective_tier.clone(),
-                    sources_count: 0,
-                    sources: Vec::new(),
-                    search_time_ms: 0.0,
-                    error: None,
-                }),
-                String::new(),
-            )
+            // Offline Local Mode: record task on local Routa board, move to In Progress,
+            // execute with local LLM + Guardrails in background, move to Done, and replace ack!
+            let created_cards = {
+                let mut routa = state.routa.write().await;
+                routa
+                    .commit_confirmed_goal(&state.http_client, &proposal)
+                    .await
+                    .unwrap_or_default()
+            };
+            if let Some(first) = created_cards.first() {
+                let mut routa = state.routa.write().await;
+                let _ = routa
+                    .move_card(
+                        &state.http_client,
+                        &first.id,
+                        "dev",
+                        Some("Running locally with Nefertiti Coordinator".to_string()),
+                        None,
+                    )
+                    .await;
+            }
+
+            let state_bg = Arc::clone(state.inner());
+            let app_bg = app.clone();
+            let ack_id_bg = ack_id.clone();
+            let query_bg = effective_query.clone();
+            let settings_bg = settings.clone();
+            let history_bg = history_snapshot.clone();
+            let laya_bg = laya_diagnostic.clone();
+            let card_ids_bg: Vec<String> = created_cards.iter().map(|c| c.id.clone()).collect();
+
+            tokio::spawn(async move {
+                let reply_res = route_chat_message_with_system(
+                    &state_bg.http_client,
+                    &settings_bg,
+                    None,
+                    "none",
+                    None,
+                    &history_bg,
+                    &query_bg,
+                    SYSTEM_T3_LOCAL,
+                    0.4,
+                    false,
+                )
+                .await;
+
+                let (mut content, is_real) = match reply_res {
+                    Ok(r) => (
+                        r.message.content,
+                        r.provider_used != "Offline Mode (Local LLM Not Running)",
+                    ),
+                    Err(e) => (format!("Tier 3 local execution failed: {}", e), false),
+                };
+
+                let mut g_diag_opt = None;
+                if is_real && guardrails_running {
+                    let (g_diag, filtered, _) = evaluate_with_guardrails(
+                        &state_bg.http_client,
+                        &guardrails_url,
+                        &query_bg,
+                        &content,
+                        None,
+                        "T3",
+                    )
+                    .await;
+                    if g_diag.status == "REFUSAL" {
+                        if let Some(refusal) = filtered {
+                            content = refusal;
+                        }
+                    }
+                    if g_diag.error.is_none() || want_diag {
+                        g_diag_opt = Some(g_diag);
+                    }
+                }
+
+                for cid in &card_ids_bg {
+                    let mut routa = state_bg.routa.write().await;
+                    let _ = routa
+                        .move_card(
+                            &state_bg.http_client,
+                            cid,
+                            "done",
+                            Some(content.clone()),
+                            None,
+                        )
+                        .await;
+                }
+
+                let final_msg = ChatMessage {
+                    id: ack_id_bg.clone(),
+                    role: "assistant".to_string(),
+                    content,
+                    timestamp: Utc::now().to_rfc3339(),
+                    route: "t3_local_result".to_string(),
+                    tier: Some("T3".to_string()),
+                    is_confirmation: false,
+                    original_content: Some(query_bg),
+                    agent_name: Some("Nefertiti Coordinator".to_string()),
+                    goal_proposal: None,
+                    laya_diagnostic: laya_bg,
+                    research_diagnostic: None,
+                    guardrail_diagnostic: g_diag_opt,
+                };
+
+                {
+                    let mut hist = state_bg.chat_history.write().await;
+                    if let Some(existing) = hist.iter_mut().find(|m| m.id == ack_id_bg) {
+                        *existing = final_msg.clone();
+                    } else {
+                        hist.push(final_msg.clone());
+                    }
+                }
+                let _ = app_bg.emit("chat:message_updated", &final_msg);
+            });
+
+            return Ok(ChatReply {
+                message: ack_msg,
+                goal_proposal: None,
+                provider_used: "Nefertiti Local T3 Coordinator".to_string(),
+            });
         }
-    } else {
-        (None, String::new())
+    }
+
+    // 4. TIER 2 & TIER 2.5 — Ack immediately + background Research API retrieval + synthesis
+    //    (exact match to old cloud GUI `backend/src/main.rs` lines 8241-8717)
+    if effective_tier == "T2" || effective_tier == "T2.5" {
+        let is_deep = effective_tier == "T2.5";
+        let do_web_research = cloud_active || settings.web_research_enabled;
+        let agent_name = if is_deep { "Mustafa Deep" } else { "Mustafa" }.to_string();
+
+        if do_web_research {
+            let ack_id = Uuid::new_v4().to_string();
+            let ack_msg = ChatMessage {
+                id: ack_id.clone(),
+                role: "assistant".to_string(),
+                content: "On it — research results incoming shortly.".to_string(),
+                timestamp: Utc::now().to_rfc3339(),
+                route: "research_pending".to_string(),
+                tier: Some(effective_tier.clone()),
+                is_confirmation: false,
+                original_content: Some(effective_query.clone()),
+                agent_name: Some(agent_name.clone()),
+                goal_proposal: None,
+                laya_diagnostic: laya_diagnostic.clone(),
+                research_diagnostic: None,
+                guardrail_diagnostic: None,
+            };
+
+            {
+                let mut hist = state.chat_history.write().await;
+                hist.push(user_msg);
+                hist.push(ack_msg.clone());
+            }
+
+            let _ = app.emit(
+                "chat:research_started",
+                json!({
+                    "message_id": ack_id,
+                    "tier": effective_tier,
+                    "agent_name": agent_name
+                }),
+            );
+
+            let state_bg = Arc::clone(state.inner());
+            let app_bg = app.clone();
+            let ack_id_bg = ack_id.clone();
+            let query_bg = effective_query.clone();
+            let tier_bg = effective_tier.clone();
+            let agent_bg = agent_name.clone();
+            let settings_bg = settings.clone();
+            let paid_token_bg = paid_token.clone();
+            let paid_auth_mode_bg = paid_auth_mode.clone();
+            let pq_session_bg = pq_session.clone();
+            let history_bg = history_snapshot.clone();
+            let laya_bg = laya_diagnostic.clone();
+
+            tokio::spawn(async move {
+                // Check recent user messages for URLs if follow-up references pdf/link/report/page
+                let mut search_input = query_bg.clone();
+                if extract_urls_from_prompt(&search_input).is_empty() {
+                    let lower_q = search_input.to_lowercase();
+                    if lower_q.contains("pdf")
+                        || lower_q.contains("link")
+                        || lower_q.contains("report")
+                        || lower_q.contains("page")
+                        || lower_q.contains("publication")
+                    {
+                        for msg in history_bg.iter().rev() {
+                            if msg.role == "user" {
+                                let prev_urls = extract_urls_from_prompt(&msg.content);
+                                if !prev_urls.is_empty() {
+                                    search_input = format!("{}\n{}", search_input, prev_urls.join(" "));
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+
+                let (r_diag, research_ctx) = query_research_api(
+                    &state_bg.http_client,
+                    &research_url,
+                    &research_token,
+                    &search_input,
+                    &tier_bg,
+                )
+                .await;
+
+                let enriched_prompt = if !research_ctx.trim().is_empty() {
+                    format!(
+                        "{}\n\n[VERIFIED RETRIEVED CONTENT]\n{}\n\nAnswer accurately using the verified retrieved sources above and include concise source citations where helpful.",
+                        query_bg, research_ctx
+                    )
+                } else {
+                    let err_detail = r_diag
+                        .error
+                        .as_deref()
+                        .unwrap_or("No verified web sources returned");
+                    format!(
+                        "{}\n\n[RETRIEVAL DIAGNOSTICS]\nResearch API status: {} (sources: 0).\nAnswer accurately from verified knowledge where possible, and clearly note if live web retrieval could not access the requested external source without fabricating records.",
+                        query_bg, err_detail
+                    )
+                };
+
+                let bg_system = if is_deep {
+                    SYSTEM_T2_5_BACKGROUND
+                } else {
+                    SYSTEM_T2_BACKGROUND
+                };
+
+                let reply_res = route_chat_message_with_system(
+                    &state_bg.http_client,
+                    &settings_bg,
+                    paid_token_bg.as_deref(),
+                    &paid_auth_mode_bg,
+                    pq_session_bg.as_ref(),
+                    &history_bg,
+                    &enriched_prompt,
+                    bg_system,
+                    0.5,
+                    false,
+                )
+                .await;
+
+                let (mut content, is_real) = match reply_res {
+                    Ok(r) => (
+                        r.message.content,
+                        r.provider_used != "Offline Mode (Local LLM Not Running)",
+                    ),
+                    Err(e) => (format!("Research synthesis failed: {}", e), false),
+                };
+
+                // Local NeMo Guardrails check (+ 1 bounded retry refinement)
+                let mut g_diag_opt = None;
+                if is_real && (guardrails_running || want_diag) {
+                    let ctx_ref = if research_ctx.trim().is_empty() {
+                        None
+                    } else {
+                        Some(research_ctx.as_str())
+                    };
+                    let (mut g_diag, filtered, retry_prompt) = evaluate_with_guardrails(
+                        &state_bg.http_client,
+                        &guardrails_url,
+                        &query_bg,
+                        &content,
+                        ctx_ref,
+                        &tier_bg,
+                    )
+                    .await;
+                    if g_diag.status == "REFUSAL" {
+                        if let Some(refusal) = filtered {
+                            content = refusal;
+                        }
+                    } else if g_diag.status == "RETRY_REFINEMENT" {
+                        if let Some(ref fb) = retry_prompt {
+                            let refined_prompt = format!(
+                                "{}\n\n[Guardrail Self-Correction Instruction]\n{}\nPlease regenerate a corrected, grounded response.",
+                                enriched_prompt, fb
+                            );
+                            if let Ok(refined) = route_chat_message_with_system(
+                                &state_bg.http_client,
+                                &settings_bg,
+                                paid_token_bg.as_deref(),
+                                &paid_auth_mode_bg,
+                                pq_session_bg.as_ref(),
+                                &history_bg,
+                                &refined_prompt,
+                                bg_system,
+                                0.3,
+                                false,
+                            )
+                            .await
+                            {
+                                let (mut g2, f2, _) = evaluate_with_guardrails(
+                                    &state_bg.http_client,
+                                    &guardrails_url,
+                                    &query_bg,
+                                    &refined.message.content,
+                                    ctx_ref,
+                                    &tier_bg,
+                                )
+                                .await;
+                                g2.retried = true;
+                                content = if g2.status == "REFUSAL" {
+                                    f2.unwrap_or(refined.message.content)
+                                } else {
+                                    refined.message.content
+                                };
+                                g_diag = g2;
+                            }
+                        }
+                    }
+                    if g_diag.error.is_none() || want_diag {
+                        g_diag_opt = Some(g_diag);
+                    }
+                }
+
+                let final_msg = ChatMessage {
+                    id: ack_id_bg.clone(),
+                    role: "assistant".to_string(),
+                    content,
+                    timestamp: Utc::now().to_rfc3339(),
+                    route: "research_complete".to_string(),
+                    tier: Some(tier_bg),
+                    is_confirmation: false,
+                    original_content: Some(query_bg),
+                    agent_name: Some(agent_bg),
+                    goal_proposal: None,
+                    laya_diagnostic: laya_bg,
+                    research_diagnostic: Some(r_diag),
+                    guardrail_diagnostic: g_diag_opt,
+                };
+
+                {
+                    let mut hist = state_bg.chat_history.write().await;
+                    if let Some(existing) = hist.iter_mut().find(|m| m.id == ack_id_bg) {
+                        *existing = final_msg.clone();
+                    } else {
+                        hist.push(final_msg.clone());
+                    }
+                }
+                let _ = app_bg.emit("chat:message_updated", &final_msg);
+            });
+
+            return Ok(ChatReply {
+                message: ack_msg,
+                goal_proposal: None,
+                provider_used: format!("Nefertiti Research Agent ({})", agent_name),
+            });
+        }
+    }
+
+    // 5. TIER 0 (Greeting) / TIER 1 / TIER 1.5 (Clarification) / Offline-only T2
+    let (system_prompt, temperature) = match effective_tier.as_str() {
+        "T1.5" => (SYSTEM_T1_5, 0.3),
+        "T2" => (SYSTEM_T2_BACKGROUND, 0.5),
+        "T2.5" => (SYSTEM_T2_5_BACKGROUND, 0.5),
+        _ => (SYSTEM_T1, 0.5),
     };
 
-    let effective_prompt = if !research_context.trim().is_empty() {
-        format!(
-            "User request:\n{}\n\nVerified retrieved sources from Nefertiti Research API ({}):\n{}\n\nAnswer the user request accurately using the retrieved sources above and include concise source citations where helpful.",
-            clean_prompt, effective_tier, research_context
-        )
+    let research_diagnostic = if effective_tier == "T2" || effective_tier == "T2.5" {
+        Some(ResearchDiagnostic {
+            invoked: false,
+            mode: "skipped_offline".to_string(),
+            tier: effective_tier.clone(),
+            sources_count: 0,
+            sources: Vec::new(),
+            search_time_ms: 0.0,
+            error: None,
+        })
     } else {
-        clean_prompt.to_string()
+        None
     };
 
-    let mut reply = route_chat_message(
+    let mut reply = route_chat_message_with_system(
         &state.http_client,
         &settings,
         paid_token.as_deref(),
         &paid_auth_mode,
         pq_session.as_ref(),
         &history_snapshot,
-        &effective_prompt,
-        want_goal,
+        &effective_query,
+        system_prompt,
+        temperature,
+        false,
     )
     .await?;
 
-    // 4. NEMO GUARDRAILS: Intercept assistant LLM response through local guardrails-engine
+    // 6. NEMO GUARDRAILS: Intercept assistant LLM response through local guardrails-engine
     // (supports PASSED, REFUSAL replacement, and 1 automatic RETRY_REFINEMENT loop).
-    let is_real_llm_reply = !want_goal
-        && reply.provider_used != "Offline Mode (Local LLM Not Running)";
+    let is_real_llm_reply = reply.provider_used != "Offline Mode (Local LLM Not Running)";
     let guardrail_diagnostic = if is_real_llm_reply && (guardrails_running || want_diag) {
-        let ctx_ref = if research_context.trim().is_empty() {
-            None
-        } else {
-            Some(research_context.as_str())
-        };
         let (mut g_diag, filtered, retry_prompt) = evaluate_with_guardrails(
             &state.http_client,
             &guardrails_url,
             clean_prompt,
             &reply.message.content,
-            ctx_ref,
+            None,
             &effective_tier,
         )
         .await;
@@ -1466,9 +2002,9 @@ pub async fn chat_send_message(
             if let Some(ref feedback) = retry_prompt {
                 let refined_prompt = format!(
                     "{}\n\n[Guardrail Self-Correction Instruction]\n{}\nPlease regenerate a corrected, grounded response.",
-                    effective_prompt, feedback
+                    effective_query, feedback
                 );
-                if let Ok(refined_reply) = route_chat_message(
+                if let Ok(refined_reply) = route_chat_message_with_system(
                     &state.http_client,
                     &settings,
                     paid_token.as_deref(),
@@ -1476,6 +2012,8 @@ pub async fn chat_send_message(
                     pq_session.as_ref(),
                     &history_snapshot,
                     &refined_prompt,
+                    system_prompt,
+                    0.2,
                     false,
                 )
                 .await
@@ -1485,7 +2023,7 @@ pub async fn chat_send_message(
                         &guardrails_url,
                         clean_prompt,
                         &refined_reply.message.content,
-                        ctx_ref,
+                        None,
                         &effective_tier,
                     )
                     .await;
@@ -1509,6 +2047,8 @@ pub async fn chat_send_message(
         None
     };
 
+    reply.message.tier = Some(effective_tier);
+    reply.message.original_content = Some(clean_prompt.to_string());
     reply.message.laya_diagnostic = laya_diagnostic;
     reply.message.research_diagnostic = research_diagnostic;
     reply.message.guardrail_diagnostic = guardrail_diagnostic;
@@ -1708,6 +2248,7 @@ pub async fn connect_hive(
         let mut s = state.settings.write().await;
         s.local_only_mode = false;
         s.paid_plan_enabled = true;
+        s.web_research_enabled = true;
         s.hive_backend_url = url;
         if let Some(llm) = hosted_llm_api_url {
             s.hosted_llm_api_url = llm.trim().to_string();
@@ -1724,7 +2265,7 @@ pub async fn connect_hive(
 }
 
 #[tauri::command]
-pub async fn activate_free_14_day_trial(
+pub async fn activate_free_7_day_trial(
     state: State<'_, SharedManagerState>,
     backend_url: Option<String>,
 ) -> Result<HiveConnectionStatus, String> {
@@ -1754,7 +2295,7 @@ pub async fn activate_free_14_day_trial(
         .active_session()
         .ok_or_else(|| "ML-KEM-768 session unavailable".to_string())?;
 
-    // 2. Request anonymous 14-day trial Product Key over PQ tunnel (zero PII / no card)
+    // 2. Direct user to website billing flow to activate 7-day free trial via Polar
     let trial_key = request_anonymous_trial_key(&state.http_client, &url, &pq_session).await?;
 
     // 3. Store automatically in pre-built Local Vault Subscription Key container if unlocked
@@ -1790,6 +2331,7 @@ pub async fn activate_free_14_day_trial(
         let mut s = state.settings.write().await;
         s.local_only_mode = false;
         s.paid_plan_enabled = true;
+        s.web_research_enabled = true;
         s.hive_backend_url = url;
     }
 
@@ -2021,6 +2563,7 @@ mod tests {
             completed_results: HashMap::new(),
             auto_dispatch_cloud: true,
             final_delivered: false,
+            pending_chat_msg_id: None,
         };
 
         assert_eq!(goal.next_pending_card_id().as_deref(), Some("c1"));
@@ -2060,6 +2603,7 @@ mod tests {
             completed_results: HashMap::new(),
             auto_dispatch_cloud: false,
             final_delivered: false,
+            pending_chat_msg_id: None,
         };
 
         assert_eq!(goal.next_pending_card_id(), None);

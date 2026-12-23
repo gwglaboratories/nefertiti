@@ -1,9 +1,9 @@
-//! Local System CPU & RAM Load Monitor (95% Free 14-Day Trial Trigger).
+//! Local System CPU & RAM Load Monitor (95% Free 7-Day Trial Trigger).
 //!
 //! Reads `/proc/stat` and `/proc/meminfo` natively on Linux (zero external subprocesses,
 //! zero disk logging). When either CPU or RAM utilization stays >= 95% for two consecutive
-//! samples (~6 seconds) while the user is in Offline/Free mode, marks the free no-card,
-//! no-personal-info 14-day Paid Plan trial popup as eligible (respecting snooze/dismiss).
+//! samples (~6 seconds) while the user is in Offline/Free mode, marks the 7-day
+//! Paid Plan trial popup as eligible (respecting snooze/dismiss).
 
 use crate::models::SystemResourceMetrics;
 use chrono::{DateTime, Duration, Utc};

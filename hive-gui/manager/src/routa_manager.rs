@@ -648,6 +648,9 @@ impl LocalRoutaManager {
 }
 
 /// Breaks a multi-step goal into structured Routa Kanban steps & detects credential needs.
+/// Only splits into multiple cards when the prompt explicitly specifies multiple distinct steps
+/// (newlines/bullets, semicolons, or "and then"); single-goal prompts stay as ONE focused card
+/// instead of being artificially padded into 3 boilerplate cards.
 pub fn build_goal_confirmation(prompt: &str) -> GoalConfirmationRequest {
     let clean = prompt.trim();
     let lower = clean.to_ascii_lowercase();
@@ -671,57 +674,48 @@ pub fn build_goal_confirmation(prompt: &str) -> GoalConfirmationRequest {
     }
 
     let mut steps = Vec::new();
-    let clauses: Vec<String> = clean
+    let mut clauses: Vec<String> = clean
         .split(['\n', ';'])
-        .map(|s| s.trim().trim_start_matches(['-', '*', '•']).trim().to_string())
+        .map(|s| {
+            s.trim()
+                .trim_start_matches(['-', '*', '•'])
+                .trim()
+                .to_string()
+        })
         .filter(|s| s.len() >= 8)
         .collect();
 
+    if clauses.len() < 2 && lower.contains(" and then ") {
+        let split_then: Vec<String> = clean
+            .split(" and then ")
+            .flat_map(|part| part.split(" AND THEN "))
+            .map(|s| s.trim().to_string())
+            .filter(|s| s.len() >= 8)
+            .collect();
+        if split_then.len() >= 2 {
+            clauses = split_then;
+        }
+    }
+
     if clauses.len() >= 2 {
         for (i, clause) in clauses.into_iter().take(6).enumerate() {
-            let short_title = if clause.len() > 64 {
-                format!("Step {}: {}...", i + 1, &clause[..61])
-            } else {
-                format!("Step {}: {}", i + 1, clause)
-            };
+            let short_title = format!("Step {}: {}", i + 1, truncate_chars(&clause, 61));
             steps.push(GoalPlanStep {
                 title: short_title,
                 description: clause,
-                labels: vec!["hive-goal".to_string(), "backlog".to_string()],
+                labels: vec!["t3".to_string(), "hive-goal".to_string()],
             });
         }
     } else {
-        // Domain-aware decomposition matching Routa's workflow
-        steps.push(GoalPlanStep {
-            title: format!(
-                "Analyze & Scope: {}",
-                truncate_chars(clean, 48)
-            ),
-            description: format!("Inspect context, capabilities, and constraints for: {}", clean),
-            labels: vec!["planning".to_string(), "hive-goal".to_string()],
-        });
+        // Single coherent goal -> ONE focused task card (matching Routa T3 gateway execution)
+        let mut labels = vec!["t3".to_string(), "hive-goal".to_string()];
         if !required_credentials.is_empty() {
-            steps.push(GoalPlanStep {
-                title: "Verify Local Vault Credentials".to_string(),
-                description: format!(
-                    "Confirm required local credentials ({}) are stored in the Local Encrypted Vault.",
-                    required_credentials.join(", ")
-                ),
-                labels: vec!["vault".to_string(), "security".to_string()],
-            });
+            labels.push("vault".to_string());
         }
         steps.push(GoalPlanStep {
-            title: format!("Execute Core Task: {}", truncate_chars(clean, 44)),
+            title: truncate_chars(clean, 72),
             description: clean.to_string(),
-            labels: vec!["execution".to_string(), "hive-goal".to_string()],
-        });
-        steps.push(GoalPlanStep {
-            title: format!("Review & Summarize: {}", truncate_chars(clean, 44)),
-            description: format!(
-                "Verify key facts, identify gaps or risks, and produce a concise final summary for: {}",
-                clean
-            ),
-            labels: vec!["verification".to_string(), "hive-goal".to_string()],
+            labels,
         });
     }
 
@@ -953,6 +947,11 @@ mod tests {
         assert!(plan.required_credentials.iter().any(|c| c.contains("AWS")));
         assert!(plan.required_credentials.iter().any(|c| c.contains("GitHub")));
         assert!(plan.required_credentials.iter().any(|c| c.contains("Email")));
+
+        // Single-goal prompt must stay as 1 focused card, NOT 3 boilerplate cards
+        let single = build_goal_confirmation("Build a python script to monitor CPU usage");
+        assert_eq!(single.suggested_steps.len(), 1);
+        assert!(single.suggested_steps[0].title.contains("Build a python script"));
     }
 
     #[tokio::test]

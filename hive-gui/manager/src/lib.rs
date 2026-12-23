@@ -12,16 +12,17 @@ pub mod resource_monitor;
 pub mod routa_manager;
 
 use commands::{
-    activate_free_14_day_trial, chat_clear_history, chat_get_history, chat_send_message,
+    activate_free_7_day_trial, audio_stt_transcribe, audio_tts_synthesize, audio_voice_status,
+    chat_clear_history, chat_dismiss_confirmation, chat_get_history, chat_send_message,
     clear_packet_buffer, connect_hive, delegate_remediation_to_hive, disconnect_hive,
     dismiss_trial_offer, engines_start_or_connect, engines_status, engines_stop,
     establish_pq_tunnel, export_audit_json, export_packets_csv, export_packets_json,
     fetch_hive_overview, get_hive_status, get_hosted_mcp_capabilities, get_network_snapshot,
     get_packet_status, get_packets, get_passive_security_findings, get_settings,
-    get_system_resources, kanban_commit_goal,
-    kanban_create_card, kanban_delegate_next_backlog_fifo, kanban_delete_card, kanban_get_board,
-    kanban_move_card, kanban_poll_cloud_jobs, laya_model_cancel_download,
-    laya_model_import_archive, laya_model_start_download, laya_model_status, open_external_url,
+    get_system_resources, kanban_commit_goal, kanban_create_card,
+    kanban_delegate_next_backlog_fifo, kanban_delete_card, kanban_get_board, kanban_move_card,
+    kanban_poll_cloud_jobs, laya_model_cancel_download, laya_model_import_archive,
+    laya_model_start_download, laya_model_status, laya_submit_feedback, open_external_url,
     poll_active_cloud_jobs_inner, routa_start_or_connect, routa_status, routa_stop,
     run_posture_scan, set_packet_capture_paused, sync_hosted_mcp, update_settings,
     vault_clear_subscription_key, vault_delete, vault_get_subscription_key_status, vault_list,
@@ -81,7 +82,7 @@ pub fn run() {
                 }
             });
 
-            // 4. Periodic 3s CPU / RAM utilization sampler (triggers 95% Free 14-Day Trial popup)
+            // 4. Periodic 3s CPU / RAM utilization sampler (triggers 95% Free 7-Day Trial popup)
             let res_handle = app.handle().clone();
             tauri::async_runtime::spawn(async move {
                 let mut interval = tokio::time::interval(std::time::Duration::from_secs(3));
@@ -158,16 +159,21 @@ pub fn run() {
             kanban_commit_goal,
             kanban_delegate_next_backlog_fifo,
             kanban_poll_cloud_jobs,
-            // Offline Chat & Goal Confirmation
+            // Chat, Laya Feedback & Voice (TTS/STT) Pipeline
             chat_get_history,
             chat_send_message,
             chat_clear_history,
+            chat_dismiss_confirmation,
+            laya_submit_feedback,
+            audio_voice_status,
+            audio_tts_synthesize,
+            audio_stt_transcribe,
             // Settings & Paid Plan Post-Quantum Bridge (ML-KEM-768 + No-Logs LLM + MCP + FIFO)
             get_settings,
             update_settings,
             get_hive_status,
             establish_pq_tunnel,
-            activate_free_14_day_trial,
+            activate_free_7_day_trial,
             connect_hive,
             disconnect_hive,
             sync_hosted_mcp,
