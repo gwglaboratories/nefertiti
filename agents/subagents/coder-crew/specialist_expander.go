@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"syscall"
 	"time"
 
 	"gopkg.in/yaml.v3"
@@ -32,6 +33,14 @@ var (
 		"developer":       true,
 		"gate":            true,
 		"issue-refiner":   true,
+	}
+
+	canonicalProtectedSlugs = map[string]bool{
+		"mustapha":  true,
+		"jacques":   true,
+		"nefertiti": true,
+		"andor":     true,
+		"cleo":      true,
 	}
 
 	validSpecialistRoles = map[string]bool{
@@ -126,15 +135,40 @@ func normalizeExpansionSlug(raw string) (string, error) {
 			s = strings.TrimPrefix(s, prefix)
 		}
 	}
-	re := regexp.MustCompile(`[^a-z0-9_-]+`)
-	s = strings.Trim(re.ReplaceAllString(s, "-"), "-_")
+	// Reject path traversal, path separators, or control chars outright rather than silently sanitizing them
+	if strings.Contains(s, "..") || strings.ContainsAny(s, "/\\\x00") {
+		return "", fmt.Errorf("invalid specialist/profile slug %q: path separators and traversal sequences are forbidden", raw)
+	}
 	if !expansionSlugRe.MatchString(s) {
 		return "", fmt.Errorf("invalid specialist/profile slug %q (must match [a-z0-9][a-z0-9_-]{0,47})", raw)
 	}
 	if reservedExpansionSlugs[s] {
 		return "", fmt.Errorf("specialist/profile slug %q is reserved", s)
 	}
+	if canonicalProtectedSlugs[s] {
+		return "", fmt.Errorf("specialist/profile slug %q is a protected canonical Hive agent and cannot be overwritten via autonomous expansion", s)
+	}
 	return s, nil
+}
+
+func inheritParentOwnership(targetPath, referenceDir string) {
+	if os.Geteuid() != 0 {
+		return
+	}
+	fi, err := os.Stat(referenceDir)
+	if err != nil {
+		return
+	}
+	st, ok := fi.Sys().(*syscall.Stat_t)
+	if !ok {
+		return
+	}
+	_ = filepath.Walk(targetPath, func(p string, _ os.FileInfo, walkErr error) error {
+		if walkErr == nil {
+			_ = os.Chown(p, int(st.Uid), int(st.Gid))
+		}
+		return nil
+	})
 }
 
 func titleCaseSlug(slug string) string {
@@ -277,9 +311,13 @@ func ExpandHiveSpecialistAndProfile(
 	res.HermesConfigPath = cfgPath
 	res.HermesSoulPath = soulPath
 
-	// Track pre-existing state so rollback never deletes an already-active profile/specialist
+	// Refuse to overwrite already-existing specialist YAML or Hermes profile directory
 	_, specExisted := os.Stat(specPath)
 	_, profExisted := os.Stat(profileDir)
+	if specExisted == nil || profExisted == nil {
+		res.Error = fmt.Sprintf("specialist/profile %q already exists and cannot be overwritten via /dev/expand", slug)
+		return res
+	}
 
 	rollback := func(reason string, issues []string) SpecialistExpansionResult {
 		if specExisted != nil {
@@ -377,6 +415,10 @@ func ExpandHiveSpecialistAndProfile(
 	if err := writeFileAtomic(soulPath, []byte(soulContent), 0o644); err != nil {
 		return rollback(fmt.Sprintf("write hermes SOUL.md failed: %v", err), nil)
 	}
+
+	// Ensure created artifacts inherit the non-root owner of the target directories when running as root
+	inheritParentOwnership(specPath, paths.RoutaSpecialistsDir)
+	inheritParentOwnership(profileDir, paths.HermesHome)
 
 	// 3. Hive Integrity Monitor validation gate (/expansion/validate)
 	if !paths.SkipIntegrityGate && paths.HiveMonitorURL != "" && paths.HTTPClient != nil {

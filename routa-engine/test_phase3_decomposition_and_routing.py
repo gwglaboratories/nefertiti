@@ -119,6 +119,19 @@ class Phase3DecompositionAndRoutingTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(len(removed), 2)
 
+        # Out-of-bounds remove & unknown specialist assign must NOT append bogus cards
+        oob, oob_rep = specialist_router.apply_natural_language_plan_revision(
+            removed, "remove card 99", is_live=False
+        )
+        self.assertEqual(len(oob), 2)
+        self.assertIn("does not exist", oob_rep.get("revision_warning", ""))
+
+        bad_spec, bad_rep = specialist_router.apply_natural_language_plan_revision(
+            oob, "assign card 1 to nonexistent_bot", is_live=False
+        )
+        self.assertEqual(len(bad_spec), 2)
+        self.assertIn("Unknown specialist", bad_rep.get("revision_warning", ""))
+
     async def test_session_plan_propose_revise_and_approve_executes_per_profile(self):
         with tempfile.TemporaryDirectory() as tmpdir:
             prev_db = t3_gateway.T3_DB_PATH

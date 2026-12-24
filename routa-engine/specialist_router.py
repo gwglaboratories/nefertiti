@@ -749,6 +749,10 @@ def format_plan_proposal_for_chat(
             lines.append(f"   - **Depends on:** {', '.join(c['depends_on'])}")
         lines.append("")
 
+    if refiner_report and refiner_report.get("revision_warning"):
+        lines.append(f"> ⚠️ {refiner_report['revision_warning']}")
+        lines.append("")
+
     if refiner_report and (refiner_report.get("split_count") or refiner_report.get("rejected_generic_phase_cards")):
         lines.append(
             f"> Backlog Refiner automatically enforced atomicity "
@@ -823,14 +827,29 @@ def apply_natural_language_plan_revision(
             updated[idx]["hermes_profile"] = spec["hermes_profile"]
             updated[idx]["verification_command"] = spec["default_verification"]
             return enforce_backlog_refiner_rules(updated, is_live=is_live, catalog=cat)
+        # Do NOT fall through and append a failed command as a new card!
+        cards_out, rep = enforce_backlog_refiner_rules(updated, is_live=is_live, catalog=cat)
+        if not (0 <= idx < len(updated)):
+            rep["revision_warning"] = f"Card #{idx + 1} does not exist (plan has {len(updated)} card(s)); plan left unchanged."
+        else:
+            rep["revision_warning"] = (
+                f"Unknown specialist '{target_sid}'; available specialists: {', '.join(sorted(cat.keys()))}. Plan left unchanged."
+            )
+        return cards_out, rep
 
     # 2. Remove/delete card: "remove card 2" / "delete #3"
     remove_m = re.search(r"\b(?:remove|delete|drop)\s+(?:card\s+|#)?(\d+)\b", text, re.IGNORECASE)
-    if remove_m and len(updated) > 1:
+    if remove_m:
         idx = int(remove_m.group(1)) - 1
-        if 0 <= idx < len(updated):
+        if len(updated) > 1 and 0 <= idx < len(updated):
             updated.pop(idx)
             return enforce_backlog_refiner_rules(updated, is_live=is_live, catalog=cat)
+        cards_out, rep = enforce_backlog_refiner_rules(updated, is_live=is_live, catalog=cat)
+        if len(updated) <= 1:
+            rep["revision_warning"] = "Cannot remove the only remaining card; reply 'cancel' to discard the plan."
+        else:
+            rep["revision_warning"] = f"Card #{idx + 1} does not exist (plan has {len(updated)} card(s)); plan left unchanged."
+        return cards_out, rep
 
     # 3. Add a new card: "add a card for <description>" / "add card: <description>"
     add_m = re.search(r"\badd\s+(?:a\s+)?(?:new\s+)?card(?:\s+for|\s*:)?\s+(.+)$", text, re.IGNORECASE)
@@ -885,6 +904,9 @@ def apply_natural_language_plan_revision(
             for offset, item in enumerate(inserted):
                 updated.insert(idx + offset, item)
             return enforce_backlog_refiner_rules(updated, is_live=is_live, catalog=cat)
+        cards_out, rep = enforce_backlog_refiner_rules(updated, is_live=is_live, catalog=cat)
+        rep["revision_warning"] = f"Card #{idx + 1} does not exist (plan has {len(updated)} card(s)); plan left unchanged."
+        return cards_out, rep
 
     # 5. General natural-language refinement -> append note to last/all or re-decompose
     re_cards = decompose_goal_atomic(text, is_live=is_live, catalog=cat)

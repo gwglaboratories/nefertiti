@@ -534,8 +534,37 @@ async def resolve_routa_board_id(workspace_id: str) -> Optional[str]:
                 boards = resp.json().get("boards") or []
                 default_board = next((b for b in boards if b.get("isDefault")), None) or (boards[0] if boards else None)
                 if default_board and default_board.get("id"):
-                    _board_id_cache[workspace_id] = default_board["id"]
-                    return default_board["id"]
+                    board_id = default_board["id"]
+                    # Ensure Routa's built-in ACP column automations are disabled on T3-managed boards
+                    # so rogue `opencode acp` lane agents don't fight Hermes/t3_gateway over cards.
+                    raw_cols = default_board.get("columns") or []
+                    needs_patch = False
+                    patched_cols = []
+                    for col in raw_cols:
+                        cc = dict(col)
+                        auto = cc.get("automation")
+                        if isinstance(auto, dict):
+                            auto_copy = dict(auto)
+                            if auto_copy.get("enabled"):
+                                auto_copy["enabled"] = False
+                                needs_patch = True
+                            if auto_copy.get("deliveryRules"):
+                                auto_copy.pop("deliveryRules", None)
+                                needs_patch = True
+                            cc["automation"] = auto_copy
+                        patched_cols.append(cc)
+                    if needs_patch:
+                        try:
+                            pr = await client.patch(
+                                f"{ROUTA_API_URL}/api/kanban/boards/{board_id}",
+                                json={"columns": patched_cols},
+                            )
+                            if pr.status_code == 200:
+                                logger.info(f"Disabled Routa ACP lane automation on T3 board {board_id} (workspace={workspace_id}).")
+                        except Exception as pe:
+                            logger.debug(f"Could not disable lane automation on board {board_id}: {pe}")
+                    _board_id_cache[workspace_id] = board_id
+                    return board_id
             else:
                 logger.warning(f"Routa GET /api/kanban/boards returned {resp.status_code}: {resp.text[:200]}")
     except Exception as e:
@@ -580,8 +609,14 @@ async def routa_create_card(
     position: int = 0,
     parallel_group: Optional[str] = None,
     labels: Optional[List[str]] = None,
+    scope: Optional[str] = None,
+    acceptance_criteria: Optional[List[str]] = None,
+    verification_commands: Optional[List[str]] = None,
 ) -> Optional[str]:
-    """Create a Kanban card via Routa's POST /api/rpc (kanban.createCard) without spawning dev-lane agents."""
+    """Create a Kanban card via Routa's POST /api/rpc (kanban.createCard) and populate native INVEST fields."""
+    eff_labels = list(labels or [])
+    if parallel_group and f"task:{parallel_group}" not in eff_labels:
+        eff_labels.append(f"task:{parallel_group}")
     params: Dict[str, Any] = {
         "workspaceId": workspace_id,
         "columnId": column_id,
@@ -590,12 +625,25 @@ async def routa_create_card(
     }
     if board_id:
         params["boardId"] = board_id
-    if labels:
-        params["labels"] = labels
+    if eff_labels:
+        params["labels"] = eff_labels
 
     result = await _routa_rpc(client, "kanban.createCard", params)
     if result and isinstance(result.get("card"), dict):
-        return result["card"].get("id")
+        card_id = result["card"].get("id")
+        if card_id and (scope or acceptance_criteria or verification_commands):
+            patch_body: Dict[str, Any] = {}
+            if scope:
+                patch_body["scope"] = scope
+            if acceptance_criteria:
+                patch_body["acceptanceCriteria"] = list(acceptance_criteria)
+            if verification_commands:
+                patch_body["verificationCommands"] = list(verification_commands)
+            try:
+                await client.patch(f"{ROUTA_API_URL}/api/tasks/{card_id}", json=patch_body)
+            except Exception as pe:
+                logger.debug(f"Optional INVEST field patch skipped for card {card_id}: {pe}")
+        return card_id
     return None
 
 
@@ -770,6 +818,9 @@ async def breakdown_and_record_kanban_cards(
                     position=idx + 1,
                     parallel_group=task_id,
                     labels=card_labels,
+                    scope=s["objective"] if not is_live else f"Scoped atomic module: {s.get('module', 'task')}",
+                    acceptance_criteria=s.get("acceptance_criteria") or None,
+                    verification_commands=[s["verification_command"]] if s.get("verification_command") else None,
                 )
                 card_ids[s["step_key"]] = created_id
                 if created_id:

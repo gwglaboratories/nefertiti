@@ -138,4 +138,28 @@ func TestExpandHiveSpecialistAndProfile_RejectsReservedAndForbiddenToolsets(t *t
 	if r2.Approved || !strings.Contains(r2.Error, "disallowed") {
 		t.Fatalf("expected forbidden toolset to be rejected, got %+v", r2)
 	}
+
+	r3 := ExpandHiveSpecialistAndProfile(context.Background(), SpecialistExpansionRequest{
+		Slug: "../../etc/pwn",
+	}, paths)
+	if r3.Approved || !strings.Contains(r3.Error, "forbidden") {
+		t.Fatalf("expected path traversal slug to be rejected outright, got %+v", r3)
+	}
+
+	r4 := ExpandHiveSpecialistAndProfile(context.Background(), SpecialistExpansionRequest{
+		Slug: "mustapha",
+	}, paths)
+	if r4.Approved || !strings.Contains(r4.Error, "protected canonical") {
+		t.Fatalf("expected canonical Hive specialist 'mustapha' overwrite to be rejected, got %+v", r4)
+	}
+
+	// Second creation of an already-existing custom specialist must also be rejected
+	r5a := ExpandHiveSpecialistAndProfile(context.Background(), SpecialistExpansionRequest{Slug: "finance-auditor"}, paths)
+	if !r5a.Approved {
+		t.Fatalf("expected initial custom specialist creation to succeed, got %+v", r5a)
+	}
+	r5b := ExpandHiveSpecialistAndProfile(context.Background(), SpecialistExpansionRequest{Slug: "finance-auditor"}, paths)
+	if r5b.Approved || !strings.Contains(r5b.Error, "already exists") {
+		t.Fatalf("expected duplicate specialist overwrite to be rejected, got %+v", r5b)
+	}
 }
