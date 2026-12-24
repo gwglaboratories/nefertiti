@@ -9,6 +9,7 @@ if [ -f "$SCRIPT_DIR/.env" ]; then
 fi
 
 export PATH="$HOME/.local/bin:$PATH"
+export ROUTA_SPECIALISTS_RESOURCE_DIR="${ROUTA_SPECIALISTS_RESOURCE_DIR:-${SCRIPT_DIR}/resources/specialists}"
 
 STATIC_DIR_ARG=""
 if [ -d "${SCRIPT_DIR}/frontend" ]; then

@@ -26,6 +26,10 @@ pub struct OrchestrationRequest {
     pub workspace_path: String,
     /// Strict zero-retention ephemeral mode (Paid Tier PQ bridge): disables server DB/Kanban/Vault persistence and prompt logging.
     pub ephemeral: bool,
+    /// Optional approved Coordinator/Session plan ID from POST /api/v1/t3/plan.
+    pub plan_id: Option<String>,
+    /// Optional pre-approved atomic Kanban cards from Coordinator/Session planning mode.
+    pub approved_cards: Option<Vec<Value>>,
 }
 
 /// Structured output returned when an orchestrated task completes successfully.
@@ -101,7 +105,7 @@ impl AgentOrchestrator for RoutaHermesOrchestrator {
             } else {
                 "live"
             };
-            let payload = json!({
+            let mut payload = json!({
                 "prompt": req.prompt,
                 "user_name": req.user_name,
                 "framework": req.framework,
@@ -113,6 +117,14 @@ impl AgentOrchestrator for RoutaHermesOrchestrator {
                 "workspace_path": req.workspace_path,
                 "ephemeral": req.ephemeral,
             });
+            if let Some(obj) = payload.as_object_mut() {
+                if let Some(pid) = &req.plan_id {
+                    obj.insert("plan_id".to_string(), json!(pid));
+                }
+                if let Some(cards) = &req.approved_cards {
+                    obj.insert("approved_cards".to_string(), json!(cards));
+                }
+            }
 
             if req.ephemeral {
                 tracing::info!(
@@ -244,6 +256,8 @@ mod tests {
             mode: "debug".to_string(),
             workspace_path: "/tmp/test-ws".to_string(),
             ephemeral: false,
+            plan_id: None,
+            approved_cards: None,
         };
 
         let expected = OrchestrationResult {

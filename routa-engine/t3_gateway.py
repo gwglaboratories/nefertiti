@@ -28,6 +28,19 @@ import httpx
 from fastapi import FastAPI, HTTPException, BackgroundTasks, Header
 from pydantic import BaseModel, Field
 
+from specialist_router import (
+    CANONICAL_HIVE_SPECIALISTS,
+    apply_natural_language_plan_revision,
+    classify_specialist_for_text,
+    decompose_goal_atomic,
+    enforce_backlog_refiner_rules,
+    format_plan_proposal_for_chat,
+    get_hive_specialist_catalog,
+    interpret_plan_feedback,
+    load_local_specialists,
+    parse_llm_proposed_cards_json,
+)
+
 # Setup logging
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
 logger = logging.getLogger("routa_t3_gateway")
@@ -266,6 +279,23 @@ def init_db():
             cursor.execute("ALTER TABLE t3_delegated_tasks ADD COLUMN kanban_cards_json TEXT")
         if "retrieval_diagnostics_json" not in existing_cols:
             cursor.execute("ALTER TABLE t3_delegated_tasks ADD COLUMN retrieval_diagnostics_json TEXT")
+        cursor.execute("""
+            CREATE TABLE IF NOT EXISTS t3_session_plans (
+                plan_id TEXT PRIMARY KEY,
+                workspace_id TEXT DEFAULT 'default',
+                user_name TEXT DEFAULT 'user',
+                prompt TEXT NOT NULL,
+                mode TEXT DEFAULT 'live',
+                status TEXT NOT NULL,
+                cards_json TEXT NOT NULL,
+                refiner_report_json TEXT,
+                feedback_history_json TEXT,
+                project_name TEXT,
+                workspace_path TEXT,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            )
+        """)
         conn.commit()
         conn.close()
         logger.info(f"Initialized dedicated T3 SQLite database at {T3_DB_PATH} (Routa API: {ROUTA_API_URL})")
@@ -292,6 +322,38 @@ class T3ExecutionRequest(BaseModel):
     finding_id: Optional[str] = Field(default=None, description="Optional security finding ID when trigger_source='security_trigger'")
     required_capabilities: Optional[List[str]] = Field(default=None, description="Optional explicit list of required skills/tools/agents to verify before execution")
     ephemeral: bool = Field(default=False, description="Strict zero-retention mode (Paid PQ bridge): skip all t3_gateway.db and Routa Kanban writes, disable server Vaultwarden access, and suppress prompt/output logging.")
+    specialist_id: Optional[str] = Field(default=None, description="Optional explicit Routa specialist / Hermes profile ID (e.g., mustapha, jacques, nefertiti, andor, cleo)")
+    approved_cards: Optional[List[Dict[str, Any]]] = Field(default=None, description="Optional pre-approved atomic Kanban cards from Coordinator/Session planning mode")
+    plan_id: Optional[str] = Field(default=None, description="Optional approved session plan ID")
+
+
+class T3PlanRequest(BaseModel):
+    prompt: str = Field(..., description="User prompt or complex specification to decompose in Coordinator/Session mode")
+    user_name: Optional[str] = Field(default="user")
+    workspace_id: Optional[str] = Field(default="default")
+    mode: Optional[str] = Field(default="debug", description="Plan visibility mode ('debug' for chat review or 'live')")
+    history: Optional[List[Dict[str, Any]]] = Field(default_factory=list)
+    project_name: Optional[str] = Field(default=None)
+    workspace_path: Optional[str] = Field(default=None)
+    specialist_id: Optional[str] = Field(default=None)
+    use_llm: bool = Field(default=False, description="Use Coordinator LLM decomposition when true; falls back deterministically")
+    ephemeral: bool = Field(default=False)
+
+
+class T3PlanFeedbackRequest(BaseModel):
+    message: str = Field(..., description="Natural-language feedback, revision instruction, approval, or cancellation")
+    user_name: Optional[str] = Field(default="user")
+    auto_execute: bool = Field(default=False, description="If true and feedback is natural-language approval, immediately materialize Kanban cards and execute")
+
+
+class T3PlanApproveRequest(BaseModel):
+    user_name: Optional[str] = Field(default="user")
+    framework: Optional[str] = Field(default="hermes")
+    max_retries: Optional[int] = Field(default=3, ge=1, le=10)
+    mode: Optional[str] = Field(default=None)
+    history: Optional[List[Dict[str, Any]]] = Field(default_factory=list)
+    execute: bool = Field(default=True, description="Execute approved cards immediately after materializing Kanban cards")
+
 
 class T3ExecutionResponse(BaseModel):
     task_id: str
@@ -316,6 +378,9 @@ class T3ExecutionResponse(BaseModel):
     task_workspace: Optional[str] = None
     deliverables: Optional[List[Dict[str, Any]]] = None
     delivery_package: Optional[Dict[str, Any]] = None
+    specialists_invoked: Optional[List[str]] = None
+    hermes_profiles_invoked: Optional[List[str]] = None
+    step_results: Optional[List[Dict[str, Any]]] = None
 
 
 _SKIP_DELIVERABLE_DIRS = {"__pycache__", "node_modules", ".git", ".venv", "venv", "target"}
@@ -565,119 +630,105 @@ async def routa_update_card(
     return ok
 
 
-def decompose_goal_into_execution_steps(prompt: str, is_live: bool) -> List[Dict[str, str]]:
+def decompose_goal_into_execution_steps(
+    prompt: str,
+    is_live: bool,
+    explicit_specialist: Optional[str] = None,
+) -> List[Dict[str, Any]]:
     """
-    Dynamically decompose a Tier 3 goal into concrete execution substeps based on
-    clause structure and domain intents (Research, Security, Code/Build, Infrastructure, Vault).
-    Enforces Live Mode obfuscation when is_live=True and full task visibility when is_live=False.
+    Decompose a Tier 3 goal into atomic Kanban cards (one per independent module,
+    service, or user flow) with assigned Hive specialists (Mustapha, Jacques,
+    Nefertiti, Andor, Cleo), acceptance criteria (<=5), and verification commands.
+    Never collapses work into 3 generic phase cards.
+    Enforces Live Mode obfuscation when is_live=True and full visibility when is_live=False.
     """
-    raw_prompt = (prompt or "").strip()
-    lower = raw_prompt.lower()
+    return decompose_goal_atomic(
+        prompt=prompt,
+        is_live=is_live,
+        explicit_specialist=explicit_specialist,
+    )
 
-    # Split multi-step prompts on explicit step separators (numbered lines, semicolons, " then ", " and then ")
-    raw_clauses = [
-        c.strip(" -*\t\r\n")
-        for c in re.split(r"(?:\n\s*\d+[\.\)]\s*|\n\s*[-*]\s*|;\s*|\band\s+then\b|\bthen\b)", raw_prompt, flags=re.IGNORECASE)
-        if c and len(c.strip()) >= 8
-    ]
 
-    domain_rules = [
-        ("Vault & Credentials", ("vault", "credential", "api key", "secret", "password", "token"), "Resolve and verify required project credentials from Vaultwarden."),
-        ("Research & Analysis", ("research", "arxiv", "paper", "analyze", "investigate", "compare", "benchmark", "summary", "dig into"), "Gather and synthesize authoritative domain findings."),
-        ("Security & Hardening", ("security", "audit", "vulnerability", "cve", "mtls", "hardening", "firewall", "threat", "remediation"), "Evaluate security posture, identify risks, and prepare mitigations."),
-        ("Code & Implementation", ("code", "build", "implement", "script", "refactor", "fix", "test", "api", "endpoint", "app", "frontend", "backend"), "Generate, modify, and verify code artifacts and tests."),
-        ("Documents & Deliverables", ("pdf", "presentation", "slide", "slides", "deck", "report", "document", "spreadsheet", "csv"), "Generate structured deliverable files and executive reports."),
-        ("Communications & Delivery", ("email", "mail", "send", "client", "notify", "deliver", "dispatch"), "Package and deliver completed outputs to authorized recipients."),
-        ("Infrastructure & Ops", ("deploy", "docker", "systemd", "server", "nginx", "database", "postgres", "sqlite", "cluster", "network"), "Plan and validate infrastructure, deployment, or service changes."),
-    ]
+async def discover_routa_specialists() -> Dict[str, Dict[str, Any]]:
+    """Fetch live specialists from Routa (:3210/api/specialists) and merge with local YAML definitions."""
+    live_specs: List[Dict[str, Any]] = []
+    try:
+        async with httpx.AsyncClient(timeout=4.0) as client:
+            resp = await client.get(f"{ROUTA_API_URL}/api/specialists")
+            if resp.status_code == 200:
+                data = resp.json()
+                if isinstance(data, dict) and isinstance(data.get("specialists"), list):
+                    live_specs = data["specialists"]
+    except Exception as exc:
+        logger.debug(f"Live Routa /api/specialists fetch skipped: {exc}")
+    return get_hive_specialist_catalog(live_specialists=live_specs)
 
-    substeps: List[Dict[str, str]] = []
-    if len(raw_clauses) >= 2:
-        for idx, clause in enumerate(raw_clauses[:4], start=1):
-            label = "Execution"
-            live_obj = f"Execute planned substep {idx} under Live Privacy Mode."
-            for d_name, kws, d_live_obj in domain_rules:
-                if any(k in clause.lower() for k in kws):
-                    label = d_name
-                    live_obj = d_live_obj
-                    break
-            substeps.append({
-                "stage": label,
-                "title": f"[Live] Stage 2.{idx}: {label}" if is_live else f"[Debug] S2.{idx} ({label}): {clause[:60]}",
-                "objective": live_obj if is_live else clause,
-            })
-    else:
-        for d_name, kws, d_live_obj in domain_rules:
-            if any(k in lower for k in kws):
-                idx = len(substeps) + 1
-                substeps.append({
-                    "stage": d_name,
-                    "title": f"[Live] Stage 2.{idx}: {d_name}" if is_live else f"[Debug] S2.{idx} ({d_name}): {raw_prompt[:55]}",
-                    "objective": d_live_obj if is_live else f"Execute {d_name.lower()} work for goal: {raw_prompt}",
-                })
-                if len(substeps) >= 3:
-                    break
 
-    if not substeps:
-        substeps.append({
-            "stage": "Execution",
-            "title": "[Live] Stage 2: Agent Orchestration & Execution" if is_live else f"[Debug] S2 Execution: {raw_prompt[:55]}",
-            "objective": "Execute multi-turn reasoning and tool operations via agent framework." if is_live else f"Dispatch prompt and tool operations to agent framework: {raw_prompt}",
-        })
-
-    return substeps
+def _format_card_objective_with_contract(card: Dict[str, Any], is_live: bool) -> str:
+    """Attach specialist, acceptance criteria, and verification command to a Kanban card objective."""
+    base = str(card.get("objective") or "").strip()
+    if is_live:
+        return base
+    parts = [base] if base else []
+    spec_label = f"{card.get('specialist_name') or card.get('specialist_id') or 'Cleo'} (profile: {card.get('hermes_profile') or card.get('specialist_id') or 'cleo'})"
+    parts.append(f"Specialist: {spec_label}")
+    criteria = card.get("acceptance_criteria") or []
+    if criteria:
+        parts.append("Acceptance Criteria:\n" + "\n".join(f"- {c}" for c in criteria))
+    if card.get("verification_command"):
+        parts.append(f"Verification: {card['verification_command']}")
+    return "\n\n".join(parts)
 
 
 async def breakdown_and_record_kanban_cards(
     task_id: str,
     prompt: str,
     workspace_id: str,
-    mode: str = "live"
+    mode: str = "live",
+    approved_cards: Optional[List[Dict[str, Any]]] = None,
+    explicit_specialist: Optional[str] = None,
 ) -> tuple[List[Dict[str, Any]], Dict[str, Optional[str]]]:
     """
-    Routa Planning & Task Breakdown Layer:
-    Dynamically decomposes a Tier 3 goal into discrete Kanban cards via Routa's JSON-RPC API.
-    Enforces Privacy Gate (Live Mode = obfuscated/masked, Debug Mode = full visibility).
+    Routa Planning & Atomic Task Breakdown Layer:
+    Creates ONE atomic Kanban card per independent module, service, or user flow
+    (never collapsing work into 3 generic phase cards), validated by Backlog Refiner
+    and assigned to a Hive specialist + paired Hermes profile.
     """
     is_live = (mode.lower() != "debug")
     labels = ["t3", "live" if is_live else "debug"]
+    catalog = await discover_routa_specialists()
 
-    exec_substeps = decompose_goal_into_execution_steps(prompt, is_live)
+    if approved_cards:
+        exec_substeps, _ = enforce_backlog_refiner_rules(approved_cards, is_live=is_live, catalog=catalog)
+    else:
+        exec_substeps = decompose_goal_atomic(
+            prompt=prompt,
+            is_live=is_live,
+            catalog=catalog,
+            explicit_specialist=explicit_specialist,
+        )
 
-    steps: List[Dict[str, Any]] = [
-        {
-            "step_key": "s1",
-            "step_id": f"{task_id}-s1",
-            "title": "[Live] Stage 1: Capability & Context Discovery" if is_live else f"[Debug] S1 Discovery: {prompt[:40]}...",
-            "objective": "Verify agent capabilities, Vaultwarden MCP context, and project requirements under zero-leakage privacy controls." if is_live else f"Scan capabilities and resolve credentials for: {prompt}",
-            "column_id": "todo",
-            "status": "IN_PROGRESS",
-            "stage": "Discovery"
-        }
-    ]
-
+    steps: List[Dict[str, Any]] = []
     for idx, sub in enumerate(exec_substeps):
-        # Keep primary execution step key as "s2" for backwards compatibility; additional steps are "s2_2", "s2_3", ...
-        key = "s2" if idx == 0 else f"s2_{idx + 1}"
+        key = sub.get("step_key") or ("s2" if idx == 0 else f"s2_{idx + 1}")
+        spec_id = sub.get("specialist_id") or "cleo"
+        profile = sub.get("hermes_profile") or spec_id
         steps.append({
             "step_key": key,
             "step_id": f"{task_id}-{key}",
             "title": sub["title"],
             "objective": sub["objective"],
-            "column_id": "dev",
+            "column_id": "todo",
             "status": "PENDING",
-            "stage": sub["stage"],
+            "stage": sub.get("stage", "Execution"),
+            "module": sub.get("module", f"task-{idx + 1}"),
+            "specialist_id": spec_id,
+            "specialist_name": sub.get("specialist_name") or spec_id.title(),
+            "hermes_profile": profile,
+            "acceptance_criteria": list(sub.get("acceptance_criteria") or []),
+            "verification_command": sub.get("verification_command") or "",
+            "depends_on": list(sub.get("depends_on") or []),
         })
-
-    steps.append({
-        "step_key": "s3",
-        "step_id": f"{task_id}-s3",
-        "title": "[Live] Stage 3: Safety Audit & Guardrails Filtering" if is_live else "[Debug] S3 Audit: Guardrails verification",
-        "objective": "Audit output through NeMo Guardrails and classify deliverables." if is_live else "Run NeMo safety checks and classify into actions/deliverables.",
-        "column_id": "review",
-        "status": "PENDING",
-        "stage": "Audit"
-    })
 
     card_ids: Dict[str, Optional[str]] = {"main": None}
     for s in steps:
@@ -689,38 +740,44 @@ async def breakdown_and_record_kanban_cards(
 
     try:
         async with httpx.AsyncClient(timeout=10.0) as client:
-            # Create Main Card via Routa REST API
-            main_card_id = await routa_create_card(
-                client=client,
-                workspace_id=workspace_id,
-                board_id=board_id,
-                column_id="dev",
-                title=main_title,
-                objective=main_obj,
-                position=0,
-                parallel_group=task_id,
-                labels=labels,
-            )
-            card_ids["main"] = main_card_id
+            if len(steps) > 1:
+                main_card_id = await routa_create_card(
+                    client=client,
+                    workspace_id=workspace_id,
+                    board_id=board_id,
+                    column_id="dev",
+                    title=main_title,
+                    objective=main_obj,
+                    position=0,
+                    parallel_group=task_id,
+                    labels=labels + ["epic"],
+                )
+                card_ids["main"] = main_card_id
 
-            # Create Child Step Cards via Routa REST API
             for idx, s in enumerate(steps):
+                card_labels = labels + [
+                    s["stage"].lower(),
+                    f"specialist:{s['specialist_id']}",
+                    f"profile:{s['hermes_profile']}",
+                ]
                 created_id = await routa_create_card(
                     client=client,
                     workspace_id=workspace_id,
                     board_id=board_id,
                     column_id=s["column_id"],
                     title=s["title"],
-                    objective=s["objective"],
+                    objective=_format_card_objective_with_contract(s, is_live=is_live),
                     position=idx + 1,
                     parallel_group=task_id,
-                    labels=labels + [s["stage"].lower()],
+                    labels=card_labels,
                 )
                 card_ids[s["step_key"]] = created_id
                 if created_id:
                     s["card_id"] = created_id
+                    if len(steps) == 1 and not card_ids.get("main"):
+                        card_ids["main"] = created_id
     except Exception as e:
-        logger.warning(f"Failed to create multi-card Kanban breakdown via Routa API for {task_id}: {e}")
+        logger.warning(f"Failed to create atomic Kanban breakdown via Routa API for {task_id}: {e}")
 
     return steps, card_ids
 
@@ -752,10 +809,19 @@ async def record_task_in_db(
     workspace_id: str,
     status: str,
     max_retries: int,
-    mode: str = "live"
+    mode: str = "live",
+    approved_cards: Optional[List[Dict[str, Any]]] = None,
+    explicit_specialist: Optional[str] = None,
 ) -> tuple[List[Dict[str, Any]], Dict[str, Optional[str]]]:
-    # Mirror task & subtasks into Routa's Kanban board via HTTP API (never touch routa.db)
-    steps, card_ids = await breakdown_and_record_kanban_cards(task_id, prompt, workspace_id, mode)
+    # Mirror task & atomic subtasks into Routa's Kanban board via HTTP API (never touch routa.db)
+    steps, card_ids = await breakdown_and_record_kanban_cards(
+        task_id,
+        prompt,
+        workspace_id,
+        mode,
+        approved_cards=approved_cards,
+        explicit_specialist=explicit_specialist,
+    )
 
     now = datetime.now(timezone.utc).isoformat()
     try:
@@ -824,6 +890,7 @@ def _tokenize(text: str) -> set[str]:
 
 _hermes_toolsets_cache: Dict[str, Any] = {"ts": 0.0, "data": None}
 _hermes_skills_cache: Dict[str, Any] = {"ts": 0.0, "data": None}
+_hermes_profiles_cache: Dict[str, Any] = {"ts": 0.0, "data": None}
 HERMES_TOOLSETS_CACHE_TTL_SEC = float(os.environ.get("HERMES_TOOLSETS_CACHE_TTL_SEC", "60"))
 
 
@@ -833,6 +900,7 @@ async def discover_hermes_capabilities(force_refresh: bool = False) -> Dict[str,
     - /health/detailed (gateway state, version, busy status — 8s timeout)
     - /v1/skills       (active SKILL.md definitions from HERMES_HOME/skills — 8s timeout + 60s cache)
     - /v1/toolsets     (enabled/configured toolsets and tool names — 12s timeout + 60s cache)
+    - /v1/profiles     (named Hermes profiles & configured toolsets — 8s timeout + 60s cache)
     - /v1/capabilities (runtime feature flags & endpoints — 8s timeout)
     """
     headers = {"Authorization": f"Bearer {HERMES_API_KEY}"}
@@ -848,6 +916,7 @@ async def discover_hermes_capabilities(force_refresh: bool = False) -> Dict[str,
         "toolsets": [],
         "enabled_toolsets": [],
         "tools": [],
+        "profiles": [],
         "features": {},
     }
 
@@ -871,6 +940,11 @@ async def discover_hermes_capabilities(force_refresh: bool = False) -> Dict[str,
         and _hermes_skills_cache["data"] is not None
         and (now_ts - _hermes_skills_cache["ts"]) < HERMES_TOOLSETS_CACHE_TTL_SEC
     )
+    use_cached_profiles = (
+        not force_refresh
+        and _hermes_profiles_cache["data"] is not None
+        and (now_ts - _hermes_profiles_cache["ts"]) < HERMES_TOOLSETS_CACHE_TTL_SEC
+    )
 
     async with httpx.AsyncClient(timeout=15.0) as client:
         tasks = [
@@ -881,6 +955,8 @@ async def discover_hermes_capabilities(force_refresh: bool = False) -> Dict[str,
             tasks.append(_fetch(client, "/v1/skills", 8.0))
         if not use_cached_toolsets:
             tasks.append(_fetch(client, "/v1/toolsets", 12.0))
+        if not use_cached_profiles:
+            tasks.append(_fetch(client, "/v1/profiles", 8.0))
 
         responses = await asyncio.gather(*tasks)
         health = responses[0]
@@ -898,9 +974,17 @@ async def discover_hermes_capabilities(force_refresh: bool = False) -> Dict[str,
             toolsets_resp = _hermes_toolsets_cache["data"]
         else:
             toolsets_resp = responses[idx]
+            idx += 1
             if isinstance(toolsets_resp, dict):
                 _hermes_toolsets_cache["data"] = toolsets_resp
                 _hermes_toolsets_cache["ts"] = now_ts
+        if use_cached_profiles:
+            profiles_resp = _hermes_profiles_cache["data"]
+        else:
+            profiles_resp = responses[idx]
+            if isinstance(profiles_resp, dict):
+                _hermes_profiles_cache["data"] = profiles_resp
+                _hermes_profiles_cache["ts"] = now_ts
 
     # Also treat Hermes as reachable if /v1/toolsets or /v1/skills responded even if /health/detailed was briefly slow
     if isinstance(health, dict) and health.get("status") == "ok":
@@ -948,6 +1032,19 @@ async def discover_hermes_capabilities(force_refresh: bool = False) -> Dict[str,
         result["toolsets"] = toolsets
         result["enabled_toolsets"] = enabled_names
         result["tools"] = sorted(set(all_tools))
+
+    if isinstance(profiles_resp, dict):
+        result["profiles"] = [
+            {
+                "name": p.get("name", ""),
+                "is_default": bool(p.get("is_default", False)),
+                "enabled_toolsets": list(p.get("enabled_toolsets") or []),
+                "tools_configured": bool(p.get("tools_configured", False)),
+                "hive_profile": p.get("hive_profile") or {},
+            }
+            for p in (profiles_resp.get("data") or [])
+            if isinstance(p, dict) and p.get("name")
+        ]
 
     if isinstance(caps_resp, dict):
         result["features"] = caps_resp.get("features") or {}
@@ -1107,7 +1204,7 @@ _GENERIC_TOOL_WORDS = {
     "infrastructure", "coordinator", "coder", "simple", "quick", "basic",
 }
 
-_INLINE_CAPABILITY_RE = re.compile(r"\b(skill|tool):([a-z0-9][a-z0-9_-]{1,40})\b", re.IGNORECASE)
+_INLINE_CAPABILITY_RE = re.compile(r"\b(skill|tool|specialist):([a-z0-9][a-z0-9_-]{1,40})\b", re.IGNORECASE)
 _NAMED_TOOL_PHRASE_RE = re.compile(
     r"\b(?:use|using|with|via|run|invoke|call|require|requires|need|needs)\s+"
     r"(?:the\s+|a\s+|an\s+)?([a-z0-9][a-z0-9_-]{1,40})\s+"
@@ -1306,6 +1403,17 @@ async def verify_system_capabilities(
         if tool_name:
             known_names.add(tool_name)
             known_tokens.update(_tokenize(tool_name))
+    # Recognize paired Routa specialists + Hermes profiles so specialist:<slug> checks work accurately
+    profile_names = {
+        str(p.get("name", "")).strip().lower()
+        for p in (hermes_caps.get("profiles") or [])
+        if isinstance(p, dict) and p.get("name")
+    }
+    local_specs = load_local_specialists()
+    for sid in local_specs.keys():
+        if not profile_names or sid in profile_names:
+            known_names.add(sid)
+            known_names.add(f"specialist:{sid}")
     for ag in a2a_agents:
         if ag.get("healthy"):
             ag_id = str(ag.get("id", "")).strip().lower()
@@ -1323,9 +1431,10 @@ async def verify_system_capabilities(
                     known_names.add(sk_name)
                 known_tokens.update(_tokenize(f"{sk_id} {sk_name} {' '.join(sk.get('tags') or [])}"))
     # Also recognize previously auto-generated skills on disk
+    hermes_home_dir = os.environ.get("HERMES_HOME", "/opt/nefertiti/hermes")
     gen_dir = os.environ.get(
         "HERMES_GENERATED_SKILLS_DIR",
-        os.path.join(os.path.expanduser("~"), ".hermes", "skills", "auto-generated"),
+        os.path.join(hermes_home_dir, "skills", "auto-generated"),
     )
     if os.path.isdir(gen_dir):
         for entry in os.listdir(gen_dir):
@@ -2196,6 +2305,10 @@ async def call_hermes_framework(
     retrieval_context: str = None,
     retrieval_log: Optional[List[Dict[str, Any]]] = None,
     ephemeral: bool = False,
+    profile: Optional[str] = None,
+    specialist_name: Optional[str] = None,
+    specialist_system_prompt: Optional[str] = None,
+    card_context: Optional[Dict[str, Any]] = None,
 ) -> str:
     has_active_project = (not ephemeral) and bool(project_name and str(project_name).strip())
     active_project_str = str(project_name).strip() if has_active_project else ""
@@ -2265,6 +2378,21 @@ async def call_hermes_framework(
 
     if feedback_instruction:
         system_prompt += f"\n\n[GUARDRAILS REFINEMENT INSTRUCTION]: The previous output required refinement: {feedback_instruction}. Please fix these issues."
+
+    if specialist_system_prompt or card_context:
+        role_parts = []
+        if specialist_name or profile:
+            role_parts.append(f"ASSIGNED ROUTA SPECIALIST: {specialist_name or profile} (Hermes profile: {profile or 'default'})")
+        if specialist_system_prompt:
+            role_parts.append(specialist_system_prompt.strip())
+        if isinstance(card_context, dict):
+            crit = card_context.get("acceptance_criteria") or []
+            ver = card_context.get("verification_command") or ""
+            if crit:
+                role_parts.append("ATOMIC CARD ACCEPTANCE CRITERIA:\n" + "\n".join(f"- {c}" for c in crit))
+            if ver:
+                role_parts.append(f"VERIFICATION CHECK: {ver}")
+        system_prompt = "\n\n".join(role_parts) + "\n\n" + system_prompt
 
     messages = [{"role": "system", "content": system_prompt}]
     if history:
@@ -2392,6 +2520,9 @@ async def call_hermes_framework(
         "Content-Type": "application/json",
         "Authorization": f"Bearer {HERMES_API_KEY}"
     }
+    active_profile = (profile or "").strip().lower()
+    if active_profile:
+        headers["X-Hermes-Profile"] = active_profile
     if ephemeral:
         headers["X-Hermes-Ephemeral"] = "true"
         headers["X-Ephemeral-Purge"] = "true"
@@ -2742,6 +2873,49 @@ async def report_missed_vulnerability_to_queen(payload: Dict[str, Any]):
         except Exception as e:
             raise HTTPException(status_code=502, detail=f"Coordinator missed-vulnerability report failed: {e}")
 
+@app.get("/api/v1/specialists")
+async def list_live_hive_specialists():
+    """Return the always-fresh merged catalog of Hive specialists (disk YAMLs + live Routa API)."""
+    catalog = await discover_routa_specialists()
+    return {
+        "specialists": list(catalog.values()),
+        "total": len(catalog),
+    }
+
+
+@app.get("/api/v1/hive/parity")
+async def get_hive_parity_audit():
+    """Proxy Andor's Routa specialist <-> Hermes profile parity audit from Hive Integrity Monitor."""
+    try:
+        async with _agents_mtls_client(timeout=6.0) as client:
+            resp = await client.get(f"{HIVE_MONITOR_URL}/audit/parity")
+            data = resp.json()
+            data["source"] = "hive_integrity_monitor"
+            return data
+    except Exception as exc:
+        logger.warning(f"Hive Integrity Monitor /audit/parity unreachable ({exc}); returning local fallback parity check.")
+        local_specs = load_local_specialists()
+        skip_non_hive = {"routa", "backlog-refiner", "crafter", "developer", "gate", "issue-refiner"}
+        hive_specs = sorted(k for k in local_specs.keys() if k not in skip_non_hive)
+        hermes_caps = await discover_hermes_capabilities(force_refresh=True)
+        hermes_profiles = sorted(
+            p["name"] for p in (hermes_caps.get("profiles") or [])
+            if isinstance(p, dict) and p.get("name") and not p.get("is_default")
+        )
+        missing = sorted(set(hive_specs) - set(hermes_profiles))
+        orphaned = sorted(set(hermes_profiles) - set(hive_specs))
+        return {
+            "passed": len(hive_specs) > 0 and len(missing) == 0 and len(orphaned) == 0,
+            "hive_specialists": hive_specs,
+            "hermes_profiles": hermes_profiles,
+            "paired_count": len(set(hive_specs) & set(hermes_profiles)),
+            "missing_hermes_profiles": missing,
+            "orphaned_hermes_profiles": orphaned,
+            "policy_violations": [],
+            "source": "routa_local_fallback",
+        }
+
+
 @app.get("/api/v1/frameworks")
 async def list_frameworks():
     return {
@@ -2830,6 +3004,306 @@ async def list_tasks(user_name: Optional[str] = None, workspace_id: Optional[str
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 
+_ephemeral_session_plans: Dict[str, Dict[str, Any]] = {}
+
+
+def _save_session_plan(plan: Dict[str, Any], ephemeral: bool = False) -> None:
+    if ephemeral:
+        _ephemeral_session_plans[plan["plan_id"]] = dict(plan)
+        return
+    now = datetime.now(timezone.utc).isoformat()
+    conn = _open_t3_db()
+    try:
+        conn.execute(
+            """
+            INSERT OR REPLACE INTO t3_session_plans
+            (plan_id, workspace_id, user_name, prompt, mode, status, cards_json, refiner_report_json,
+             feedback_history_json, project_name, workspace_path, created_at, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                plan["plan_id"],
+                plan.get("workspace_id") or "default",
+                plan.get("user_name") or "user",
+                plan.get("prompt") or "",
+                plan.get("mode") or "debug",
+                plan.get("status") or "AWAITING_APPROVAL",
+                json.dumps(plan.get("cards") or []),
+                json.dumps(plan.get("refiner_report") or {}),
+                json.dumps(plan.get("feedback_history") or []),
+                plan.get("project_name"),
+                plan.get("workspace_path"),
+                plan.get("created_at") or now,
+                now,
+            ),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def _load_session_plan(plan_id: str) -> Optional[Dict[str, Any]]:
+    if plan_id in _ephemeral_session_plans:
+        return dict(_ephemeral_session_plans[plan_id])
+    conn = _open_t3_db()
+    try:
+        row = conn.execute(
+            """
+            SELECT plan_id, workspace_id, user_name, prompt, mode, status, cards_json,
+                   refiner_report_json, feedback_history_json, project_name, workspace_path,
+                   created_at, updated_at
+            FROM t3_session_plans WHERE plan_id = ?
+            """,
+            (plan_id,),
+        ).fetchone()
+        if not row:
+            return None
+        return {
+            "plan_id": row[0],
+            "workspace_id": row[1],
+            "user_name": row[2],
+            "prompt": row[3],
+            "mode": row[4],
+            "status": row[5],
+            "cards": json.loads(row[6] or "[]"),
+            "refiner_report": json.loads(row[7] or "{}"),
+            "feedback_history": json.loads(row[8] or "[]"),
+            "project_name": row[9],
+            "workspace_path": row[10],
+            "created_at": row[11],
+            "updated_at": row[12],
+            "ephemeral": False,
+        }
+    finally:
+        conn.close()
+
+
+async def _propose_cards_with_coordinator_llm(
+    prompt: str,
+    catalog: Dict[str, Dict[str, Any]],
+    is_live: bool,
+) -> Optional[List[Dict[str, Any]]]:
+    """Use Routa Coordinator prompt (`routa.yaml`) via Hermes to propose atomic JSON cards."""
+    local_specs = load_local_specialists()
+    routa_prompt = (local_specs.get("routa") or {}).get("system_prompt") or (
+        "Never collapse work into 3 generic phase cards. Create one atomic Kanban card per independent "
+        "module, service, or user flow with acceptance criteria (<=5) and verification command."
+    )
+    roster_lines = [
+        f"- {sid}: {spec.get('name', sid)} ({spec.get('specialist_title', spec.get('role', ''))}) — {spec.get('description', '')}"
+        for sid, spec in catalog.items()
+    ]
+    planner_prompt = (
+        f"{routa_prompt}\n\nAVAILABLE HIVE SPECIALISTS:\n" + "\n".join(roster_lines) + "\n\n"
+        "Return ONLY a JSON array of atomic cards. Each card object MUST have:\n"
+        '{"title": str, "objective": str, "module": str, "specialist_id": str, '
+        '"acceptance_criteria": [str, ... (1 to 5 items)], "verification_command": str, "depends_on": [str]}\n'
+        f"USER REQUEST:\n{prompt}"
+    )
+    raw = await call_hermes_framework(
+        prompt=planner_prompt,
+        user_name="routa-coordinator",
+        history=[],
+        profile="nefertiti",
+        specialist_name="Routa Coordinator",
+        ephemeral=True,
+    )
+    if isinstance(raw, str) and not raw.startswith("[ERROR]"):
+        return parse_llm_proposed_cards_json(raw)
+    return None
+
+
+@app.post("/api/v1/t3/plan")
+async def create_session_plan(req: T3PlanRequest):
+    """
+    Coordinator / Session Mode Planning Endpoint:
+    Decomposes a prompt into atomic Kanban cards (enforced by Backlog Refiner)
+    WITHOUT creating any Kanban cards yet. Returns proposed cards + formatted
+    chat proposal for natural-language user feedback and approval.
+    """
+    plan_id = str(uuid.uuid4())
+    is_ephemeral = bool(req.ephemeral)
+    plan_mode = "live" if is_ephemeral else (req.mode or "debug").lower()
+    is_live = (plan_mode != "debug")
+    catalog = await discover_routa_specialists()
+
+    raw_cards: Optional[List[Dict[str, Any]]] = None
+    if req.use_llm:
+        try:
+            raw_cards = await _propose_cards_with_coordinator_llm(req.prompt, catalog, is_live=is_live)
+        except Exception as exc:
+            logger.debug(f"Coordinator LLM planning fell back to deterministic decomposer: {exc}")
+
+    if raw_cards:
+        cards, refiner_report = enforce_backlog_refiner_rules(raw_cards, is_live=is_live, catalog=catalog)
+    else:
+        cards = decompose_goal_atomic(
+            prompt=req.prompt,
+            is_live=is_live,
+            catalog=catalog,
+            explicit_specialist=req.specialist_id,
+        )
+        cards, refiner_report = enforce_backlog_refiner_rules(cards, is_live=is_live, catalog=catalog)
+
+    now = datetime.now(timezone.utc).isoformat()
+    plan = {
+        "plan_id": plan_id,
+        "workspace_id": "ephemeral" if is_ephemeral else (req.workspace_id or "default"),
+        "user_name": req.user_name or "user",
+        "prompt": req.prompt,
+        "mode": plan_mode,
+        "status": "AWAITING_APPROVAL",
+        "cards": cards,
+        "refiner_report": refiner_report,
+        "feedback_history": [],
+        "project_name": None if is_ephemeral else req.project_name,
+        "workspace_path": req.workspace_path,
+        "created_at": now,
+        "updated_at": now,
+        "ephemeral": is_ephemeral,
+    }
+    _save_session_plan(plan, ephemeral=is_ephemeral)
+    return {
+        "plan_id": plan_id,
+        "status": "AWAITING_APPROVAL",
+        "kanban_cards_created": False,
+        "cards": cards,
+        "refiner_report": refiner_report,
+        "chat_proposal": format_plan_proposal_for_chat(plan_id, cards, refiner_report),
+    }
+
+
+@app.get("/api/v1/t3/plan/{plan_id}")
+async def get_session_plan(plan_id: str):
+    plan = _load_session_plan(plan_id)
+    if not plan:
+        raise HTTPException(status_code=404, detail=f"Session plan '{plan_id}' not found")
+    return {
+        "plan_id": plan["plan_id"],
+        "status": plan["status"],
+        "cards": plan["cards"],
+        "refiner_report": plan.get("refiner_report") or {},
+        "feedback_history": plan.get("feedback_history") or [],
+        "chat_proposal": format_plan_proposal_for_chat(plan["plan_id"], plan["cards"], plan.get("refiner_report")),
+    }
+
+
+@app.post("/api/v1/t3/plan/{plan_id}/feedback")
+async def submit_session_plan_feedback(plan_id: str, req: T3PlanFeedbackRequest):
+    """Accept natural-language chat feedback (approve, revise, or cancel) on a proposed atomic plan."""
+    plan = _load_session_plan(plan_id)
+    if not plan:
+        raise HTTPException(status_code=404, detail=f"Session plan '{plan_id}' not found")
+    if plan["status"] in ("EXECUTED", "CANCELLED"):
+        raise HTTPException(status_code=409, detail=f"Session plan '{plan_id}' is already {plan['status']}")
+
+    intent = interpret_plan_feedback(req.message)
+    fb_hist = list(plan.get("feedback_history") or [])
+    fb_hist.append({
+        "user": req.user_name or plan.get("user_name") or "user",
+        "message": req.message,
+        "intent": intent,
+        "timestamp": datetime.now(timezone.utc).isoformat(),
+    })
+    plan["feedback_history"] = fb_hist
+
+    if intent == "cancel":
+        plan["status"] = "CANCELLED"
+        _save_session_plan(plan, ephemeral=bool(plan.get("ephemeral")))
+        return {
+            "plan_id": plan_id,
+            "intent": "cancel",
+            "status": "CANCELLED",
+            "kanban_cards_created": False,
+            "cards": plan["cards"],
+            "chat_proposal": "Plan cancelled. No Kanban cards were created.",
+        }
+
+    if intent == "approve":
+        plan["status"] = "APPROVED"
+        _save_session_plan(plan, ephemeral=bool(plan.get("ephemeral")))
+        if req.auto_execute:
+            exec_resp = await approve_and_execute_session_plan(
+                plan_id,
+                T3PlanApproveRequest(user_name=req.user_name or plan.get("user_name") or "user", execute=True),
+            )
+            return {
+                "plan_id": plan_id,
+                "intent": "approve",
+                "status": "EXECUTED",
+                "kanban_cards_created": not bool(plan.get("ephemeral")),
+                "execution": exec_resp,
+            }
+        return {
+            "plan_id": plan_id,
+            "intent": "approve",
+            "status": "APPROVED",
+            "kanban_cards_created": False,
+            "cards": plan["cards"],
+            "chat_proposal": "Plan approved. Ready to create atomic Kanban cards and delegate execution.",
+        }
+
+    # Natural-language revision -> revise proposed cards & re-run Backlog Refiner
+    catalog = await discover_routa_specialists()
+    is_live = (str(plan.get("mode") or "debug").lower() != "debug")
+    revised_cards, refiner_report = apply_natural_language_plan_revision(
+        cards=plan["cards"],
+        feedback=req.message,
+        is_live=is_live,
+        catalog=catalog,
+    )
+    plan["cards"] = revised_cards
+    plan["refiner_report"] = refiner_report
+    plan["status"] = "AWAITING_APPROVAL"
+    _save_session_plan(plan, ephemeral=bool(plan.get("ephemeral")))
+    return {
+        "plan_id": plan_id,
+        "intent": "revise",
+        "status": "AWAITING_APPROVAL",
+        "kanban_cards_created": False,
+        "cards": revised_cards,
+        "refiner_report": refiner_report,
+        "chat_proposal": format_plan_proposal_for_chat(plan_id, revised_cards, refiner_report),
+    }
+
+
+@app.post("/api/v1/t3/plan/{plan_id}/approve")
+async def approve_and_execute_session_plan(plan_id: str, req: Optional[T3PlanApproveRequest] = None):
+    """Materialize approved atomic Kanban cards and execute them via their assigned Hive specialists."""
+    plan = _load_session_plan(plan_id)
+    if not plan:
+        raise HTTPException(status_code=404, detail=f"Session plan '{plan_id}' not found")
+    if plan["status"] == "CANCELLED":
+        raise HTTPException(status_code=409, detail=f"Session plan '{plan_id}' was cancelled")
+
+    opts = req or T3PlanApproveRequest()
+    plan["status"] = "EXECUTED" if opts.execute else "APPROVED"
+    _save_session_plan(plan, ephemeral=bool(plan.get("ephemeral")))
+
+    if not opts.execute:
+        return {
+            "plan_id": plan_id,
+            "status": "APPROVED",
+            "cards": plan["cards"],
+        }
+
+    exec_req = T3ExecutionRequest(
+        prompt=plan["prompt"],
+        user_name=opts.user_name or plan.get("user_name") or "user",
+        workspace_id=plan.get("workspace_id") or "default",
+        framework=opts.framework or "hermes",
+        history=opts.history or [],
+        max_retries=opts.max_retries or 3,
+        project_name=plan.get("project_name"),
+        mode=opts.mode or plan.get("mode") or "live",
+        workspace_path=plan.get("workspace_path"),
+        ephemeral=bool(plan.get("ephemeral")),
+        approved_cards=plan["cards"],
+        plan_id=plan_id,
+    )
+    return await execute_t3_task(exec_req)
+
+
 @app.post("/api/v1/t3/execute", response_model=T3ExecutionResponse)
 async def execute_t3_task(req: T3ExecutionRequest):
     t0 = datetime.now()
@@ -2894,12 +3368,22 @@ async def execute_t3_task(req: T3ExecutionRequest):
         await update_kanban_step_status(*args, **kwargs)
 
     try:
+        specialist_catalog = await discover_routa_specialists()
+
         if is_ephemeral:
             # Strict zero-retention ephemeral compute: zero Routa workspace provisioning,
             # zero t3_gateway.db writes, and zero routa.db Kanban persistence.
             effective_workspace_id = "ephemeral"
             hb_state["stage"] = "segmenting"
-            steps = decompose_goal_into_execution_steps(req.prompt, is_live=True)
+            if req.approved_cards:
+                steps, _ = enforce_backlog_refiner_rules(req.approved_cards, is_live=True, catalog=specialist_catalog)
+            else:
+                steps = decompose_goal_atomic(
+                    req.prompt,
+                    is_live=True,
+                    catalog=specialist_catalog,
+                    explicit_specialist=req.specialist_id,
+                )
             card_ids: Dict[str, Optional[str]] = {}
         else:
             # Resolve dedicated per-user Routa Kanban workspace instead of sharing 'default'
@@ -2909,18 +3393,23 @@ async def execute_t3_task(req: T3ExecutionRequest):
                 workspace_path=req.workspace_path,
             )
 
-            # Step 1: Pre-agentic task segmentation, Kanban card generation (via Routa API), & T3 DB persistence
+            # Step 1: Pre-agentic atomic task segmentation, Kanban card generation (via Routa API), & T3 DB persistence
             hb_state["stage"] = "segmenting"
-            steps, card_ids = await record_task_in_db(
-                task_id=task_id,
-                prompt=req.prompt,
-                user_name=req.user_name,
-                framework=req.framework,
-                workspace_id=effective_workspace_id,
-                status="SEGMENTING",
-                max_retries=req.max_retries,
-                mode=req_mode
-            )
+            record_kwargs: Dict[str, Any] = {
+                "task_id": task_id,
+                "prompt": req.prompt,
+                "user_name": req.user_name,
+                "framework": req.framework,
+                "workspace_id": effective_workspace_id,
+                "status": "SEGMENTING",
+                "max_retries": req.max_retries,
+                "mode": req_mode,
+            }
+            if req.approved_cards:
+                record_kwargs["approved_cards"] = req.approved_cards
+            if req.specialist_id:
+                record_kwargs["explicit_specialist"] = req.specialist_id
+            steps, card_ids = await record_task_in_db(**record_kwargs)
 
         # Step 2: Capability & Context Verification (Stage 1)
         hb_state["stage"] = "capability_check"
@@ -3063,17 +3552,18 @@ async def execute_t3_task(req: T3ExecutionRequest):
             created_names = [s.get("name", "") for s in dev_loop_result["created_skills"] if isinstance(s, dict)]
             caps_summary_prompt += f"\n- Newly Built & Tested Dev Agent Skills: {', '.join(created_names)}"
 
-        await _maybe_update_kanban_step(
-            card_ids.get("s1"),
-            column_id="done",
-            status="COMPLETED",
-            comment=(
-                f"Capabilities verified: Hermes={caps['framework_reachable']} "
-                f"({hermes_info.get('skills_count', 0)} skills, {len(hermes_info.get('enabled_toolsets') or [])} toolsets), "
-                f"A2A={caps.get('a2a_healthy_count', 0)}/{caps.get('a2a_total_count', 0)} healthy, "
-                f"Vaultwarden={caps['vaultwarden_mcp']}, Guardrails={caps['guardrails_reachable']}, DevLoop={dev_loop_invoked}"
+        if card_ids.get("s1"):
+            await _maybe_update_kanban_step(
+                card_ids.get("s1"),
+                column_id="done",
+                status="COMPLETED",
+                comment=(
+                    f"Capabilities verified: Hermes={caps['framework_reachable']} "
+                    f"({hermes_info.get('skills_count', 0)} skills, {len(hermes_info.get('enabled_toolsets') or [])} toolsets), "
+                    f"A2A={caps.get('a2a_healthy_count', 0)}/{caps.get('a2a_total_count', 0)} healthy, "
+                    f"Vaultwarden={caps['vaultwarden_mcp']}, Guardrails={caps['guardrails_reachable']}, DevLoop={dev_loop_invoked}"
+                )
             )
-        )
 
         current_prompt = req.prompt
         feedback = None
@@ -3133,32 +3623,169 @@ async def execute_t3_task(req: T3ExecutionRequest):
             retrieval_diagnostics=_build_retrieval_diagnostics_summary(),
         )
         exec_card_keys = [k for k in card_ids.keys() if k == "s2" or k.startswith("s2_")]
-        for ek in exec_card_keys:
-            await _maybe_update_kanban_step(card_ids.get(ek), column_id="dev", status="IN_PROGRESS")
 
-        # Step 3: Iterative Delegation & Guardrails Refinement Loop (Stage 2)
+        # Build the atomic execution plan list (each card dispatched individually to its specialist + Hermes profile)
+        exec_steps: List[Dict[str, Any]] = [
+            s for s in (steps or [])
+            if isinstance(s, dict) and (str(s.get("step_key", "")) == "s2" or str(s.get("step_key", "")).startswith("s2_"))
+        ]
+        if not exec_steps:
+            fallback_spec = classify_specialist_for_text(
+                req.prompt,
+                specialist_catalog,
+                explicit_specialist=req.specialist_id,
+            )
+            exec_steps = [{
+                "step_key": "s2",
+                "title": req.prompt[:64] if req_mode == "debug" else f"[Live] Atomic Task ({fallback_spec['name']})",
+                "objective": req.prompt,
+                "specialist_id": fallback_spec["id"],
+                "specialist_name": fallback_spec["name"],
+                "hermes_profile": fallback_spec["hermes_profile"],
+                "acceptance_criteria": [],
+                "verification_command": fallback_spec.get("default_verification", ""),
+                "depends_on": [],
+            }]
+
+        specialists_invoked: List[str] = []
+        hermes_profiles_invoked: List[str] = []
+        step_results: List[Dict[str, Any]] = []
+
+        # Step 3: Per-Card Atomic Specialist Delegation & Guardrails Refinement Loop
         while iteration <= req.max_retries:
             hb_state["stage"] = "hermes_execution"
             hb_state["iteration"] = iteration
-            logger.info(f"Task {task_id}: Iteration {iteration}/{req.max_retries} executing via '{req.framework}'...")
+            logger.info(
+                f"Task {task_id}: Iteration {iteration}/{req.max_retries} executing {len(exec_steps)} atomic card(s) via '{req.framework}'..."
+            )
             await hive_monitor_post("/processes/heartbeat", {
                 "id": task_id,
                 "metadata": dict(hb_state),
             })
 
-            hermes_output = await call_hermes_framework(
-                prompt=current_prompt,
-                user_name=req.user_name,
-                history=req.history,
-                feedback_instruction=feedback,
-                project_name=None if is_ephemeral else req.project_name,
-                capabilities_summary=caps_summary_prompt,
-                workspace_path=req.workspace_path,
-                task_id=task_id,
-                retrieval_context=retrieval_context_prompt,
-                retrieval_log=retrieval_entries,
-                ephemeral=is_ephemeral,
-            )
+            iter_step_results: List[Dict[str, Any]] = []
+            iter_specialists: List[str] = []
+            iter_profiles: List[str] = []
+            completed_outputs_by_key: Dict[str, str] = {}
+            failed_step_error: Optional[str] = None
+            failed_step_key: Optional[str] = None
+
+            for s_idx, step in enumerate(exec_steps):
+                s_key = step.get("step_key") or ("s2" if s_idx == 0 else f"s2_{s_idx + 1}")
+                spec_id = (step.get("specialist_id") or req.specialist_id or "cleo").strip().lower()
+                spec_entry = specialist_catalog.get(spec_id) or classify_specialist_for_text(
+                    step.get("objective") or req.prompt,
+                    specialist_catalog,
+                    explicit_specialist=spec_id,
+                )
+                spec_id = spec_entry["id"]
+                spec_name = step.get("specialist_name") or spec_entry.get("name") or spec_id.title()
+                profile_name = (step.get("hermes_profile") or spec_entry.get("hermes_profile") or spec_id).strip().lower()
+                step_card_id = card_ids.get(s_key)
+
+                hb_state["active_step"] = s_key
+                hb_state["active_specialist"] = spec_id
+                hb_state["active_profile"] = profile_name
+
+                if step_card_id:
+                    await _maybe_update_kanban_step(
+                        step_card_id,
+                        column_id="dev",
+                        status="IN_PROGRESS",
+                        comment=f"Executing via {spec_name} (Hermes profile: {profile_name})",
+                    )
+
+                if len(exec_steps) == 1:
+                    step_prompt = current_prompt
+                else:
+                    dep_blocks: List[str] = []
+                    for dep_key in (step.get("depends_on") or []):
+                        if dep_key in completed_outputs_by_key:
+                            dep_blocks.append(f"[{dep_key} output]:\n{completed_outputs_by_key[dep_key][:1500]}")
+                    if not dep_blocks and completed_outputs_by_key:
+                        last_k = list(completed_outputs_by_key.keys())[-1]
+                        dep_blocks.append(f"[{last_k} output]:\n{completed_outputs_by_key[last_k][:1200]}")
+                    dep_section = ("\n\nUPSTREAM COMPLETED CARD CONTEXT:\n" + "\n\n".join(dep_blocks)) if dep_blocks else ""
+                    step_obj = step.get("objective") or current_prompt
+                    step_prompt = (
+                        f"ATOMIC CARD ({s_idx + 1}/{len(exec_steps)}): {step.get('title', s_key)}\n"
+                        f"CARD OBJECTIVE: {step_obj}\n"
+                        f"OVERALL USER GOAL: {current_prompt}"
+                        f"{dep_section}"
+                    )
+
+                step_task_id = f"{task_id}-{s_key}" if len(exec_steps) > 1 else task_id
+                step_out = await call_hermes_framework(
+                    prompt=step_prompt,
+                    user_name=req.user_name,
+                    history=req.history if s_idx == 0 else [],
+                    feedback_instruction=feedback,
+                    project_name=None if is_ephemeral else req.project_name,
+                    capabilities_summary=caps_summary_prompt,
+                    workspace_path=req.workspace_path,
+                    task_id=step_task_id,
+                    retrieval_context=retrieval_context_prompt,
+                    retrieval_log=retrieval_entries,
+                    ephemeral=is_ephemeral,
+                    profile=profile_name,
+                    specialist_name=spec_name,
+                    specialist_system_prompt=spec_entry.get("system_prompt"),
+                    card_context=step,
+                )
+
+                if spec_id not in iter_specialists:
+                    iter_specialists.append(spec_id)
+                if profile_name not in iter_profiles:
+                    iter_profiles.append(profile_name)
+
+                if isinstance(step_out, str) and step_out.startswith("[ERROR]"):
+                    failed_step_error = step_out
+                    failed_step_key = s_key
+                    iter_step_results.append({
+                        "step_key": s_key,
+                        "title": step.get("title", s_key),
+                        "specialist_id": spec_id,
+                        "specialist_name": spec_name,
+                        "hermes_profile": profile_name,
+                        "status": "FAILED",
+                        "output": step_out,
+                    })
+                    if step_card_id:
+                        await _maybe_update_kanban_step(step_card_id, column_id="blocked", status="FAILED", comment=step_out[:500])
+                    break
+
+                completed_outputs_by_key[s_key] = step_out or ""
+                iter_step_results.append({
+                    "step_key": s_key,
+                    "title": step.get("title", s_key),
+                    "specialist_id": spec_id,
+                    "specialist_name": spec_name,
+                    "hermes_profile": profile_name,
+                    "status": "COMPLETED",
+                    "output": step_out or "",
+                })
+                if step_card_id:
+                    done_comment = (
+                        f"Completed by {spec_name} (profile={profile_name})."
+                        if is_ephemeral or req_mode != "debug"
+                        else f"Completed by {spec_name} (profile={profile_name}): {(step_out or '')[:240]}"
+                    )
+                    await _maybe_update_kanban_step(step_card_id, column_id="done", status="COMPLETED", comment=done_comment)
+
+            specialists_invoked = iter_specialists
+            hermes_profiles_invoked = iter_profiles
+            step_results = iter_step_results
+
+            if failed_step_error is not None:
+                hermes_output = failed_step_error
+            elif len(iter_step_results) == 1:
+                hermes_output = iter_step_results[0]["output"]
+            else:
+                # Unified single-conclusion combination across all completed atomic cards
+                sections = []
+                for sr in iter_step_results:
+                    sections.append(f"### {sr['title']} ({sr['specialist_name']})\n{sr['output']}")
+                hermes_output = "\n\n".join(sections)
 
             if isinstance(hermes_output, str) and hermes_output.startswith("[ERROR]"):
                 execution_failed = True
@@ -3173,7 +3800,8 @@ async def execute_t3_task(req: T3ExecutionRequest):
                 })
                 process_finalized = True
                 for ek in exec_card_keys:
-                    await _maybe_update_kanban_step(card_ids.get(ek), column_id="blocked", status="FAILED", comment=hermes_output[:500])
+                    if ek != failed_step_key and ek not in completed_outputs_by_key:
+                        await _maybe_update_kanban_step(card_ids.get(ek), column_id="blocked", status="FAILED", comment=hermes_output[:500])
                 await _maybe_update_task_in_db(
                     task_id=task_id,
                     status="FAILED",
@@ -3214,20 +3842,25 @@ async def execute_t3_task(req: T3ExecutionRequest):
                     discovered_capabilities={
                         "hermes_skills": [s["name"] for s in (hermes_info.get("skills") or [])],
                         "hermes_enabled_toolsets": hermes_info.get("enabled_toolsets") or [],
+                        "hermes_profiles": [p["name"] for p in (hermes_info.get("profiles") or [])],
                         "a2a_healthy_count": caps.get("a2a_healthy_count", 0),
                         "a2a_total_count": caps.get("a2a_total_count", 0),
                         "task_matches": caps.get("task_matches"),
                         "inferred_capabilities": caps.get("inferred_capabilities") or [],
                         "missing_capabilities": caps.get("missing_capabilities"),
                     },
-                    classified_summary=None
+                    classified_summary=None,
+                    specialists_invoked=specialists_invoked,
+                    hermes_profiles_invoked=hermes_profiles_invoked,
+                    step_results=None if is_ephemeral else step_results,
                 )
 
             await _maybe_update_task_in_db(task_id, status="VERIFYING_GUARDRAILS", iteration=iteration, hermes_output=hermes_output, main_card_id=card_ids.get("main"))
 
             # Stage 3: Guardrails Verification Interception
             hb_state["stage"] = "guardrails_audit"
-            await _maybe_update_kanban_step(card_ids.get("s3"), column_id="review", status="IN_PROGRESS")
+            if card_ids.get("s3"):
+                await _maybe_update_kanban_step(card_ids.get("s3"), column_id="review", status="IN_PROGRESS")
             logger.info(f"Task {task_id}: Intercepting output through Guardrails Engine...")
             eval_result = await evaluate_guardrails(query=req.prompt, agent_response=hermes_output)
             if not isinstance(eval_result, dict):
@@ -3245,8 +3878,10 @@ async def execute_t3_task(req: T3ExecutionRequest):
                 hb_state["stage"] = "classifying_summary"
                 classified_data = await classify_tier3_summary(final_output)
                 for ek in exec_card_keys:
-                    await _maybe_update_kanban_step(card_ids.get(ek), column_id="done", status="COMPLETED")
-                await _maybe_update_kanban_step(card_ids.get("s3"), column_id="done", status="COMPLETED", comment=f"Passed Guardrails on iteration {iteration}")
+                    if ek not in completed_outputs_by_key:
+                        await _maybe_update_kanban_step(card_ids.get(ek), column_id="done", status="COMPLETED")
+                if card_ids.get("s3"):
+                    await _maybe_update_kanban_step(card_ids.get("s3"), column_id="done", status="COMPLETED", comment=f"Passed Guardrails on iteration {iteration}")
                 break
 
             logger.warning(f"Task {task_id}: Guardrails did not PASS on iteration {iteration} (status={guardrails_res_status}).")
@@ -3255,7 +3890,8 @@ async def execute_t3_task(req: T3ExecutionRequest):
             feedback = retry_prompt
             iteration += 1
             await _maybe_update_task_in_db(task_id, status=f"REFINING_ITERATION_{iteration}", iteration=iteration, guardrails_status=guardrails_res_status, main_card_id=card_ids.get("main"))
-            await _maybe_update_kanban_step(card_ids.get("s3"), column_id="review", status="IN_PROGRESS", comment=f"Refinement requested (iteration {iteration})")
+            if card_ids.get("s3"):
+                await _maybe_update_kanban_step(card_ids.get("s3"), column_id="review", status="IN_PROGRESS", comment=f"Refinement requested (iteration {iteration})")
 
         if not guardrails_verified and not execution_failed:
             attempts = min(iteration, req.max_retries)
@@ -3272,7 +3908,8 @@ async def execute_t3_task(req: T3ExecutionRequest):
             process_finalized = True
             for ek in exec_card_keys:
                 await _maybe_update_kanban_step(card_ids.get(ek), column_id="blocked", status="FAILED", comment=err_detail[:500])
-            await _maybe_update_kanban_step(card_ids.get("s3"), column_id="blocked", status="FAILED", comment=err_detail[:500])
+            if card_ids.get("s3"):
+                await _maybe_update_kanban_step(card_ids.get("s3"), column_id="blocked", status="FAILED", comment=err_detail[:500])
             await _maybe_update_task_in_db(
                 task_id=task_id,
                 status="FAILED",
@@ -3312,6 +3949,7 @@ async def execute_t3_task(req: T3ExecutionRequest):
                 discovered_capabilities={
                     "hermes_skills": [s["name"] for s in (hermes_info.get("skills") or [])],
                     "hermes_enabled_toolsets": hermes_info.get("enabled_toolsets") or [],
+                    "hermes_profiles": [p["name"] for p in (hermes_info.get("profiles") or [])],
                     "a2a_healthy_count": caps.get("a2a_healthy_count", 0),
                     "a2a_total_count": caps.get("a2a_total_count", 0),
                     "task_matches": caps.get("task_matches"),
@@ -3319,6 +3957,9 @@ async def execute_t3_task(req: T3ExecutionRequest):
                     "missing_capabilities": caps.get("missing_capabilities"),
                 },
                 classified_summary=None,
+                specialists_invoked=specialists_invoked,
+                hermes_profiles_invoked=hermes_profiles_invoked,
+                step_results=None if is_ephemeral else step_results,
             )
 
         elapsed_ms = (datetime.now() - t0).total_seconds() * 1000.0
@@ -3374,6 +4015,7 @@ async def execute_t3_task(req: T3ExecutionRequest):
             discovered_capabilities={
                 "hermes_skills": [s["name"] for s in (hermes_info.get("skills") or [])],
                 "hermes_enabled_toolsets": hermes_info.get("enabled_toolsets") or [],
+                "hermes_profiles": [p["name"] for p in (hermes_info.get("profiles") or [])],
                 "a2a_healthy_count": caps.get("a2a_healthy_count", 0),
                 "a2a_total_count": caps.get("a2a_total_count", 0),
                 "task_matches": caps.get("task_matches"),
@@ -3385,6 +4027,9 @@ async def execute_t3_task(req: T3ExecutionRequest):
             task_workspace=task_ws_dir,
             deliverables=collected_deliverables,
             delivery_package=delivery_package,
+            specialists_invoked=specialists_invoked,
+            hermes_profiles_invoked=hermes_profiles_invoked,
+            step_results=None if is_ephemeral else step_results,
         )
     except Exception as exc:
         if not process_finalized:

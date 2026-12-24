@@ -43,7 +43,7 @@ class CorePngConformanceTests(unittest.IsolatedAsyncioTestCase):
             os.environ["HERMES_GENERATED_SKILLS_DIR"] = tmpdir
             call_count = {"verify": 0}
 
-            async def fake_verify(framework, project_name=None, prompt=None, force_refresh=False, required_capabilities=None):
+            async def fake_verify(framework, project_name=None, prompt=None, force_refresh=False, required_capabilities=None, ephemeral=False):
                 call_count["verify"] += 1
                 if call_count["verify"] == 1:
                     return {

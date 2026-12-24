@@ -105,6 +105,14 @@ impl TrackedGoal {
     }
 }
 
+#[derive(Debug, Clone)]
+pub struct PendingLocalT3Plan {
+    pub plan_id: Option<String>,
+    pub original_prompt: String,
+    pub cards: Vec<serde_json::Value>,
+    pub chat_proposal: String,
+}
+
 pub struct ManagerState {
     pub settings: RwLock<AppSettings>,
     pub hive: RwLock<HiveBridgeState>,
@@ -117,6 +125,7 @@ pub struct ManagerState {
     pub resource_monitor: RwLock<ResourceMonitor>,
     pub chat_history: RwLock<Vec<ChatMessage>>,
     pub classification_session: RwLock<ClassificationSessionState>,
+    pub pending_t3_plan: RwLock<Option<PendingLocalT3Plan>>,
     pub committed_goal_ids: RwLock<HashSet<String>>,
     pub tracked_goals: RwLock<HashMap<String, TrackedGoal>>,
     pub active_cloud_jobs: RwLock<HashMap<String, ActiveCloudJob>>,
@@ -156,6 +165,7 @@ impl ManagerState {
             resource_monitor: RwLock::new(ResourceMonitor::new()),
             chat_history: RwLock::new(Vec::new()),
             classification_session: RwLock::new(ClassificationSessionState::default()),
+            pending_t3_plan: RwLock::new(None),
             committed_goal_ids: RwLock::new(HashSet::new()),
             tracked_goals: RwLock::new(HashMap::new()),
             active_cloud_jobs: RwLock::new(HashMap::new()),
@@ -1261,6 +1271,7 @@ pub async fn chat_get_history(
 pub async fn chat_clear_history(state: State<'_, SharedManagerState>) -> Result<(), String> {
     state.chat_history.write().await.clear();
     state.classification_session.write().await.clear();
+    *state.pending_t3_plan.write().await = None;
     Ok(())
 }
 
@@ -1269,6 +1280,7 @@ pub async fn chat_dismiss_confirmation(
     state: State<'_, SharedManagerState>,
     message_id: String,
 ) -> Result<(), String> {
+    *state.pending_t3_plan.write().await = None;
     state
         .chat_history
         .write()
@@ -1338,6 +1350,134 @@ pub async fn audio_stt_transcribe(
     .await
 }
 
+fn local_routa_t3_gateway_base() -> String {
+    if let Ok(raw) = std::env::var("ROUTA_T3_GATEWAY_URL") {
+        let trimmed = raw.trim().trim_end_matches('/');
+        if !trimmed.is_empty() {
+            return trimmed.to_string();
+        }
+    }
+    let port = std::env::var("ROUTA_T3_PORT").unwrap_or_else(|_| "3211".to_string());
+    format!("http://127.0.0.1:{}", port.trim())
+}
+
+fn classify_local_plan_feedback_intent(message: &str) -> &'static str {
+    let lower = message.trim().to_lowercase();
+    let has_rev_cue = ["but", "except", "change", "reassign", "assign", "split", "remove", "delete", "drop", "add a card", "rename", "instead", "modify", "update"]
+        .iter()
+        .any(|k| lower.contains(k));
+    if !has_rev_cue && ["cancel", "abort", "stop", "nevermind", "never mind", "discard", "no"].iter().any(|k| lower == *k || lower.starts_with(&format!("{} ", k))) {
+        return "cancel";
+    }
+    if !has_rev_cue && ["yes", "yep", "yeah", "ok", "okay", "sure", "approve", "approved", "lgtm", "looks good", "go ahead", "proceed", "confirm", "execute", "run it", "sounds good"].iter().any(|k| lower == *k || lower.starts_with(&format!("{} ", k))) {
+        return "approve";
+    }
+    "revise"
+}
+
+async fn draft_local_t3_session_plan(
+    client: &reqwest::Client,
+    prompt: &str,
+) -> PendingLocalT3Plan {
+    let url = format!("{}/api/v1/t3/plan", local_routa_t3_gateway_base());
+    let payload = json!({
+        "prompt": prompt,
+        "user_name": "desktop-user",
+        "mode": "debug",
+        "use_llm": false,
+        "ephemeral": false,
+    });
+    if let Ok(resp) = client
+        .post(&url)
+        .timeout(std::time::Duration::from_secs(4))
+        .json(&payload)
+        .send()
+        .await
+    {
+        if resp.status().is_success() {
+            if let Ok(val) = resp.json::<serde_json::Value>().await {
+                let plan_id = val.get("plan_id").and_then(|v| v.as_str()).map(|s| s.to_string());
+                let cards = val
+                    .get("cards")
+                    .and_then(|v| v.as_array())
+                    .cloned()
+                    .unwrap_or_default();
+                if let Some(chat_prop) = val.get("chat_proposal").and_then(|v| v.as_str()) {
+                    return PendingLocalT3Plan {
+                        plan_id,
+                        original_prompt: prompt.to_string(),
+                        cards,
+                        chat_proposal: chat_prop.to_string(),
+                    };
+                }
+            }
+        }
+    }
+
+    // Offline fallback when local T3 gateway (:3211) is not running
+    let local_goal = build_goal_confirmation(prompt);
+    let mut lines = vec![
+        format!("### Proposed Atomic Task Plan ({} card(s))", local_goal.suggested_steps.len()),
+        String::new(),
+    ];
+    for (idx, t) in local_goal.suggested_steps.iter().enumerate() {
+        lines.push(format!("{}. **{}** — {}", idx + 1, t.title, t.description));
+    }
+    lines.push(String::new());
+    lines.push(
+        "Reply in natural language to **approve** (e.g., *\"looks good, proceed\"*), **revise**, or **cancel**, or click **Proceed** below before any Kanban cards are created.".to_string()
+    );
+    PendingLocalT3Plan {
+        plan_id: None,
+        original_prompt: prompt.to_string(),
+        cards: Vec::new(),
+        chat_proposal: lines.join("\n"),
+    }
+}
+
+fn build_goal_from_approved_plan(
+    fallback_prompt: &str,
+    approved: Option<&PendingLocalT3Plan>,
+) -> GoalConfirmationRequest {
+    if let Some(plan) = approved {
+        if !plan.cards.is_empty() {
+            let mut steps = Vec::new();
+            for c in plan.cards.iter() {
+                let title = c
+                    .get("title")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("Atomic Task")
+                    .to_string();
+                let mut description = c
+                    .get("objective")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or(fallback_prompt)
+                    .to_string();
+                if let Some(spec) = c.get("specialist_name").and_then(|v| v.as_str()) {
+                    description.push_str(&format!("\nSpecialist: {}", spec));
+                }
+                let mut labels = vec!["t3".to_string()];
+                if let Some(sid) = c.get("specialist_id").and_then(|v| v.as_str()) {
+                    labels.push(format!("specialist:{}", sid));
+                }
+                steps.push(crate::models::GoalPlanStep {
+                    title,
+                    description,
+                    labels,
+                });
+            }
+            return GoalConfirmationRequest {
+                goal_id: Uuid::new_v4().to_string(),
+                goal_summary: plan.original_prompt.chars().take(120).collect(),
+                original_prompt: plan.original_prompt.clone(),
+                suggested_steps: steps,
+                required_credentials: Vec::new(),
+            };
+        }
+    }
+    build_goal_confirmation(fallback_prompt)
+}
+
 #[tauri::command]
 pub async fn chat_send_message(
     app: AppHandle,
@@ -1362,10 +1502,135 @@ pub async fn chat_send_message(
         )
     };
     let history_snapshot = state.chat_history.read().await.clone();
-    let is_confirmed = confirmed.unwrap_or(false);
+    let mut is_confirmed = confirmed.unwrap_or(false);
     let want_goal = force_hive_goal.unwrap_or(false);
     let want_diag = include_diagnostics.unwrap_or(false);
     let cloud_active = is_cloud_plan_active(state.inner()).await;
+
+    // 0. Check if there is a pending Coordinator/Session T3 plan awaiting natural-language feedback or approval
+    let mut approved_session_plan: Option<PendingLocalT3Plan> = None;
+    let mut effective_input_override: Option<String> = None;
+    if !is_confirmed {
+        let pending_opt = state.pending_t3_plan.read().await.clone();
+        if let Some(pending) = pending_opt {
+            let user_turn = ChatMessage {
+                id: Uuid::new_v4().to_string(),
+                role: "user".to_string(),
+                content: clean_prompt.to_string(),
+                timestamp: Utc::now().to_rfc3339(),
+                route: "user".to_string(),
+                tier: Some("T3".to_string()),
+                is_confirmation: false,
+                original_content: None,
+                agent_name: None,
+                goal_proposal: None,
+                laya_diagnostic: None,
+                research_diagnostic: None,
+                guardrail_diagnostic: None,
+            };
+
+            let mut intent = classify_local_plan_feedback_intent(clean_prompt).to_string();
+            let mut revised_cards = pending.cards.clone();
+            let mut revised_proposal = pending.chat_proposal.clone();
+
+            if let Some(ref pid) = pending.plan_id {
+                let fb_url = format!("{}/api/v1/t3/plan/{}/feedback", local_routa_t3_gateway_base(), pid);
+                if let Ok(resp) = state
+                    .http_client
+                    .post(&fb_url)
+                    .timeout(std::time::Duration::from_secs(4))
+                    .json(&json!({ "message": clean_prompt, "user_name": "desktop-user", "auto_execute": false }))
+                    .send()
+                    .await
+                {
+                    if resp.status().is_success() {
+                        if let Ok(val) = resp.json::<serde_json::Value>().await {
+                            if let Some(i_str) = val.get("intent").and_then(|v| v.as_str()) {
+                                intent = i_str.to_string();
+                            }
+                            if let Some(arr) = val.get("cards").and_then(|v| v.as_array()) {
+                                revised_cards = arr.clone();
+                            }
+                            if let Some(prop) = val.get("chat_proposal").and_then(|v| v.as_str()) {
+                                revised_proposal = prop.to_string();
+                            }
+                        }
+                    }
+                }
+            }
+
+            if intent == "cancel" {
+                *state.pending_t3_plan.write().await = None;
+                let cancel_msg = ChatMessage {
+                    id: Uuid::new_v4().to_string(),
+                    role: "assistant".to_string(),
+                    content: "Plan cancelled. No Kanban cards were created.".to_string(),
+                    timestamp: Utc::now().to_rfc3339(),
+                    route: "plan_cancelled".to_string(),
+                    tier: Some("T3".to_string()),
+                    is_confirmation: false,
+                    original_content: None,
+                    agent_name: Some("Nefertiti Coordinator".to_string()),
+                    goal_proposal: None,
+                    laya_diagnostic: None,
+                    research_diagnostic: None,
+                    guardrail_diagnostic: None,
+                };
+                {
+                    let mut hist = state.chat_history.write().await;
+                    hist.retain(|m| !m.is_confirmation);
+                    hist.push(user_turn);
+                    hist.push(cancel_msg.clone());
+                }
+                return Ok(ChatReply {
+                    message: cancel_msg,
+                    goal_proposal: None,
+                    provider_used: "Routa Coordinator Session".to_string(),
+                });
+            } else if intent == "approve" {
+                *state.pending_t3_plan.write().await = None;
+                effective_input_override = Some(pending.original_prompt.clone());
+                approved_session_plan = Some(pending);
+                is_confirmed = true;
+            } else {
+                let updated = PendingLocalT3Plan {
+                    plan_id: pending.plan_id.clone(),
+                    original_prompt: pending.original_prompt.clone(),
+                    cards: revised_cards,
+                    chat_proposal: revised_proposal.clone(),
+                };
+                *state.pending_t3_plan.write().await = Some(updated);
+                let rev_msg = ChatMessage {
+                    id: Uuid::new_v4().to_string(),
+                    role: "assistant".to_string(),
+                    content: revised_proposal,
+                    timestamp: Utc::now().to_rfc3339(),
+                    route: "confirmation_required".to_string(),
+                    tier: Some("T3".to_string()),
+                    is_confirmation: true,
+                    original_content: Some(pending.original_prompt),
+                    agent_name: Some("Nefertiti Coordinator".to_string()),
+                    goal_proposal: None,
+                    laya_diagnostic: None,
+                    research_diagnostic: None,
+                    guardrail_diagnostic: None,
+                };
+                {
+                    let mut hist = state.chat_history.write().await;
+                    hist.retain(|m| !m.is_confirmation);
+                    hist.push(user_turn);
+                    hist.push(rev_msg.clone());
+                }
+                return Ok(ChatReply {
+                    message: rev_msg,
+                    goal_proposal: None,
+                    provider_used: "Routa Coordinator Session".to_string(),
+                });
+            }
+        }
+    }
+
+    let effective_clean_prompt = effective_input_override.as_deref().unwrap_or(clean_prompt);
 
     let (
         laya_url,
@@ -1392,7 +1657,7 @@ pub async fn chat_send_message(
         (
             crate::engines_manager::ResolvedClassification {
                 tier: "T3".to_string(),
-                effective_prompt: clean_prompt.to_string(),
+                effective_prompt: effective_clean_prompt.to_string(),
                 is_t3_continuation: false,
                 is_confusion_reset: false,
             },
@@ -1488,20 +1753,22 @@ pub async fn chat_send_message(
         });
     }
 
-    // 3. TIER 3 — Ask for confirmation first (exact match to old cloud GUI),
-    //    then delegate dynamically on Proceed (or active T3 continuation)!
+    // 3. TIER 3 — Propose atomic task cards in Session mode first (zero Kanban cards created),
+    //    accept natural-language feedback/approval or Proceed click, then delegate!
     if effective_tier == "T3" {
         if !is_confirmed && !is_t3_cont {
+            let drafted_plan = draft_local_t3_session_plan(&state.http_client, &effective_query).await;
+            let proposal_text = drafted_plan.chat_proposal.clone();
+            *state.pending_t3_plan.write().await = Some(drafted_plan);
             let confirm_msg = ChatMessage {
                 id: Uuid::new_v4().to_string(),
                 role: "assistant".to_string(),
-                content: "This task requires complex hive orchestration. Would you like me to proceed?"
-                    .to_string(),
+                content: proposal_text,
                 timestamp: Utc::now().to_rfc3339(),
                 route: "confirmation_required".to_string(),
                 tier: Some("T3".to_string()),
                 is_confirmation: true,
-                original_content: Some(clean_prompt.to_string()),
+                original_content: Some(effective_clean_prompt.to_string()),
                 agent_name: Some("Nefertiti Coordinator".to_string()),
                 goal_proposal: None,
                 laya_diagnostic,
@@ -1516,13 +1783,17 @@ pub async fn chat_send_message(
             return Ok(ChatReply {
                 message: confirm_msg,
                 goal_proposal: None,
-                provider_used: "Tier 3 Confirmation Gate".to_string(),
+                provider_used: "Routa Coordinator Session".to_string(),
             });
         }
 
+        let final_approved_plan = match approved_session_plan {
+            Some(p) => Some(p),
+            None => state.pending_t3_plan.write().await.take(),
+        };
+
         // Confirmed T3 or T3 continuation -> dismiss confirmation bubble, show transient ack,
-        // create focused card(s) (1 card for single goal, N only if explicit multi-clause),
-        // and execute via Hosted Cloud FIFO or Local T3 Coordinator!
+        // create approved atomic card(s), and execute via Hosted Cloud FIFO or Local T3 Coordinator!
         let ack_id = Uuid::new_v4().to_string();
         let ack_msg = ChatMessage {
             id: ack_id.clone(),
@@ -1549,7 +1820,7 @@ pub async fn chat_send_message(
             hist.push(ack_msg.clone());
         }
 
-        let proposal = build_goal_confirmation(&effective_query);
+        let proposal = build_goal_from_approved_plan(&effective_query, final_approved_plan.as_ref());
         let _ = app.emit(
             "chat:research_started",
             json!({

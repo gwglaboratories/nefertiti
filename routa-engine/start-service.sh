@@ -20,6 +20,7 @@ export ROUTA_HOST="${ROUTA_HOST:-127.0.0.1}"
 export ROUTA_PORT="${ROUTA_PORT:-3210}"
 export ROUTA_API_URL="${ROUTA_API_URL:-http://${ROUTA_HOST}:${ROUTA_PORT}}"
 export ROUTA_T3_PORT="${ROUTA_T3_PORT:-3211}"
+export ROUTA_SPECIALISTS_RESOURCE_DIR="${ROUTA_SPECIALISTS_RESOURCE_DIR:-${SCRIPT_DIR}/resources/specialists}"
 
 echo "Starting Routa Engine Unified Service..."
 echo "  - Routa Web/Kanban UI: http://${ROUTA_HOST}:${ROUTA_PORT}"

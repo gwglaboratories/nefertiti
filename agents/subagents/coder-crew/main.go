@@ -494,7 +494,13 @@ func main() {
 
 		skillsRoot := strings.TrimSpace(os.Getenv("HERMES_GENERATED_SKILLS_DIR"))
 		if skillsRoot == "" {
-			if home, err := os.UserHomeDir(); err == nil && home != "" {
+			hermesHome := strings.TrimSpace(os.Getenv("HERMES_HOME"))
+			if hermesHome == "" {
+				hermesHome = "/opt/nefertiti/hermes"
+			}
+			if _, statErr := os.Stat(hermesHome); statErr == nil {
+				skillsRoot = filepath.Join(hermesHome, "skills", "auto-generated")
+			} else if home, err := os.UserHomeDir(); err == nil && home != "" {
 				skillsRoot = filepath.Join(home, ".hermes", "skills", "auto-generated")
 			} else {
 				skillsRoot = filepath.Join(os.TempDir(), "nefertiti-generated-skills")
@@ -502,14 +508,43 @@ func main() {
 		}
 
 		createdSkills := make([]map[string]interface{}, 0)
+		createdSpecialists := make([]SpecialistExpansionResult, 0)
 		recoveredAgents := make([]string, 0)
 		testResults := make([]map[string]interface{}, 0)
 		failedItems := make([]string, 0)
+		expPaths := resolveExpansionPaths(hiveAddr, mtlsClient)
 
 		slugRe := regexp.MustCompile(`[^a-z0-9_-]+`)
 		for _, capSpec := range req.MissingCapabilities {
 			spec := strings.TrimSpace(capSpec)
 			if spec == "" {
+				continue
+			}
+
+			// Case 0: Missing Routa specialist / Hermes profile -> autonomous paired expansion + Hive Integrity validation gate
+			if strings.HasPrefix(strings.ToLower(spec), "specialist:") || strings.HasPrefix(strings.ToLower(spec), "profile:") {
+				expCtx, cancelExp := context.WithTimeout(r.Context(), 30*time.Second)
+				expRes := ExpandHiveSpecialistAndProfile(
+					expCtx,
+					SpecialistExpansionRequest{
+						Slug:   spec,
+						Prompt: req.Prompt,
+					},
+					expPaths,
+				)
+				cancelExp()
+				testResults = append(testResults, map[string]interface{}{
+					"capability": spec,
+					"test":       "hive_specialist_profile_expansion",
+					"passed":     expRes.Approved,
+					"issues":     expRes.ValidationIssues,
+					"error":      expRes.Error,
+				})
+				if expRes.Approved {
+					createdSpecialists = append(createdSpecialists, expRes)
+				} else {
+					failedItems = append(failedItems, spec)
+				}
 				continue
 			}
 
@@ -579,7 +614,7 @@ func main() {
 			}
 		}
 
-		if len(failedItems) > 0 && len(createdSkills) == 0 && len(recoveredAgents) == 0 {
+		if len(failedItems) > 0 && len(createdSkills) == 0 && len(createdSpecialists) == 0 && len(recoveredAgents) == 0 {
 			postHiveEvent("/processes/error", map[string]interface{}{
 				"id":           devProcID,
 				"target_agent": "coder_crew",
@@ -596,18 +631,44 @@ func main() {
 		}
 
 		postHiveEvent("/processes/complete", map[string]interface{}{"id": devProcID})
-		log.Printf("CoderCrew Dev Create: Built & tested %d skills, recovered %d agents for task=%s",
-			len(createdSkills), len(recoveredAgents), req.TaskID)
+		log.Printf("CoderCrew Dev Create: Built & tested %d skills, expanded %d specialists+profiles, recovered %d agents for task=%s",
+			len(createdSkills), len(createdSpecialists), len(recoveredAgents), req.TaskID)
 
 		json.NewEncoder(w).Encode(map[string]interface{}{
-			"status":           "created",
-			"task_id":          req.TaskID,
-			"registered":       true,
-			"created_skills":   createdSkills,
-			"recovered_agents": recoveredAgents,
-			"failed_items":     failedItems,
-			"test_results":     testResults,
+			"status":              "created",
+			"task_id":             req.TaskID,
+			"registered":          true,
+			"created_skills":      createdSkills,
+			"created_specialists": createdSpecialists,
+			"recovered_agents":    recoveredAgents,
+			"failed_items":        failedItems,
+			"test_results":        testResults,
 		})
+	})
+
+	// Autonomous Hive Expansion Endpoint: creates a paired Routa specialist YAML + Hermes profile
+	// and validates both through Hive Integrity Monitor (/expansion/validate) with automatic rollback on failure.
+	http.HandleFunc("/dev/expand", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		var req SpecialistExpansionRequest
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			http.Error(w, "invalid expansion payload", http.StatusBadRequest)
+			return
+		}
+		hiveAddr := resolveHTTPSURL(cfg.Coordinator.Subagents.HiveMonitor, "localhost:8187")
+		expPaths := resolveExpansionPaths(hiveAddr, mtlsClient)
+		expCtx, cancelExp := context.WithTimeout(r.Context(), 30*time.Second)
+		defer cancelExp()
+
+		res := ExpandHiveSpecialistAndProfile(expCtx, req, expPaths)
+		w.Header().Set("Content-Type", "application/json")
+		if !res.Approved {
+			w.WriteHeader(http.StatusUnprocessableEntity)
+		}
+		_ = json.NewEncoder(w).Encode(res)
 	})
 
 	// Development Verification Endpoint: runs the same test suite against original code and

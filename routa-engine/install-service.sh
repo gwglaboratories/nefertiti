@@ -26,6 +26,7 @@ Environment=ROUTA_API_URL=http://127.0.0.1:3210
 Environment=ROUTA_HOST=127.0.0.1
 Environment=ROUTA_PORT=3210
 Environment=ROUTA_T3_PORT=3211
+Environment=ROUTA_SPECIALISTS_RESOURCE_DIR=${SCRIPT_DIR}/resources/specialists
 
 [Install]
 WantedBy=default.target

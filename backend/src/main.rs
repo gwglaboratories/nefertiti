@@ -372,6 +372,14 @@ where
     }
 }
 
+#[derive(Debug, Clone)]
+struct PendingT3SessionPlan {
+    plan_id: String,
+    original_prompt: String,
+    cards: Vec<Value>,
+    chat_proposal: String,
+}
+
 // ── App State ─────────────────────────────────────────────────────────────────
 #[derive(Clone)]
 struct AppState {
@@ -421,6 +429,7 @@ struct AppState {
     product_key_secret: String,
     static_product_keys: Vec<String>,
     polar_config: polar_billing::PolarConfig,
+    pending_t3_plans: Arc<TokioMutex<std::collections::HashMap<String, PendingT3SessionPlan>>>,
 }
 
 
@@ -2358,6 +2367,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         product_key_secret,
         static_product_keys,
         polar_config,
+        pending_t3_plans: Arc::new(TokioMutex::new(std::collections::HashMap::new())),
     };
 
 async fn security_headers_middleware(
@@ -7979,6 +7989,80 @@ fn format_retrieval_diagnostics_note(
     lines.join("\n")
 }
 
+async fn request_t3_session_plan(
+    state: &AppState,
+    prompt: &str,
+    user_name: &str,
+    mode: &str,
+) -> Option<PendingT3SessionPlan> {
+    let url = format!("{}/api/v1/t3/plan", routa_gateway_base_url());
+    let payload = json!({
+        "prompt": prompt,
+        "user_name": user_name,
+        "mode": if mode.eq_ignore_ascii_case("debug") { "debug" } else { "debug" },
+        "use_llm": false,
+        "ephemeral": false,
+    });
+    let resp = state
+        .http_client
+        .post(&url)
+        .timeout(std::time::Duration::from_secs(8))
+        .json(&payload)
+        .send()
+        .await
+        .ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let val: Value = resp.json().await.ok()?;
+    let plan_id = val.get("plan_id")?.as_str()?.trim().to_string();
+    if plan_id.is_empty() {
+        return None;
+    }
+    let cards = val
+        .get("cards")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+    let chat_proposal = val
+        .get("chat_proposal")
+        .and_then(|v| v.as_str())
+        .unwrap_or("Proposed atomic task plan is ready. Reply to approve, revise, or cancel.")
+        .to_string();
+    Some(PendingT3SessionPlan {
+        plan_id,
+        original_prompt: prompt.to_string(),
+        cards,
+        chat_proposal,
+    })
+}
+
+async fn submit_t3_session_plan_feedback(
+    state: &AppState,
+    plan_id: &str,
+    message: &str,
+    user_name: &str,
+) -> Option<Value> {
+    let url = format!("{}/api/v1/t3/plan/{}/feedback", routa_gateway_base_url(), plan_id);
+    let payload = json!({
+        "message": message,
+        "user_name": user_name,
+        "auto_execute": false,
+    });
+    let resp = state
+        .http_client
+        .post(&url)
+        .timeout(std::time::Duration::from_secs(8))
+        .json(&payload)
+        .send()
+        .await
+        .ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    resp.json::<Value>().await.ok()
+}
+
 // ── Main chat dispatcher ──────────────────────────────────────────────────────
 async fn handle_chat_message(
     content: &str,
@@ -7989,6 +8073,79 @@ async fn handle_chat_message(
     state: &AppState,
     ws_sender: WsSender,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    // 0. Check if this session has a pending Coordinator/Session T3 plan awaiting natural-language feedback/approval
+    let mut nl_approved_plan: Option<PendingT3SessionPlan> = None;
+    if !confirmed {
+        let active_plan_opt = {
+            let guard = state.pending_t3_plans.lock().await;
+            guard.get(session_id).cloned()
+        };
+        if let Some(active_plan) = active_plan_opt {
+            let uname = get_user_full_name(state, token).await;
+            if let Some(fb_val) = submit_t3_session_plan_feedback(state, &active_plan.plan_id, content, &uname).await {
+                let intent = fb_val.get("intent").and_then(|v| v.as_str()).unwrap_or("revise");
+                if intent == "cancel" {
+                    state.pending_t3_plans.lock().await.remove(session_id);
+                    let cancel_text = fb_val
+                        .get("chat_proposal")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("Plan cancelled. No Kanban cards were created.")
+                        .to_string();
+                    let u_id = Uuid::new_v4().to_string();
+                    let a_id = Uuid::new_v4().to_string();
+                    save_conversation_msg(state, &u_id, token, session_id, "user", content, "text", Some(json!({ "tier": "T3" }))).await;
+                    save_conversation_msg(state, &a_id, token, session_id, "assistant", &cancel_text, "text", Some(json!({ "tier": "T3" }))).await;
+                    let mut guard = ws_sender.lock().await;
+                    let _ = guard.send(Message::Text(json!({ "type": "tier", "tier": "T3" }).to_string())).await;
+                    let _ = guard.send(Message::Text(json!({ "type": "chunk_reset" }).to_string())).await;
+                    let _ = guard.send(Message::Text(json!({ "type": "chunk", "content": cancel_text }).to_string())).await;
+                    let _ = guard.send(Message::Text(json!({ "type": "done", "full_response": cancel_text, "tier": "T3" }).to_string())).await;
+                    return Ok(());
+                } else if intent == "approve" {
+                    state.pending_t3_plans.lock().await.remove(session_id);
+                    nl_approved_plan = Some(active_plan);
+                } else {
+                    let revised_cards = fb_val
+                        .get("cards")
+                        .and_then(|v| v.as_array())
+                        .cloned()
+                        .unwrap_or_else(|| active_plan.cards.clone());
+                    let revised_proposal = fb_val
+                        .get("chat_proposal")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or(&active_plan.chat_proposal)
+                        .to_string();
+                    let updated_plan = PendingT3SessionPlan {
+                        plan_id: active_plan.plan_id.clone(),
+                        original_prompt: active_plan.original_prompt.clone(),
+                        cards: revised_cards.clone(),
+                        chat_proposal: revised_proposal.clone(),
+                    };
+                    state.pending_t3_plans.lock().await.insert(session_id.to_string(), updated_plan);
+                    let u_id = Uuid::new_v4().to_string();
+                    let a_id = Uuid::new_v4().to_string();
+                    save_conversation_msg(state, &u_id, token, session_id, "user", content, "text", Some(json!({ "tier": "T3" }))).await;
+                    save_conversation_msg(state, &a_id, token, session_id, "assistant", &revised_proposal, "text", Some(json!({ "tier": "T3" }))).await;
+                    let mut guard = ws_sender.lock().await;
+                    let _ = guard.send(Message::Text(json!({ "type": "tier", "tier": "T3" }).to_string())).await;
+                    let _ = guard.send(Message::Text(json!({ "type": "chunk_reset" }).to_string())).await;
+                    let _ = guard.send(Message::Text(json!({ "type": "chunk", "content": revised_proposal }).to_string())).await;
+                    let _ = guard.send(Message::Text(json!({ "type": "done", "full_response": revised_proposal, "tier": "T3" }).to_string())).await;
+                    let _ = guard.send(Message::Text(json!({
+                        "type": "confirmation_required",
+                        "tier": "T3",
+                        "originalContent": active_plan.original_prompt,
+                        "planId": active_plan.plan_id,
+                        "cards": revised_cards,
+                        "chatProposal": revised_proposal,
+                    }).to_string())).await;
+                    return Ok(());
+                }
+            }
+        }
+    }
+
+    let effective_confirmed = confirmed || nl_approved_plan.is_some();
     let recent_turns = get_recent_session_history(state, session_id, 3).await;
     let was_previous_t3 = recent_turns.iter().any(|t| {
         t.tier.as_deref() == Some("T3")
@@ -8010,7 +8167,9 @@ async fn handle_chat_message(
 
     let is_t3_cont = was_previous_t3 && is_t3_continuation(content, last_assistant_content);
 
-    let (tier, effective_prompt) = if is_t3_cont {
+    let (tier, effective_prompt) = if let Some(ref approved) = nl_approved_plan {
+        (Tier::T3, approved.original_prompt.clone())
+    } else if is_t3_cont {
         tracing::info!(
             "▶ [{}] Active Tier 3 session continuation detected -> Retaining Tier 3",
             &content[..content.len().min(60)]
@@ -8031,7 +8190,7 @@ async fn handle_chat_message(
 
     tracing::info!("▶ Routing request (content_len={}) to {}", content.len(), tier_label);
 
-    let requires_confirmation = matches!(tier, Tier::T3) && !confirmed && !is_t3_cont;
+    let requires_confirmation = matches!(tier, Tier::T3) && !effective_confirmed && !is_t3_cont;
 
     let msg_id = Uuid::new_v4().to_string();
     
@@ -8717,7 +8876,32 @@ async fn handle_chat_message(
         }
 
         Tier::T3 => {
-            if !confirmed && !is_t3_cont {
+            if !effective_confirmed && !is_t3_cont {
+                let maybe_plan = request_t3_session_plan(state, &effective_prompt, &user_name, kanban_mode).await;
+                if let Some(plan) = maybe_plan {
+                    state.pending_t3_plans.lock().await.insert(session_id.to_string(), plan.clone());
+                    let u_id = Uuid::new_v4().to_string();
+                    let a_id = Uuid::new_v4().to_string();
+                    save_conversation_msg(state, &u_id, token, session_id, "user", content, "text", Some(json!({ "tier": "T3" }))).await;
+                    save_conversation_msg(state, &a_id, token, session_id, "assistant", &plan.chat_proposal, "text", Some(json!({ "tier": "T3" }))).await;
+                    let mut guard = ws_sender.lock().await;
+                    guard.send(Message::Text(json!({ "type": "chunk_reset" }).to_string())).await?;
+                    guard.send(Message::Text(json!({ "type": "chunk", "content": plan.chat_proposal }).to_string())).await?;
+                    guard.send(Message::Text(json!({
+                        "type": "done",
+                        "full_response": plan.chat_proposal,
+                        "tier": "T3"
+                    }).to_string())).await?;
+                    guard.send(Message::Text(json!({
+                        "type": "confirmation_required",
+                        "tier": "T3",
+                        "originalContent": content,
+                        "planId": plan.plan_id,
+                        "cards": plan.cards,
+                        "chatProposal": plan.chat_proposal,
+                    }).to_string())).await?;
+                    return Ok(());
+                }
                 let mut guard = ws_sender.lock().await;
                 guard.send(Message::Text(json!({
                     "type": "confirmation_required",
@@ -8726,6 +8910,13 @@ async fn handle_chat_message(
                 }).to_string())).await?;
                 return Ok(());
             }
+
+            let approved_plan_for_exec = match nl_approved_plan {
+                Some(p) => Some(p),
+                None => state.pending_t3_plans.lock().await.remove(session_id),
+            };
+            let approved_plan_id_bg = approved_plan_for_exec.as_ref().map(|p| p.plan_id.clone());
+            let approved_cards_bg = approved_plan_for_exec.as_ref().map(|p| p.cards.clone());
 
             let _llm_config = resolve_llm_config(state, None);
             tracing::info!(
@@ -8827,6 +9018,8 @@ async fn handle_chat_message(
                     mode: kanban_mode_bg.clone(),
                     workspace_path: workspace_path_bg.clone(),
                     ephemeral: false,
+                    plan_id: approved_plan_id_bg.clone(),
+                    approved_cards: approved_cards_bg.clone(),
                 };
 
                 let mut orch_task_id: Option<String> = None;
@@ -11329,6 +11522,7 @@ mod tests {
                 webhook_secret: "whsec_KioqKioqKioqKioqKioqKioqKioqKioqKioqKioqKio=".to_string(),
                 success_url: "http://127.0.0.1/billing/success?checkout_id={CHECKOUT_ID}".to_string(),
             },
+            pending_t3_plans: Arc::new(TokioMutex::new(std::collections::HashMap::new())),
         }
     }
 

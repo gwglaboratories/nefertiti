@@ -193,6 +193,7 @@ func main() {
 	core := services.NewHiveMonitorCore(engine)
 	executor := &HiveMonitorExecutor{Config: cfg, Core: core}
 	mtlsClient := newMTLSClient(cfg, 10*time.Second)
+	parityAuditor := services.NewDefaultParityAuditor()
 
 	// Start Continuous Real-Time System Audit Loop (core.png & readme.md: including Queen integrity)
 	auditCtx, auditCancel := context.WithCancel(context.Background())
@@ -531,7 +532,38 @@ func main() {
 			"results":         results,
 			"hive_paused":     engine.IsPaused(),
 			"queen_integrity": queenSnap,
+			"parity_audit":    parityAuditor.AuditParity(r.Context()),
 		})
+	})
+
+	// Andor System Integrity: 1-to-1 Routa Specialist <-> Hermes Profile Parity Audit
+	http.HandleFunc("/audit/parity", func(w http.ResponseWriter, r *http.Request) {
+		report := parityAuditor.AuditParity(r.Context())
+		w.Header().Set("Content-Type", "application/json")
+		if !report.Passed {
+			w.WriteHeader(http.StatusConflict)
+		}
+		_ = json.NewEncoder(w).Encode(report)
+	})
+
+	// Andor Expansion Validation Gate: validates newly scaffolded Routa specialist + Hermes profile
+	// before activation (called by Coder Crew /dev/create & /dev/expand).
+	http.HandleFunc("/expansion/validate", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		var req services.ExpansionValidationRequest
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			http.Error(w, "invalid expansion validation payload", http.StatusBadRequest)
+			return
+		}
+		verdict := parityAuditor.ValidateExpansion(req)
+		w.Header().Set("Content-Type", "application/json")
+		if !verdict.Approved {
+			w.WriteHeader(http.StatusUnprocessableEntity)
+		}
+		_ = json.NewEncoder(w).Encode(verdict)
 	})
 
 	cardHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

@@ -428,6 +428,8 @@ impl PqFifoQueueState {
                     mode: "live".to_string(),
                     workspace_path: ephemeral_dir.display().to_string(),
                     ephemeral: true,
+                    plan_id: None,
+                    approved_cards: None,
                 };
 
                 // Wipe prompt copy from job immediately before awaiting execution
