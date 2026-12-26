@@ -463,11 +463,21 @@ pub struct ChatReply {
     pub provider_used: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LocalLlmStatus {
+    pub reachable: bool,
+    pub api_url: String,
+    pub models: Vec<String>,
+    pub resolved_model: Option<String>,
+    pub error: Option<String>,
+}
+
 // ============================================================
 // Settings & Paid Plan (No-Logs LLM API + Hosted Hive Mind MCP + FIFO Queue)
 // ============================================================
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct AppSettings {
     pub scan_interval_sec: u64,
     pub trusted_hosts: Vec<String>,

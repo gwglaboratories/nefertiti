@@ -7,12 +7,222 @@
 //!   Queen Goal Confirmation (`GoalConfirmationRequest`) for Local Vault credential checks
 //!   and Routa Kanban card decomposition.
 
-use crate::models::{AppSettings, ChatMessage, ChatReply};
+use crate::models::{AppSettings, ChatMessage, ChatReply, LocalLlmStatus};
 use crate::pq_bridge::{decrypt_pq_response, encrypt_pq_envelope, PqSession};
 use crate::routa_manager::build_goal_confirmation;
 use chrono::Utc;
 use serde_json::{json, Value};
 use uuid::Uuid;
+
+/// Normalizes a user-provided local LLM URL.
+/// Returns `(normalized_url, is_explicit_openai_chat_endpoint)`.
+pub fn normalize_local_llm_url(raw: &str) -> (String, bool) {
+    let trimmed = raw.trim().trim_end_matches('/');
+    if trimmed.is_empty() {
+        return ("http://127.0.0.1:11434".to_string(), false);
+    }
+    let with_scheme = if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+        trimmed.to_string()
+    } else {
+        format!("http://{}", trimmed)
+    };
+    let lower = with_scheme.to_ascii_lowercase();
+    if lower.ends_with("/v1/chat/completions") || lower.contains("/chat/completions") {
+        return (with_scheme, true);
+    }
+    for suffix in ["/api/chat", "/api/generate", "/api/tags", "/v1"] {
+        if lower.ends_with(suffix) {
+            let cut = with_scheme.len() - suffix.len();
+            return (with_scheme[..cut].trim_end_matches('/').to_string(), false);
+        }
+    }
+    (with_scheme, false)
+}
+
+/// Returns candidate loopback URLs so `localhost` automatically falls back to `127.0.0.1`
+/// (prevents Windows IPv6 `::1` vs IPv4 `127.0.0.1` binding mismatches with Ollama).
+pub fn candidate_local_urls(normalized_base: &str) -> Vec<String> {
+    let mut urls = vec![normalized_base.to_string()];
+    if let Some(rest) = normalized_base.strip_prefix("http://localhost") {
+        if rest.is_empty() || rest.starts_with(':') || rest.starts_with('/') {
+            let alt = format!("http://127.0.0.1{}", rest);
+            if !urls.contains(&alt) {
+                urls.push(alt);
+            }
+        }
+    } else if let Some(rest) = normalized_base.strip_prefix("http://127.0.0.1") {
+        if rest.is_empty() || rest.starts_with(':') || rest.starts_with('/') {
+            let alt = format!("http://localhost{}", rest);
+            if !urls.contains(&alt) {
+                urls.push(alt);
+            }
+        }
+    }
+    urls
+}
+
+fn normalize_model_key(s: &str) -> String {
+    s.trim()
+        .to_ascii_lowercase()
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '.' || *c == ':' || *c == '/')
+        .collect()
+}
+
+/// Resolves a user-configured model name (e.g. `llama3.2`, `llama 3.2`, `qwen2.5`) against
+/// the list of installed Ollama models. Falls back to the first local (non-`:cloud`) model
+/// if the requested model is not installed.
+pub fn resolve_installed_model(requested: &str, installed: &[String]) -> Option<String> {
+    if installed.is_empty() {
+        return None;
+    }
+    let req = requested.trim();
+    let req_lower = req.to_ascii_lowercase();
+
+    if !req.is_empty() {
+        // 1. Exact case-insensitive match
+        if let Some(m) = installed.iter().find(|m| m.to_ascii_lowercase() == req_lower) {
+            return Some(m.clone());
+        }
+        // 2. Match with `:latest` appended or stripped
+        let req_with_latest = format!("{}:latest", req_lower);
+        let req_base = req_lower.split(':').next().unwrap_or(&req_lower);
+        if let Some(m) = installed.iter().find(|m| {
+            let ml = m.to_ascii_lowercase();
+            ml == req_with_latest || ml == req_base || ml.split(':').next() == Some(req_base)
+        }) {
+            return Some(m.clone());
+        }
+        // 3. Normalized match ignoring spaces/dashes/underscores (e.g. "llama 3.2" -> "llama3.2:latest")
+        let req_norm = normalize_model_key(req);
+        let req_norm_base = req_norm.split(':').next().unwrap_or(&req_norm);
+        if !req_norm_base.is_empty() {
+            if let Some(m) = installed.iter().find(|m| {
+                let mn = normalize_model_key(m);
+                let mn_base = mn.split(':').next().unwrap_or(&mn);
+                mn == req_norm || mn_base == req_norm_base
+            }) {
+                return Some(m.clone());
+            }
+            // 4. Prefix match on normalized name (e.g. "qwen2.5" -> "qwen2.5:14b" or "qwen2.5-coder:1.5b")
+            if let Some(m) = installed.iter().find(|m| {
+                let mn = normalize_model_key(m);
+                mn.starts_with(req_norm_base)
+            }) {
+                return Some(m.clone());
+            }
+        }
+    }
+
+    // 5. Fallback to first truly local installed model (skip remote `:cloud` proxy tags)
+    installed
+        .iter()
+        .find(|m| !m.to_ascii_lowercase().ends_with(":cloud"))
+        .or_else(|| installed.first())
+        .cloned()
+}
+
+/// Probes local Ollama (`/api/tags`) or OpenAI-compatible (`/v1/models`) endpoints to list installed models.
+pub async fn probe_local_llm(
+    client: &reqwest::Client,
+    raw_url: &str,
+    configured_model: &str,
+) -> LocalLlmStatus {
+    let (norm, is_explicit_openai) = normalize_local_llm_url(raw_url);
+    let base_for_tags = if is_explicit_openai {
+        norm.split("/v1/").next().unwrap_or(&norm).trim_end_matches('/').to_string()
+    } else {
+        norm.clone()
+    };
+
+    let mut last_err = String::new();
+    for candidate in candidate_local_urls(&base_for_tags) {
+        // 1. Try Ollama native GET /api/tags
+        let tags_url = format!("{}/api/tags", candidate);
+        match client
+            .get(&tags_url)
+            .timeout(std::time::Duration::from_secs(5))
+            .send()
+            .await
+        {
+            Ok(resp) if resp.status().is_success() => {
+                if let Ok(val) = resp.json::<Value>().await {
+                    let models: Vec<String> = val
+                        .get("models")
+                        .and_then(|v| v.as_array())
+                        .map(|arr| {
+                            arr.iter()
+                                .filter_map(|item| {
+                                    item.get("name")
+                                        .or_else(|| item.get("model"))
+                                        .and_then(|n| n.as_str())
+                                        .map(|s| s.to_string())
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    let resolved_model = resolve_installed_model(configured_model, &models);
+                    return LocalLlmStatus {
+                        reachable: true,
+                        api_url: candidate,
+                        models,
+                        resolved_model,
+                        error: None,
+                    };
+                }
+            }
+            Ok(resp) => {
+                last_err = format!("HTTP {} from {}", resp.status().as_u16(), tags_url);
+            }
+            Err(e) => {
+                last_err = format!("{} ({})", e, tags_url);
+            }
+        }
+
+        // 2. Try OpenAI-compatible GET /v1/models (LM Studio, llama.cpp server, vLLM, etc.)
+        let v1_url = format!("{}/v1/models", candidate);
+        if let Ok(resp) = client
+            .get(&v1_url)
+            .timeout(std::time::Duration::from_secs(5))
+            .send()
+            .await
+        {
+            if resp.status().is_success() {
+                if let Ok(val) = resp.json::<Value>().await {
+                    let models: Vec<String> = val
+                        .get("data")
+                        .and_then(|v| v.as_array())
+                        .map(|arr| {
+                            arr.iter()
+                                .filter_map(|item| item.get("id").and_then(|n| n.as_str()).map(|s| s.to_string()))
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    let resolved_model = resolve_installed_model(configured_model, &models);
+                    return LocalLlmStatus {
+                        reachable: true,
+                        api_url: candidate,
+                        models,
+                        resolved_model,
+                        error: None,
+                    };
+                }
+            }
+        }
+    }
+
+    LocalLlmStatus {
+        reachable: false,
+        api_url: base_for_tags,
+        models: Vec::new(),
+        resolved_model: None,
+        error: Some(if last_err.is_empty() {
+            "Local LLM server unreachable".to_string()
+        } else {
+            last_err
+        }),
+    }
+}
 
 // Exact system prompts matching the Nefertiti Cloud Backend (`backend/src/main.rs`)
 pub const SYSTEM_T1: &str = "You are Cleo, the front end chatbot of The Hive. \
@@ -228,19 +438,37 @@ pub async fn route_chat_message_with_system(
     }
 
     // 3. Offline Default — Local LLM (127.0.0.1 Ollama or local OpenAI-compatible server)
-    let local_base = settings.local_llm_url.trim().trim_end_matches('/');
-    if local_base.is_empty() {
-        return Err("Local LLM URL is not configured in Settings.".to_string());
-    }
+    let (normalized_url, is_explicit_openai) = normalize_local_llm_url(&settings.local_llm_url);
+    let configured_model = settings.local_llm_model.trim();
+    let requested_model = if configured_model.is_empty() {
+        "llama3.2"
+    } else {
+        configured_model
+    };
 
-    let local_result = if local_base.contains("/v1/chat/completions") {
+    // Probe local Ollama/OpenAI server first so:
+    // - `localhost` vs `127.0.0.1` IPv6/IPv4 mismatch on Windows is resolved automatically,
+    // - model name/tag variants (e.g. `llama 3.2` -> `llama3.2:latest`, `qwen2.5` -> `qwen2.5:14b`)
+    //   and fallback to any installed local model work seamlessly out of the box!
+    let probe = probe_local_llm(client, &normalized_url, requested_model).await;
+    let effective_base = if probe.reachable {
+        probe.api_url.clone()
+    } else {
+        normalized_url.clone()
+    };
+    let effective_model = probe
+        .resolved_model
+        .clone()
+        .unwrap_or_else(|| requested_model.to_string());
+
+    let local_result = if is_explicit_openai {
         call_openai_compatible(
             client,
-            local_base,
+            &normalized_url,
             None,
             "none",
             None,
-            &settings.local_llm_model,
+            &effective_model,
             system_prompt,
             temperature,
             history,
@@ -251,8 +479,8 @@ pub async fn route_chat_message_with_system(
         // Try Ollama native /api/chat first, then OpenAI-compatible /v1/chat/completions
         match call_ollama_chat(
             client,
-            local_base,
-            &settings.local_llm_model,
+            &effective_base,
+            &effective_model,
             system_prompt,
             temperature,
             history,
@@ -262,14 +490,14 @@ pub async fn route_chat_message_with_system(
         {
             Ok(text) => Ok(text),
             Err(ollama_err) => {
-                let compat_url = format!("{}/v1/chat/completions", local_base);
+                let compat_url = format!("{}/v1/chat/completions", effective_base);
                 call_openai_compatible(
                     client,
                     &compat_url,
                     None,
                     "none",
                     None,
-                    &settings.local_llm_model,
+                    &effective_model,
                     system_prompt,
                     temperature,
                     history,
@@ -301,15 +529,27 @@ pub async fn route_chat_message_with_system(
             Ok(ChatReply {
                 message: msg,
                 goal_proposal: None,
-                provider_used: format!("Local Offline LLM ({})", settings.local_llm_model),
+                provider_used: format!("Local Offline LLM ({})", effective_model),
             })
         }
         Err(err) => {
             // Return an honest offline notice — NEVER silently leak to external cloud APIs!
-            let fallback = format!(
-                "No local AI model is running on this computer right now ({}).\n\nBecause Nefertiti stays **Offline by Default**, nothing was sent to the internet.\n\n- Start a local model on your PC (for example, install Ollama and run `ollama run {}`), **or**\n- Open the **Cloud Plan** tab to connect a Product Key or start a free 7-day trial.",
-                err, settings.local_llm_model
-            );
+            let fallback = if probe.reachable {
+                let installed_note = if probe.models.is_empty() {
+                    "No models appear to be installed in Ollama yet.".to_string()
+                } else {
+                    format!("Installed models detected: `{}`.", probe.models.join("`, `"))
+                };
+                format!(
+                    "Your local AI server at `{}` is reachable, but model `{}` failed to respond ({}).\n\n{}\n\n- Open **Settings → Offline AI Model Name** and pick one of your installed models (or wait if a large model is still loading into RAM/VRAM), **or**\n- Open the **Cloud Plan** tab to connect a Product Key or start a free 7-day trial.",
+                    effective_base, effective_model, err, installed_note
+                )
+            } else {
+                format!(
+                    "No local AI model is running on this computer right now ({}).\n\nBecause Nefertiti stays **Offline by Default**, nothing was sent to the internet.\n\n- Start a local model on your PC (for example, install Ollama and run `ollama run {}`), **or**\n- Open the **Cloud Plan** tab to connect a Product Key or start a free 7-day trial.",
+                    err, effective_model
+                )
+            };
             let msg = ChatMessage {
                 id: Uuid::new_v4().to_string(),
                 role: "assistant".to_string(),
@@ -367,7 +607,7 @@ async fn call_ollama_chat(
             "options": { "temperature": temperature },
             "stream": false
         }))
-        .timeout(std::time::Duration::from_secs(90))
+        .timeout(std::time::Duration::from_secs(300))
         .send()
         .await
         .map_err(|e| format!("connection error: {}", e))?;
@@ -382,10 +622,21 @@ async fn call_ollama_chat(
         .json()
         .await
         .map_err(|e| format!("invalid Ollama JSON: {}", e))?;
-    body.get("message")
+    let content = body
+        .get("message")
         .and_then(|m| m.get("content"))
         .and_then(|c| c.as_str())
-        .map(|s| s.to_string())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    if let Some(text) = content {
+        return Ok(text);
+    }
+    // Fallback for reasoning/thinking models (e.g. qwen3/deepseek-r1) when content is empty
+    body.get("message")
+        .and_then(|m| m.get("thinking"))
+        .and_then(|c| c.as_str())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
         .ok_or_else(|| "Ollama response missing message.content".to_string())
 }
 
@@ -489,5 +740,57 @@ mod tests {
         assert!(should_propose_hive_goal(
             "Audit our local firewall rules and then generate a report with remediation steps"
         ));
+    }
+
+    #[test]
+    fn test_normalize_local_llm_url() {
+        assert_eq!(
+            normalize_local_llm_url("127.0.0.1:11434"),
+            ("http://127.0.0.1:11434".to_string(), false)
+        );
+        assert_eq!(
+            normalize_local_llm_url("http://127.0.0.1:11434/api/chat"),
+            ("http://127.0.0.1:11434".to_string(), false)
+        );
+        assert_eq!(
+            normalize_local_llm_url("http://localhost:11434/v1/"),
+            ("http://localhost:11434".to_string(), false)
+        );
+        assert_eq!(
+            normalize_local_llm_url("http://127.0.0.1:1234/v1/chat/completions"),
+            ("http://127.0.0.1:1234/v1/chat/completions".to_string(), true)
+        );
+    }
+
+    #[test]
+    fn test_resolve_installed_model_variants_and_fallback() {
+        let installed = vec![
+            "glm-5.2:cloud".to_string(),
+            "qwen2.5-coder:1.5b".to_string(),
+            "qwen2.5:14b".to_string(),
+            "llama3.2:latest".to_string(),
+            "openhermes:latest".to_string(),
+        ];
+        assert_eq!(
+            resolve_installed_model("llama3.2", &installed).as_deref(),
+            Some("llama3.2:latest")
+        );
+        assert_eq!(
+            resolve_installed_model("llama 3.2", &installed).as_deref(),
+            Some("llama3.2:latest")
+        );
+        assert_eq!(
+            resolve_installed_model("qwen2.5:14b", &installed).as_deref(),
+            Some("qwen2.5:14b")
+        );
+        assert_eq!(
+            resolve_installed_model("qwen2.5", &installed).as_deref(),
+            Some("qwen2.5:14b")
+        );
+        // Unknown model falls back to first non-:cloud local model
+        assert_eq!(
+            resolve_installed_model("nonexistent-model", &installed).as_deref(),
+            Some("qwen2.5-coder:1.5b")
+        );
     }
 }

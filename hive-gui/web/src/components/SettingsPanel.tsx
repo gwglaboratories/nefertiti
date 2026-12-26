@@ -1,6 +1,7 @@
-import React, { useEffect, useState } from 'react';
-import { Download, FolderUp, Save, Settings, X } from 'lucide-react';
-import type { AppSettings, LocalEnginesSnapshot } from '../types/security';
+import React, { useCallback, useEffect, useState } from 'react';
+import { CheckCircle2, Download, FolderUp, RefreshCw, Save, Settings, X } from 'lucide-react';
+import { isTauriRuntime, SecurityBridge } from '../services/tauri';
+import type { AppSettings, LocalEnginesSnapshot, LocalLlmStatus } from '../types/security';
 
 interface Props {
   settings: AppSettings;
@@ -40,6 +41,31 @@ export const SettingsPanel: React.FC<Props> = ({
   const [emailFinalResults, setEmailFinalResults] = useState(settings.email_final_results);
   const [notificationEmail, setNotificationEmail] = useState(settings.notification_email);
   const [saving, setSaving] = useState(false);
+  const [localLlmStatus, setLocalLlmStatus] = useState<LocalLlmStatus | null>(null);
+  const [probingLocalLlm, setProbingLocalLlm] = useState(false);
+
+  const probeLocalModels = useCallback(async (urlOverride?: string) => {
+    if (!isTauriRuntime()) return;
+    setProbingLocalLlm(true);
+    try {
+      const status = await SecurityBridge.listLocalLlmModels(urlOverride ?? localLlmUrl);
+      setLocalLlmStatus(status);
+    } catch (err) {
+      setLocalLlmStatus({
+        reachable: false,
+        api_url: urlOverride ?? localLlmUrl,
+        models: [],
+        resolved_model: null,
+        error: err instanceof Error ? err.message : String(err),
+      });
+    } finally {
+      setProbingLocalLlm(false);
+    }
+  }, [localLlmUrl]);
+
+  useEffect(() => {
+    probeLocalModels(settings.local_llm_url);
+  }, [settings.local_llm_url]);
 
   useEffect(() => {
     setScanInterval(settings.scan_interval_sec);
@@ -144,7 +170,25 @@ export const SettingsPanel: React.FC<Props> = ({
           </label>
           <label style={{ display: 'flex', flexDirection: 'column', gap: '0.3rem', fontSize: '0.8rem', color: '#cbd5e1' }}>
             <span>Offline AI Model Name</span>
-            <input type="text" value={localLlmModel} onChange={(e) => setLocalLlmModel(e.target.value)} />
+            <div style={{ display: 'flex', gap: '0.4rem' }}>
+              <input
+                type="text"
+                value={localLlmModel}
+                onChange={(e) => setLocalLlmModel(e.target.value)}
+                style={{ flex: 1, minWidth: 0 }}
+              />
+              <button
+                type="button"
+                className="btn"
+                onClick={() => probeLocalModels(localLlmUrl)}
+                disabled={probingLocalLlm}
+                title="Detect models installed on your local Ollama / OpenAI server"
+                style={{ whiteSpace: 'nowrap', padding: '0.35rem 0.65rem' }}
+              >
+                <RefreshCw size={13} className={probingLocalLlm ? 'spin' : ''} />
+                <span>{probingLocalLlm ? 'Detecting...' : 'Detect'}</span>
+              </button>
+            </div>
           </label>
           <label style={{ display: 'flex', flexDirection: 'column', gap: '0.3rem', fontSize: '0.8rem', color: '#cbd5e1' }}>
             <span>Local Task Engine Address</span>
@@ -188,6 +232,61 @@ export const SettingsPanel: React.FC<Props> = ({
             <input type="number" min={15} value={scanInterval} onChange={(e) => setScanInterval(Number(e.target.value))} />
           </label>
         </div>
+
+        {/* Detected Local Ollama / OpenAI Models */}
+        {localLlmStatus && (
+          <div
+            style={{
+              padding: '0.75rem 0.9rem',
+              borderRadius: '0.65rem',
+              background: '#0d111b',
+              border: `1px solid ${localLlmStatus.reachable ? 'rgba(52,211,153,0.35)' : 'rgba(251,191,36,0.35)'}`,
+              display: 'flex',
+              flexDirection: 'column',
+              gap: '0.5rem',
+            }}
+          >
+            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: '0.5rem' }}>
+              <div style={{ display: 'flex', alignItems: 'center', gap: '0.45rem', fontSize: '0.8rem', fontWeight: 600, color: localLlmStatus.reachable ? '#6ee7b7' : '#fcd34d' }}>
+                {localLlmStatus.reachable && <CheckCircle2 size={14} />}
+                <span>
+                  {localLlmStatus.reachable
+                    ? `Local AI Server Connected (${localLlmStatus.api_url}) · ${localLlmStatus.models.length} model(s) installed`
+                    : `Local AI Server Not Reachable at ${localLlmStatus.api_url}`}
+                </span>
+              </div>
+              {localLlmStatus.reachable && localLlmStatus.resolved_model && localLlmStatus.resolved_model !== localLlmModel.trim() && (
+                <span style={{ fontSize: '0.74rem', color: '#94a3b8' }}>
+                  Auto-resolves to <strong style={{ color: '#c0fd12' }}>{localLlmStatus.resolved_model}</strong>
+                </span>
+              )}
+            </div>
+            {localLlmStatus.reachable && localLlmStatus.models.length > 0 ? (
+              <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.4rem' }}>
+                {localLlmStatus.models.map((m) => {
+                  const selected = m.toLowerCase() === localLlmModel.trim().toLowerCase();
+                  return (
+                    <button
+                      key={m}
+                      type="button"
+                      className={`btn ${selected ? 'btn-lime' : ''}`}
+                      style={{ padding: '0.25rem 0.6rem', fontSize: '0.75rem' }}
+                      onClick={() => setLocalLlmModel(m)}
+                    >
+                      {m}
+                    </button>
+                  );
+                })}
+              </div>
+            ) : localLlmStatus.error ? (
+              <div style={{ fontSize: '0.74rem', color: '#fca5a5' }}>{localLlmStatus.error}</div>
+            ) : (
+              <div style={{ fontSize: '0.74rem', color: '#94a3b8' }}>
+                No models installed yet — run <code>ollama run llama3.2</code> in your terminal, then click Detect.
+              </div>
+            )}
+          </div>
+        )}
 
         {/* Opt-In Web Research */}
         <div

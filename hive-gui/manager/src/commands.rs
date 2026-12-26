@@ -1,6 +1,6 @@
 use crate::chat_router::{
-    route_chat_message_with_system, SYSTEM_T1, SYSTEM_T1_5, SYSTEM_T2_5_BACKGROUND,
-    SYSTEM_T2_BACKGROUND, SYSTEM_T3_LOCAL,
+    normalize_local_llm_url, probe_local_llm, route_chat_message_with_system, SYSTEM_T1,
+    SYSTEM_T1_5, SYSTEM_T2_5_BACKGROUND, SYSTEM_T2_BACKGROUND, SYSTEM_T3_LOCAL,
 };
 use crate::engines_manager::{
     check_t3_session_continuation, classify_with_laya, default_engines_data_dir,
@@ -18,10 +18,10 @@ use crate::models::{
     AppSettings, ChatMessage, ChatReply, CloudJobUpdate, DelegateResult, FifoDispatchResult,
     GoalConfirmationRequest, HiveConnectionStatus, HostedMcpCapabilities, KanbanBoardSnapshot,
     KanbanCard, LayaFeedbackInput, LayaFeedbackResult, LayaModelStatus, LocalEnginesSnapshot,
-    LocalFinding, NetworkSnapshot, PacketBatchResponse, PacketCaptureStatus, PostureReport,
-    PqTunnelStatus, ResearchDiagnostic, RoutaStatus, SttTranscriptResult, SubscriptionKeyStatus,
-    SystemResourceMetrics, TtsAudioResult, VaultEntryInput, VaultEntrySummary, VaultStatus,
-    VoicePipelineStatus,
+    LocalFinding, LocalLlmStatus, NetworkSnapshot, PacketBatchResponse, PacketCaptureStatus,
+    PostureReport, PqTunnelStatus, ResearchDiagnostic, RoutaStatus, SttTranscriptResult,
+    SubscriptionKeyStatus, SystemResourceMetrics, TtsAudioResult, VaultEntryInput,
+    VaultEntrySummary, VaultStatus, VoicePipelineStatus,
 };
 use crate::net_monitor::capture_network_snapshot;
 use crate::packet_monitor::{PacketCaptureEngine, DEFAULT_PACKET_BUFFER_CAPACITY};
@@ -113,6 +113,44 @@ pub struct PendingLocalT3Plan {
     pub chat_proposal: String,
 }
 
+fn settings_file_path() -> PathBuf {
+    LocalVault::default_path()
+        .parent()
+        .map(|p| p.join("settings.json"))
+        .unwrap_or_else(|| PathBuf::from("settings.json"))
+}
+
+fn load_persisted_settings() -> AppSettings {
+    let path = settings_file_path();
+    let mut loaded = std::fs::read_to_string(&path)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<AppSettings>(&raw).ok())
+        .unwrap_or_default();
+    // Always boot strictly in Offline Mode until the user explicitly connects a Cloud Plan session.
+    loaded.local_only_mode = true;
+    loaded.paid_plan_enabled = false;
+    if loaded.scan_interval_sec < 15 {
+        loaded.scan_interval_sec = 15;
+    }
+    if loaded.local_llm_url.trim().is_empty() {
+        loaded.local_llm_url = AppSettings::default().local_llm_url;
+    }
+    if loaded.local_llm_model.trim().is_empty() {
+        loaded.local_llm_model = AppSettings::default().local_llm_model;
+    }
+    loaded
+}
+
+fn save_persisted_settings(settings: &AppSettings) {
+    let path = settings_file_path();
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if let Ok(json_str) = serde_json::to_string_pretty(settings) {
+        let _ = std::fs::write(&path, json_str);
+    }
+}
+
 pub struct ManagerState {
     pub settings: RwLock<AppSettings>,
     pub hive: RwLock<HiveBridgeState>,
@@ -131,30 +169,37 @@ pub struct ManagerState {
     pub active_cloud_jobs: RwLock<HashMap<String, ActiveCloudJob>>,
     pub cloud_job_results: RwLock<HashMap<String, String>>,
     pub http_client: reqwest::Client,
+    /// Dedicated loopback HTTP client with system/env proxy disabled so Windows VPN/proxy
+    /// settings never intercept local `127.0.0.1` / `localhost` Ollama or sidecar traffic.
+    pub local_http_client: reqwest::Client,
 }
 
 impl ManagerState {
     pub fn new() -> Self {
-        let default_settings = AppSettings::default();
+        let initial_settings = load_persisted_settings();
         let packet_engine = PacketCaptureEngine::new(
             DEFAULT_PACKET_BUFFER_CAPACITY,
-            default_settings.trusted_hosts.clone(),
+            initial_settings.trusted_hosts.clone(),
         );
         let vault = LocalVault::new(LocalVault::default_path());
         let routa = LocalRoutaManager::new(
-            default_settings.local_routa_url.clone(),
-            default_settings.local_routa_binary.clone(),
+            initial_settings.local_routa_url.clone(),
+            initial_settings.local_routa_binary.clone(),
             LocalRoutaManager::default_data_dir(),
         );
         let engines = LocalEnginesManager::new(
-            default_settings.local_guardrails_url.clone(),
-            default_settings.local_laya_url.clone(),
-            default_settings.local_research_url.clone(),
-            default_settings.laya_model_release_url.clone(),
+            initial_settings.local_guardrails_url.clone(),
+            initial_settings.local_laya_url.clone(),
+            initial_settings.local_research_url.clone(),
+            initial_settings.laya_model_release_url.clone(),
             default_engines_data_dir(),
         );
+        let local_http_client = reqwest::Client::builder()
+            .no_proxy()
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new());
         Self {
-            settings: RwLock::new(default_settings),
+            settings: RwLock::new(initial_settings),
             hive: RwLock::new(HiveBridgeState::new_local_only()),
             last_network: RwLock::new(None),
             last_posture: RwLock::new(None),
@@ -171,6 +216,15 @@ impl ManagerState {
             active_cloud_jobs: RwLock::new(HashMap::new()),
             cloud_job_results: RwLock::new(HashMap::new()),
             http_client: reqwest::Client::new(),
+            local_http_client,
+        }
+    }
+
+    pub fn chat_http_client(&self, settings: &AppSettings) -> &reqwest::Client {
+        if settings.paid_plan_enabled && !settings.local_only_mode {
+            &self.http_client
+        } else {
+            &self.local_http_client
         }
     }
 }
@@ -1896,7 +1950,7 @@ pub async fn chat_send_message(
 
             tokio::spawn(async move {
                 let reply_res = route_chat_message_with_system(
-                    &state_bg.http_client,
+                    state_bg.chat_http_client(&settings_bg),
                     &settings_bg,
                     None,
                     "none",
@@ -2094,7 +2148,7 @@ pub async fn chat_send_message(
                 };
 
                 let reply_res = route_chat_message_with_system(
-                    &state_bg.http_client,
+                    state_bg.chat_http_client(&settings_bg),
                     &settings_bg,
                     paid_token_bg.as_deref(),
                     &paid_auth_mode_bg,
@@ -2143,7 +2197,7 @@ pub async fn chat_send_message(
                                 enriched_prompt, fb
                             );
                             if let Ok(refined) = route_chat_message_with_system(
-                                &state_bg.http_client,
+                                state_bg.chat_http_client(&settings_bg),
                                 &settings_bg,
                                 paid_token_bg.as_deref(),
                                 &paid_auth_mode_bg,
@@ -2238,7 +2292,7 @@ pub async fn chat_send_message(
     };
 
     let mut reply = route_chat_message_with_system(
-        &state.http_client,
+        state.chat_http_client(&settings),
         &settings,
         paid_token.as_deref(),
         &paid_auth_mode,
@@ -2276,7 +2330,7 @@ pub async fn chat_send_message(
                     effective_query, feedback
                 );
                 if let Ok(refined_reply) = route_chat_message_with_system(
-                    &state.http_client,
+                    state.chat_http_client(&settings),
                     &settings,
                     paid_token.as_deref(),
                     &paid_auth_mode,
@@ -2343,6 +2397,24 @@ pub async fn get_settings(state: State<'_, SharedManagerState>) -> Result<AppSet
 }
 
 #[tauri::command]
+pub async fn list_local_llm_models(
+    state: State<'_, SharedManagerState>,
+    local_llm_url: Option<String>,
+) -> Result<LocalLlmStatus, String> {
+    let current = state.settings.read().await.clone();
+    let target_url = local_llm_url
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or(current.local_llm_url);
+    Ok(probe_local_llm(
+        &state.local_http_client,
+        &target_url,
+        &current.local_llm_model,
+    )
+    .await)
+}
+
+#[tauri::command]
 pub async fn update_settings(
     state: State<'_, SharedManagerState>,
     settings: AppSettings,
@@ -2350,6 +2422,12 @@ pub async fn update_settings(
     let mut sanitized = settings;
     if sanitized.scan_interval_sec < 15 {
         sanitized.scan_interval_sec = 15;
+    }
+    let (norm_llm_url, _) = normalize_local_llm_url(&sanitized.local_llm_url);
+    sanitized.local_llm_url = norm_llm_url;
+    sanitized.local_llm_model = sanitized.local_llm_model.trim().to_string();
+    if sanitized.local_llm_model.is_empty() {
+        sanitized.local_llm_model = "llama3.2".to_string();
     }
     state
         .packet_engine
@@ -2370,6 +2448,7 @@ pub async fn update_settings(
         hive.fifo_queue_url = sanitized.hosted_fifo_queue_url.clone();
     }
     *state.settings.write().await = sanitized.clone();
+    save_persisted_settings(&sanitized);
     Ok(sanitized)
 }
 

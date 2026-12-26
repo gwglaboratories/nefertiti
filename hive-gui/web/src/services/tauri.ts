@@ -18,6 +18,7 @@ import type {
   LayaModelStatus,
   LocalEnginesSnapshot,
   LocalFinding,
+  LocalLlmStatus,
   NetworkSnapshot,
   PacketBatchResponse,
   PacketCaptureStatus,
@@ -257,6 +258,11 @@ export const SecurityBridge = {
   },
   async updateSettings(settings: AppSettings): Promise<AppSettings> {
     return invoke<AppSettings>('update_settings', { settings });
+  },
+  async listLocalLlmModels(localLlmUrl?: string): Promise<LocalLlmStatus> {
+    return invoke<LocalLlmStatus>('list_local_llm_models', {
+      localLlmUrl: localLlmUrl ?? null,
+    });
   },
   async getHiveStatus(): Promise<HiveConnectionStatus> {
     return invoke<HiveConnectionStatus>('get_hive_status');

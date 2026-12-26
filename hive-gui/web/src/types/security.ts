@@ -350,6 +350,14 @@ export interface ChatReply {
   provider_used: string;
 }
 
+export interface LocalLlmStatus {
+  reachable: boolean;
+  api_url: string;
+  models: string[];
+  resolved_model: string | null;
+  error: string | null;
+}
+
 // Settings & Paid Plan (No-Logs LLM API + Hosted Hive Mind MCP + FIFO Queue)
 export interface AppSettings {
   scan_interval_sec: number;

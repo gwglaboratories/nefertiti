@@ -22,7 +22,8 @@ use commands::{
     get_system_resources, kanban_commit_goal, kanban_create_card,
     kanban_delegate_next_backlog_fifo, kanban_delete_card, kanban_get_board, kanban_move_card,
     kanban_poll_cloud_jobs, laya_model_cancel_download, laya_model_import_archive,
-    laya_model_start_download, laya_model_status, laya_submit_feedback, open_external_url,
+    laya_model_start_download, laya_model_status, laya_submit_feedback, list_local_llm_models,
+    open_external_url,
     poll_active_cloud_jobs_inner, routa_start_or_connect, routa_status, routa_stop,
     run_posture_scan, set_packet_capture_paused, sync_hosted_mcp, update_settings,
     vault_clear_subscription_key, vault_delete, vault_get_subscription_key_status, vault_list,
@@ -171,6 +172,7 @@ pub fn run() {
             // Settings & Paid Plan Post-Quantum Bridge (ML-KEM-768 + No-Logs LLM + MCP + FIFO)
             get_settings,
             update_settings,
+            list_local_llm_models,
             get_hive_status,
             establish_pq_tunnel,
             activate_free_7_day_trial,

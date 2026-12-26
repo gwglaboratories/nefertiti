@@ -362,10 +362,14 @@ export const App: React.FC = () => {
 
   const handleSaveSettings = async (next: AppSettings) => {
     setError(null);
-    const saved = await SecurityBridge.updateSettings(next);
-    setSettings(saved);
-    setBanner('Local Hive GUI settings saved.');
-    await Promise.all([runScan(), refreshNetwork()]);
+    try {
+      const saved = await SecurityBridge.updateSettings(next);
+      setSettings(saved);
+      setBanner('Local Hive GUI settings saved.');
+      await Promise.all([runScan(), refreshNetwork()]);
+    } catch (e: unknown) {
+      setError(e instanceof Error ? e.message : String(e));
+    }
   };
 
   const handleToggleWebResearch = async (enabled: boolean) => {
